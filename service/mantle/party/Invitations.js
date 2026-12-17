@@ -314,8 +314,9 @@ function sendMail(row, token, baseUrl) {
                     }
                 })
                 .call() || {}
-        if (ec.message.hasError() || out.sendError) {
-            const error = out.sendError || ec.message.getErrorsString()
+        // the relay's refusal is no error: it is the deliveryOutcome
+        if (ec.message.hasError() || out.sendError || out.deliveryOutcome) {
+            const error = out.sendError || ec.message.getErrorsString() || out.notSentReason || out.deliveryOutcome
             ec.message.clearErrors()
             ec.logger.warn("Invitation " + row.invitationId + " was not mailed: " + error)
             return false
@@ -348,7 +349,7 @@ function issue(row, p) {
     const current = Object.assign({}, row, fields)
     const mailSent = mail ? sendMail(current, token, p.baseUrl) : false
     if (mailSent) update(INVITATION, {invitationId: row.invitationId, mailSent: "Y"})
-    return {mailSent, linkPending: !mail, expiresDate: ms(fields.expiresDate)}
+    return {mailSent, linkPending: !mailSent, expiresDate: ms(fields.expiresDate)}
 }
 
 // ===== invite#User =====
