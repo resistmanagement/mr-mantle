@@ -13,8 +13,10 @@
 //   (capacity), before a predecessor ends or after a successor starts, the run's equipment blocked, out of service or held by
 //   another run then, and no operator on the run with the operation's skills.
 // An override changes no capacity: it is recorded on the change. A scheduler without the authority asks for it (request): the
-// change waits (SchRequested) and the supervisors get ProductionScheduleOverride; a supervisor applies it (approve) after the
-// same rechecks or refuses it. Each applied change notifies the run's people (ProductionScheduleChange). Writes take an operation
+// change waits (SchRequested), its approval is asked of the one model (kind WakScheduleChange on the change, ProductionApprovals.js;
+// plans/archive/Data-Model-Review.md M5) and the supervisors get ProductionScheduleOverride from it; a supervisor applies it (approve)
+// after the same rechecks once its approval is complete, or refuses it. The requester never decides it, and a supervisor's own
+// override applied at once is their own approval, both unless the production policy allows self-approval (S3). Each applied change notifies the run's people (ProductionScheduleChange). Writes take an operation
 // key (CX-POSTING), and a retry answers the first result.
 //
 // An offline change records a planned block of a work center (a ResourceUnavailability RukPlanned of the facility, written by
@@ -31,6 +33,8 @@ const {find, one, rows, ms, call, denied, access} = lib
 const payables = () => ec.resource.script("component://mr-mantle/service/mantle/account/Payables.js")
 const planning = () => ec.resource.script("component://mr-mantle/service/mantle/work/ProductionPlanning.js")
 const productionPolicy = () => ec.resource.script("component://mr-mantle/service/mantle/work/ProductionPolicy.js")
+const approvals = () => ec.resource.script("component://mr-mantle/service/mantle/work/ProductionApprovals.js")
+const KIND = "WakScheduleChange"
 
 const WORK = "mantle.work.effort.WorkEffort",
     CHANGE = "mantle.work.production.ProductionScheduleChange",
@@ -393,7 +397,7 @@ function notifyChange(run, operation, change, changeText) {
             workEffortName: run.workEffortName || run.workEffortId,
             operationWorkEffortId: operation.workEffortId,
             operationName: operation.workEffortName || operation.workEffortId,
-            scheduleChangeId: change.scheduleChangeId,
+            scheduleChangeId: change.productionScheduleChangeId,
             changeText
         }
         const partyIds = rows(PARTY, {workEffortId: run.workEffortId})
@@ -423,40 +427,40 @@ function notifyChange(run, operation, change, changeText) {
                 message
             })
     } catch (error) {
-        ec.logger.error("Schedule change " + change.scheduleChangeId + " notice was not sent: " + error.message)
+        ec.logger.error("Schedule change " + change.productionScheduleChangeId + " notice was not sent: " + error.message)
     }
 }
-function notifyOverride(run, operation, change, preview) {
-    try {
-        payables().execute("notify", {
-            topic: "ProductionScheduleOverride",
-            permission: "PRODUCTION_SUPERVISE",
-            organizationPartyId: run.organizationPartyId,
-            recordEntityName: CHANGE,
-            recordId: change.scheduleChangeId,
-            message: {
-                scheduleChangeId: change.scheduleChangeId,
-                workEffortId: run.workEffortId,
-                operationWorkEffortId: operation.workEffortId,
-                operationName: operation.workEffortName || operation.workEffortId,
-                facilityName: preview.facilityName,
-                startText: preview.startText,
-                conflictText: preview.conflictText
+// The kind's facts for the hook (ProductionApprovals.js): a change's run, its revision (the operation's schedule revision and
+// the run's revision it was asked at: a request no longer at them is refused at the decision, REVISION_CHANGED) and the words
+// of its notice (ProductionScheduleOverride: the change, its run and operation, where to and the conflicts).
+const approvalKinds = {
+    WakScheduleChange: {
+        run: scheduleChangeId => {
+            const change = one(CHANGE, {productionScheduleChangeId: scheduleChangeId})
+            return change ? one(WORK, {workEffortId: change.runWorkEffortId}) : null
+        },
+        revision: scheduleChangeId => {
+            const change = one(CHANGE, {productionScheduleChangeId: scheduleChangeId})
+            return change ? "s" + String(change.fromRevision ?? 0) + ":r" + String(change.runRevision ?? 0) : "0"
+        },
+        describe: scheduleChangeId => {
+            const change = one(CHANGE, {productionScheduleChangeId: scheduleChangeId})
+            const operation = change ? one(WORK, {workEffortId: change.workEffortId}) : null
+            const facility = change?.toFacilityId ? one(FACILITY, {facilityId: change.toFacilityId}) : null
+            const conflicts = lib.json(change?.conflictsJson, [])
+            return {
+                label: "schedule override of " + (operation?.workEffortName || change?.workEffortId || scheduleChangeId),
+                message: {
+                    scheduleChangeId,
+                    workEffortId: change?.runWorkEffortId || null,
+                    operationWorkEffortId: change?.workEffortId || null,
+                    operationName: operation?.workEffortName || change?.workEffortId || null,
+                    facilityName: time.facilityName(facility),
+                    startText: change?.toStartDate ? wall(ms(change.toStartDate)) : "",
+                    conflictText: conflicts.map(row => row.message).join("; ")
+                }
             }
-        })
-    } catch (error) {
-        ec.logger.error("Schedule override request " + change.scheduleChangeId + " was not sent: " + error.message)
-    }
-}
-function clearOverrideNotices(change) {
-    try {
-        payables().execute("clearNotices", {
-            topic: "ProductionScheduleOverride",
-            recordEntityName: CHANGE,
-            recordId: change.scheduleChangeId
-        })
-    } catch (error) {
-        ec.logger.error("Schedule override request " + change.scheduleChangeId + " notices were not cleared: " + error.message)
+        }
     }
 }
 
@@ -503,21 +507,13 @@ function writeChange(operation, run, target, kind, p, checked, overrideApplied, 
     }
     let change
     if (request) {
-        call(
-            "update#" + CHANGE,
-            Object.assign({}, fields, {
-                scheduleChangeId: request.scheduleChangeId,
-                reason: request.reason,
-                decidedByUserId: ec.user.userId,
-                decidedDate: ec.user.nowTimestamp,
-                decisionReason: str(p.reason)
-            })
-        )
-        change = {scheduleChangeId: request.scheduleChangeId}
+        // a request applied: its approval (decided first) holds who decided it and the decision's reason
+        call("update#" + CHANGE, Object.assign({}, fields, {productionScheduleChangeId: request.productionScheduleChangeId, reason: request.reason}))
+        change = {productionScheduleChangeId: request.productionScheduleChangeId}
     } else
         change = call(
             "create#" + CHANGE,
-            Object.assign(fields, {requestedByUserId: ec.user.userId, requestedDate: ec.user.nowTimestamp})
+            Object.assign(fields, {createdByUserId: ec.user.userId, createdDate: ec.user.nowTimestamp})
         )
     const centerName = time.facilityName(one(FACILITY, {facilityId: target.facilityId || "_NA_"}))
     const changeText = unschedule ? "unscheduled" : centerName + " from " + wall(target.fromMs) + " to " + wall(target.thruMs)
@@ -550,14 +546,22 @@ function apply(p) {
         if (!canOverride()) denied("OVERRIDE_NOT_PERMITTED", "PRODUCTION_SUPERVISE is required to override a conflict")
         if (blank(p.reason)) denied("REASON_REQUIRED", "Give the reason for the override")
         // a supervisor's own override is asked for and another supervisor applies it, unless the policy allows it
-        // (plans/Data-Model-Review.md, fault S3)
+        // (plans/archive/Data-Model-Review.md, fault S3)
         if (!productionPolicy().selfApprovalAllowed(run.ownerPartyId, run.facilityId))
             denied("SELF_APPROVAL_DENIED", "Ask for the override; another supervisor applies it")
     }
     const {change, changeText} = writeChange(operation, run, target, "SckMove", p, checked, checked.conflicts.length > 0)
-    return posting.complete(begun.op, run.ownerPartyId, CHANGE, change.scheduleChangeId, {
+    // a supervisor's own override the policy allows: asked and approved by them in the one action, a self-approval
+    // (a rule asking more approvers than the supervisor refuses it: the override is asked for instead)
+    if (
+        checked.conflicts.length &&
+        !approvals().askAndApprove(KIND, change.productionScheduleChangeId, run, {justification: str(p.reason), reason: str(p.reason)})
+            .complete
+    )
+        denied("APPROVAL_REQUIRED", "This override needs another approver; ask for it")
+    return posting.complete(begun.op, run.ownerPartyId, CHANGE, change.productionScheduleChangeId, {
         resultCode: checked.conflicts.length ? "OVERRIDDEN" : "SCHEDULED",
-        scheduleChangeId: change.scheduleChangeId,
+        scheduleChangeId: change.productionScheduleChangeId,
         workEffortId: operation.workEffortId,
         facilityId: target.facilityId,
         startDate: new Date(target.fromMs),
@@ -588,9 +592,9 @@ function unschedule(p) {
         {conflicts: []},
         false
     )
-    return posting.complete(begun.op, run.ownerPartyId, CHANGE, change.scheduleChangeId, {
+    return posting.complete(begun.op, run.ownerPartyId, CHANGE, change.productionScheduleChangeId, {
         resultCode: "UNSCHEDULED",
-        scheduleChangeId: change.scheduleChangeId,
+        scheduleChangeId: change.productionScheduleChangeId,
         workEffortId: operation.workEffortId,
         revision: revisionOf(operation) + 1,
         message: (operation.workEffortName || operation.workEffortId) + " unscheduled"
@@ -628,13 +632,14 @@ function request(p) {
         reason: str(p.reason),
         conflictsJson: JSON.stringify(answer.conflicts),
         overrideApplied: "N",
-        requestedByUserId: ec.user.userId,
-        requestedDate: ec.user.nowTimestamp
+        createdByUserId: ec.user.userId,
+        createdDate: ec.user.nowTimestamp
     })
-    notifyOverride(run, operation, change, answer)
-    return posting.complete(begun.op, run.ownerPartyId, CHANGE, change.scheduleChangeId, {
+    // its approval, asked of the engine, which tells the supervisors (ProductionScheduleOverride)
+    approvals().ask(KIND, change.productionScheduleChangeId, run, {justification: str(p.reason)})
+    return posting.complete(begun.op, run.ownerPartyId, CHANGE, change.productionScheduleChangeId, {
         resultCode: "REQUESTED",
-        scheduleChangeId: change.scheduleChangeId,
+        scheduleChangeId: change.productionScheduleChangeId,
         workEffortId: operation.workEffortId,
         conflicts: answer.conflicts,
         message: "A supervisor is asked to override the move of " + (operation.workEffortName || operation.workEffortId)
@@ -642,7 +647,7 @@ function request(p) {
 }
 // A requested override, locked, still waiting, of the user's organizations.
 function requestOf(userScope, scheduleChangeId) {
-    const change = blank(scheduleChangeId) ? null : find(CHANGE, {scheduleChangeId}).forUpdate(true).one()
+    const change = blank(scheduleChangeId) ? null : find(CHANGE, {productionScheduleChangeId: scheduleChangeId}).forUpdate(true).one()
     if (!change || !facilityScope.owns(userScope, change.organizationPartyId))
         denied("RECORD_UNAVAILABLE", "Schedule change " + (scheduleChangeId || "") + " is not available")
     if (change.statusId !== "SchRequested")
@@ -659,22 +664,30 @@ function approve(p) {
     const {operation, run} = operationOf(ctx, userScope, request.workEffortId, true)
     const settled = posting.settled(begun.op)
     if (settled) return settled
-    productionPolicy().refuseOwnApproval(
-        run.ownerPartyId,
-        run.facilityId,
-        request.requestedByUserId,
-        "schedule override " + request.scheduleChangeId
-    )
     if (Number(request.fromRevision || 0) !== revisionOf(operation) || Number(request.runRevision || 0) !== runRevisionOf(run))
         denied("REVISION_CHANGED", "Operation " + operation.workEffortId + " changed since the request; refuse it and ask again")
     const target = {facilityId: request.toFacilityId, fromMs: ms(request.toStartDate), thruMs: ms(request.toEndDate)}
     const checked = evaluate(ctx, userScope, operation, run, target)
     if (checked.refusals.length) denied(checked.refusals[0].code, checked.refusals.map(row => row.message).join("; "))
+    // the approval decides first (not the requester unless the policy allows it; a rule's steps and quorum): the move is
+    // applied only once it is complete
+    const decided = approvals().refusingOwn(
+        () => approvals().decide(KIND, request.productionScheduleChangeId, run, "approve", str(p.reason)),
+        "schedule override " + request.productionScheduleChangeId
+    )
+    if (!decided.complete)
+        return posting.complete(begun.op, run.ownerPartyId, CHANGE, request.productionScheduleChangeId, {
+            resultCode: "WAITING",
+            scheduleChangeId: request.productionScheduleChangeId,
+            workEffortId: operation.workEffortId,
+            approvalId: decided.approvalId,
+            message: "Approved; the override waits for its other approvers"
+        })
     const {changeText} = writeChange(operation, run, target, "SckMove", p, checked, checked.conflicts.length > 0, request)
-    clearOverrideNotices(request)
-    return posting.complete(begun.op, run.ownerPartyId, CHANGE, request.scheduleChangeId, {
+    return posting.complete(begun.op, run.ownerPartyId, CHANGE, request.productionScheduleChangeId, {
         resultCode: "OVERRIDDEN",
-        scheduleChangeId: request.scheduleChangeId,
+        approvalId: decided.approvalId,
+        scheduleChangeId: request.productionScheduleChangeId,
         workEffortId: operation.workEffortId,
         revision: revisionOf(operation) + 1,
         conflicts: checked.conflicts,
@@ -689,17 +702,16 @@ function refuse(p) {
     const settled = posting.settled(begun.op)
     if (settled) return settled
     if (blank(p.reason)) denied("REASON_REQUIRED", "Give the reason for the refusal")
-    call("update#" + CHANGE, {
-        scheduleChangeId: request.scheduleChangeId,
-        statusId: "SchRefused",
-        decidedByUserId: ec.user.userId,
-        decidedDate: ec.user.nowTimestamp,
-        decisionReason: str(p.reason)
-    })
-    clearOverrideNotices(request)
-    return posting.complete(begun.op, request.organizationPartyId, CHANGE, request.scheduleChangeId, {
+    const run = one(WORK, {workEffortId: request.runWorkEffortId})
+    const decided = approvals().refusingOwn(
+        () => approvals().decide(KIND, request.productionScheduleChangeId, run, "refuse", str(p.reason)),
+        "schedule override " + request.productionScheduleChangeId
+    )
+    call("update#" + CHANGE, {productionScheduleChangeId: request.productionScheduleChangeId, statusId: "SchRefused"})
+    return posting.complete(begun.op, request.organizationPartyId, CHANGE, request.productionScheduleChangeId, {
         resultCode: "REFUSED",
-        scheduleChangeId: request.scheduleChangeId,
+        approvalId: decided.approvalId,
+        scheduleChangeId: request.productionScheduleChangeId,
         workEffortId: request.workEffortId,
         message: "Override refused"
     })
@@ -713,11 +725,11 @@ function schedule(p) {
 
 // ===== get#ProductionSchedule =====
 // A requested change for the schedule's list.
-function requestRow(ctx, userScope, change) {
+function requestRow(ctx, userScope, change, approval = null) {
     const operation = one(WORK, {workEffortId: change.workEffortId})
     let conflicts = lib.json(change.conflictsJson, [])
     return {
-        scheduleChangeId: change.scheduleChangeId,
+        scheduleChangeId: change.productionScheduleChangeId,
         workEffortId: change.workEffortId,
         operationName: operation?.workEffortName || change.workEffortId,
         runWorkEffortId: change.runWorkEffortId,
@@ -728,9 +740,14 @@ function requestRow(ctx, userScope, change) {
         toStartText: change.toStartDate ? wall(ms(change.toStartDate)) : "",
         toEndText: change.toEndDate ? wall(ms(change.toEndDate)) : "",
         reason: change.reason || "",
-        requestedByName: userName(change.requestedByUserId),
-        requestedText: change.requestedDate ? wall(ms(change.requestedDate)) : "",
-        decisionReason: change.decisionReason || "",
+        requestedByName: userName(approval?.requestedByUserId || change.createdByUserId),
+        requestedText: approval?.requestedDate
+            ? wall(ms(approval.requestedDate))
+            : change.createdDate
+              ? wall(ms(change.createdDate))
+              : "",
+        decidedByName: userName(approval?.decidedByUserId),
+        decisionReason: approval?.reason || "",
         conflicts,
         conflictText: conflicts.map(row => row.message).join("; "),
         canDecide: change.statusId === "SchRequested" && canOverride()
@@ -857,13 +874,18 @@ function scheduleRead(p) {
     // the override requests waiting at these centers, and the one asked for
     const changeQuery = find(CHANGE).condition("statusId", "SchRequested")
     const requests = centerIds.length ? Array.from(changeQuery.condition("toFacilityId", "in", centerIds).limit(50).list()) : []
-    if (!blank(p.scheduleChangeId) && !requests.some(row => row.scheduleChangeId === p.scheduleChangeId)) {
-        const asked = one(CHANGE, {scheduleChangeId: p.scheduleChangeId})
+    if (!blank(p.scheduleChangeId) && !requests.some(row => row.productionScheduleChangeId === p.scheduleChangeId)) {
+        const asked = one(CHANGE, {productionScheduleChangeId: p.scheduleChangeId})
         if (asked && facilityScope.owns(userScope, asked.organizationPartyId)) requests.unshift(asked)
     }
-    const requestList = requests
-        .filter(row => facilityScope.owns(userScope, row.organizationPartyId))
-        .map(row => requestRow(ctx, userScope, row))
+    const visibleRequests = requests.filter(row => facilityScope.owns(userScope, row.organizationPartyId))
+    // who asked and who decided each, from its approval (WakScheduleChange), in two reads
+    const approvalOf = approvals().latestByRecords(
+        KIND,
+        CHANGE,
+        visibleRequests.map(row => row.productionScheduleChangeId)
+    )
+    const requestList = visibleRequests.map(row => requestRow(ctx, userScope, row, approvalOf.get(row.productionScheduleChangeId)))
     return {
         fromDate: new Date(fromMs),
         thruDate: new Date(thruMs),
@@ -1100,6 +1122,7 @@ function offline(p) {
 }
 const operationsTable = {schedule, read: scheduleRead, offline}
 ;({
+    approvalKinds,
     execute: (op, parameters) => {
         if (!operationsTable[op]) throw new Error("Unknown production schedule operation " + op)
         return operationsTable[op](parameters)

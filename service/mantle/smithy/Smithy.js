@@ -46,8 +46,8 @@ function scopeOf(siteId, a) {
         Array.from(
             find(entity, {siteId, partyId: a.partyId}).conditionDate("fromDate", "thruDate", null).limit(SCAN_LIMIT).list()
         )
-    scope.groupIds = current(M + "SmithyGroupParty").map(row => row.groupId)
-    scope.groupPaths = scope.groupIds.map(groupId => one(M + "SmithyGroup", {groupId})?.groupPath).filter(path => !!path)
+    scope.groupIds = current(M + "SmithyGroupParty").map(row => row.smithyGroupId)
+    scope.groupPaths = scope.groupIds.map(groupId => one(M + "SmithyGroup", {smithyGroupId: groupId})?.groupPath).filter(path => !!path)
     scope.repositoryIds = current(M + "SmithyRepositoryParty").map(row => row.repositoryId)
     const projectIds = Array.from(
         find("mantle.work.effort.WorkEffortParty", {partyId: a.partyId})
@@ -74,16 +74,16 @@ function narrowed(query, scope, kind) {
     // '_' in a path is a wildcard of like, so this takes a little more than the evaluator keeps
     for (const path of scope.groupPaths) open.push(cf().makeCondition(pathField, "like", path + "/%"))
     if (kind === "group") {
-        if (scope.groupIds.length) open.push(cf().makeCondition("groupId", "in", scope.groupIds))
+        if (scope.groupIds.length) open.push(cf().makeCondition("smithyGroupId", "in", scope.groupIds))
         if (scope.partyId) open.push(equals("requestedByPartyId", scope.partyId))
     } else {
-        if (scope.groupIds.length) open.push(cf().makeCondition("groupId", "in", scope.groupIds))
+        if (scope.groupIds.length) open.push(cf().makeCondition("smithyGroupId", "in", scope.groupIds))
         if (scope.repositoryIds.length) open.push(cf().makeCondition("repositoryId", "in", scope.repositoryIds))
         if (scope.partyId) open.push(equals("ownerPartyId", scope.partyId))
     }
     let out = query.condition(any(open))
     if (!scope.partyId) {
-        out = out.condition("hiddenAt", null)
+        out = out.condition("hiddenDate", null)
         if (kind === "group") out = out.condition("statusId", "SmgActive")
     }
     return out
@@ -119,11 +119,11 @@ function below(query, r, a, kind) {
         if (r.rank < RANK.SmrGuest) out = narrowed(out, {...scopeOf(r.group.siteId, a), groupPaths: []}, kind)
         if (kind === "group") out = out.condition("statusId", "SmgActive")
     }
-    if (!r.access.staff && r.rank < RANK.SmrOwner) out = out.condition("hiddenAt", null)
+    if (!r.access.staff && r.rank < RANK.SmrOwner) out = out.condition("hiddenDate", null)
     return out
 }
 /* A group as a caller who may not view it knows it: what a path below it already tells. */
-const groupNamed = g => ({groupId: g.groupId, groupPath: g.groupPath})
+const groupNamed = g => ({groupId: g.smithyGroupId, groupPath: g.groupPath})
 /* A group of a repository's or a group's chain: its view when the caller may view that group itself, else its path. */
 function chainView(g, a) {
     const rights = core.groupRights(g, a)
@@ -132,7 +132,7 @@ function chainView(g, a) {
 function groupView(r, a) {
     const g = r.group
     return {
-        groupId: g.groupId,
+        groupId: g.smithyGroupId,
         groupPath: g.groupPath,
         pathSegment: g.pathSegment,
         name: g.name,
@@ -145,11 +145,19 @@ function groupView(r, a) {
         status: STATUS_CODES[g.statusId] || null,
         hidden: r.hidden,
         // counts are of what the caller may view, as the queries decide it: a role on this group is held below it
-        repositoryCount: below(find(M + "SmithyRepository", {siteId: g.siteId, groupId: g.groupId}), r, a, "repository").count(),
-        subgroupCount: below(find(M + "SmithyGroup", {siteId: g.siteId, parentGroupId: g.groupId}), r, a, "group").count(),
+        repositoryCount: below(find(M + "SmithyRepository", {siteId: g.siteId, smithyGroupId: g.smithyGroupId}), r, a, "repository").count(),
+        subgroupCount: below(find(M + "SmithyGroup", {siteId: g.siteId, parentGroupId: g.smithyGroupId}), r, a, "group").count(),
         revision: Number(g.revision || 1)
     }
 }
+// Storage kind, component detection and the owner's directory classification are independent.
+function artifactKindId(kind) {
+    if (kind === "model") return "SmakModel"
+    if (kind === "dataset") return "SmakDataset"
+    if (kind === "code") return null
+    invalid("artifactKind must be code, model or dataset")
+}
+
 function repositoryView(r) {
     const repo = r.repo
     const hosted = r.git || one(GIT_REPOSITORY, {repositoryId: repo.repositoryId})
@@ -159,9 +167,10 @@ function repositoryView(r) {
         slug: repo.slug,
         name: repo.name,
         description: hosted?.description || "",
+        artifactKind: repo.artifactKindEnumId === "SmakModel" ? "model" : repo.artifactKindEnumId === "SmakDataset" ? "dataset" : "code",
         visibility: VISIBILITY_CODES[repo.visibilityEnumId] || "private",
         effectiveVisibility: VISIBILITY_CODES[VISIBILITY_IDS[r.visibility]],
-        groupId: repo.groupId || null,
+        groupId: repo.smithyGroupId || null,
         ownerHandle: handleOf(repo.siteId, repo.ownerPartyId),
         defaultBranch: hosted?.branch || "main",
         defaultMergeMethod: MERGE_METHODS[hosted?.defaultMergeMethodEnumId] || "merge",
@@ -179,7 +188,8 @@ function repositoryView(r) {
         docsPath: repo.docsPath || "docs",
         pinnedSequence: repo.pinnedSequence == null ? null : Number(repo.pinnedSequence),
         component: repo.componentName ? {name: repo.componentName, version: repo.componentVersion || null} : null,
-        lastPushAt: hosted?.lastUpdateDate || null,
+        // when its refs last changed is the repository's state row (GitRepositoryState), not its configuration
+        lastPushAt: one("moqui.resource.GitRepositoryState", {repositoryId: repo.repositoryId})?.lastUpdateDate || null,
         revision: Number(repo.revision || 1)
     }
 }
@@ -419,9 +429,9 @@ methods.resolveSmithyPath = p => core.resolvePath(p.siteId, p.path)
 methods.getSmithyHome = p => {
     core.site(p.siteId)
     const homeGroupId = one(M + "SmithySite", {siteId: p.siteId})?.homeGroupId
-    const home = homeGroupId ? one(M + "SmithyGroup", {groupId: homeGroupId}) : null
+    const home = homeGroupId ? one(M + "SmithyGroup", {smithyGroupId: homeGroupId}) : null
     const shown = home && home.siteId === p.siteId && core.groupRights(home, core.actor()).canView
-    return {homeGroupId: shown ? home.groupId : null, groupPath: shown ? home.groupPath : null}
+    return {homeGroupId: shown ? home.smithyGroupId : null, groupPath: shown ? home.groupPath : null}
 }
 methods.findGroups = p => {
     core.site(p.siteId)
@@ -440,7 +450,7 @@ methods.findGroups = p => {
             query = query.condition(
                 any(["groupPath", "name"].map(field => cf().makeCondition(field, "like", likeOf(p.query)).ignoreCase()))
             )
-        if (mine && !scope.all) query = query.condition("groupId", "in", scope.groupIds)
+        if (mine && !scope.all) query = query.condition("smithyGroupId", "in", scope.groupIds)
         return narrowed(query, scope, "group").orderBy("groupPath")
     }
     const found = scan(build, pg, row => {
@@ -486,7 +496,7 @@ methods.findGroupMembers = p => {
     // a party's role is the highest of its rows on this group and the groups above; fromPath is where that row is
     const best = new Map()
     for (const g of r.chain)
-        for (const row of find(M + "SmithyGroupParty", {groupId: g.groupId})
+        for (const row of find(M + "SmithyGroupParty", {smithyGroupId: g.smithyGroupId})
             .conditionDate("fromDate", "thruDate", null)
             .limit(SCAN_LIMIT)
             .list()) {
@@ -511,6 +521,7 @@ methods.findRepositories = p => {
     const a = core.actor()
     const scope = scopeOf(p.siteId, a)
     // sorted by path: a stored date of the last push to sort by comes with DG2, and pushed is by path until then
+    const kindId = p.artifactKind == null ? undefined : artifactKindId(p.artifactKind)
     if (p.sort && !["name", "pushed"].includes(p.sort)) invalid("sort must be name or pushed")
     const pg = page(
         p,
@@ -524,7 +535,7 @@ methods.findRepositories = p => {
             flag(p.pinned),
             flag(p.mine),
             p.sort
-        ].join(":")
+        ].join(":") + (p.artifactKind ? ":" + p.artifactKind : "")
     )
     const parent = p.groupId ? core.group(p.groupId, p.siteId) : null
     // stored paths are lower case; the prefix is checked again in the scan, since '_' is a wildcard of like
@@ -541,8 +552,9 @@ methods.findRepositories = p => {
     if (mine && !scope.all && !scope.partyId) return {repositoryList: [], nextCursor: null}
     const build = () => {
         let query = find(M + "SmithyRepository", {siteId: p.siteId})
+        if (kindId !== undefined) query = query.condition("artifactKindEnumId", "equals", kindId)
         if (under) query = query.condition("repositoryPath", "like", under + "%")
-        else if (parent) query = query.condition("groupId", p.groupId)
+        else if (parent) query = query.condition("smithyGroupId", p.groupId)
         if (ownerPartyId) query = query.condition("ownerPartyId", ownerPartyId)
         if (p.query)
             query = query.condition(
@@ -553,7 +565,7 @@ methods.findRepositories = p => {
             // the caller's namespace, the repositories it has a row on, and those of the groups it has a row on
             const own = [equals("ownerPartyId", scope.partyId)]
             if (scope.repositoryIds.length) own.push(cf().makeCondition("repositoryId", "in", scope.repositoryIds))
-            if (scope.groupIds.length) own.push(cf().makeCondition("groupId", "in", scope.groupIds))
+            if (scope.groupIds.length) own.push(cf().makeCondition("smithyGroupId", "in", scope.groupIds))
             query = query.condition(any(own))
         }
         return narrowed(query, scope, "repository").orderBy(flag(p.pinned) ? "pinnedSequence,repositoryPath" : "repositoryPath")
@@ -603,7 +615,7 @@ methods.getRepository = p => {
 
 // ===== code =====
 methods.getTree = p => {
-    core.repository(p.repositoryId, p.siteId)
+    const access = core.repository(p.repositoryId, p.siteId)
     const ref = core.splitRefPath(p.repositoryId, p.refPath)
     const offset = p.offset == null || p.offset === "" ? 0 : Number(p.offset)
     if (!Number.isInteger(offset) || offset < 0) invalid("offset must be a whole number")
@@ -625,7 +637,13 @@ methods.getTree = p => {
     let readme = null
     if (readmeEntry && Number(readmeEntry.size || 0) <= RENDER_LIMIT) {
         const blob = git("get#GitBlob", {repositoryId: p.repositoryId, revision: ref.commitId, path: readmeEntry.path})
-        if (blob.text != null) readme = {path: readmeEntry.path, html: markdown(blob.text)}
+        if (blob.text != null) {
+            readme = {path: readmeEntry.path, html: markdown(blob.text)}
+            if (!ref.path && access.repo.artifactKindEnumId) {
+                const parsed = ec.resource.script("component://mr-mantle/service/mantle/smithy/SmithyCard.js").card(blob.text)
+                if (parsed.metadata.length) readme.card = {html: markdown(parsed.body), metadata: parsed.metadata}
+            }
+        }
     }
     return {
         ...none,
@@ -650,11 +668,17 @@ methods.getBlob = p => {
     const lfs = !!entry.lfs
     const blob = lfs || tooLarge ? {} : git("get#GitBlob", {repositoryId: p.repositoryId, revision: ref.commitId, path: ref.path})
     const shown = blob.text != null ? blob.text : null
+    // Git reports lfsOid only after checking this repository's link and stored bytes.
+    // Otherwise a canonical pointer is just a small text blob. Never look it up across repositories.
+    const pointer = !lfs && size <= 1024 && shown != null
+        ? /^version https:\/\/git-lfs\.github\.com\/spec\/v1\r?\noid sha256:([0-9a-f]{64})\r?\nsize [0-9]+\r?\n?$/.exec(shown)
+        : null
     return {
         ref: refView(ref),
         path: ref.path,
         size,
         binary: lfs ? true : tooLarge ? false : !!blob.binary,
+        ...(lfs ? {lfsOid: entry.lfsOid} : pointer ? {missingLfsOid: pointer[1]} : {}),
         lfs,
         tooLarge,
         text: shown,
@@ -974,9 +998,9 @@ const lockNames = siteId => one(S + "PublicSite", {siteId}, true)
 /* The Owner row a group starts with, or that an approved request gives its requester. */
 function grantOwner(group, partyId, addedByPartyId) {
     const fields = {roleEnumId: "SmrOwner", fromDate: now(), thruDate: null, addedByPartyId}
-    const row = one(M + "SmithyGroupParty", {groupId: group.groupId, partyId}, true)
+    const row = one(M + "SmithyGroupParty", {smithyGroupId: group.smithyGroupId, partyId}, true)
     if (row) forum.update(row, {...fields, revision: Number(row.revision || 1) + 1})
-    else forum.create(M + "SmithyGroupParty", {groupId: group.groupId, partyId, siteId: group.siteId, ...fields, revision: 1})
+    else forum.create(M + "SmithyGroupParty", {smithyGroupId: group.smithyGroupId, partyId, siteId: group.siteId, ...fields, revision: 1})
 }
 /* What a group's row holds beside its path, name, visibility and request: empty on a new group. */
 const GROUP_SETTINGS = [
@@ -994,7 +1018,7 @@ const GROUP_SETTINGS = [
     "maxRepositoryBytes",
     "maxLfsBytes",
     "runnerMinutesMonthly",
-    "hiddenAt",
+    "hiddenDate",
     "hiddenByPartyId",
     "hideReason"
 ]
@@ -1018,13 +1042,13 @@ function makeGroup(g) {
     // an operator's page role is an Owner's everywhere, so an old path holds nothing against one
     const own = {all: !!g.access?.operator}
     const free = parent
-        ? core.siblingFree(siteId, parent.group.groupId, null, pathSegment) && !core.pathHeld(siteId, groupPath, partyId, own)
+        ? core.siblingFree(siteId, parent.group.smithyGroupId, null, pathSegment) && !core.pathHeld(siteId, groupPath, partyId, own)
         : core.nameFree(siteId, pathSegment, partyId, "group", own)
     if (!free) invalid("nameTaken[pathSegment]: That name is taken")
     const statusId = g.statusId || "SmgActive"
     const fields = {
         siteId,
-        parentGroupId: parent?.group.groupId || null,
+        parentGroupId: parent?.group.smithyGroupId || null,
         pathSegment,
         groupPath,
         name,
@@ -1034,10 +1058,10 @@ function makeGroup(g) {
         requestedByPartyId: partyId,
         requestReason: text(g.reason) || null,
         decidedByPartyId: null,
-        decidedAt: null,
+        decidedDate: null,
         decisionReason: null,
         createdByPartyId: partyId,
-        createdAt: now(),
+        createdDate: now(),
         revision: 1
     }
     // a refused request's path is free: its row, which the path's unique index holds, is taken over, with nothing of
@@ -1046,7 +1070,7 @@ function makeGroup(g) {
     const created = refused
         ? forum.update(refused, {...Object.fromEntries(GROUP_SETTINGS.map(name => [name, null])), ...fields})
         : sequenced(M + "SmithyGroup", fields)
-    if (refused) find(M + "SmithyGroupParty", {groupId: refused.groupId}).deleteAll()
+    if (refused) find(M + "SmithyGroupParty", {smithyGroupId: refused.smithyGroupId}).deleteAll()
     // the path is taken: a redirect from it ends
     core.releasePath(siteId, groupPath)
     // an active top-level group has an Owner from the start; a subgroup's Owners are its parent's
@@ -1063,13 +1087,14 @@ function createGroup(p) {
     else if (!access.owner) fail("Unauthorized", "accessDenied: Only the site's owner makes a group")
     lockNames(p.siteId)
     const created = makeGroup({...p, partyId, access, parent, parentField: "parentGroupId"})
-    return {groupId: created.groupId, groupPath: created.groupPath}
+    return {groupId: created.smithyGroupId, groupPath: created.groupPath}
 }
 /* A new repository after its caller's own checks (who may make it, the policy and the limits): the name rules, the
    visibility's ceiling, the hosted repository (a new one of repositoryKind, or with bindRepositoryId one that is
    there), the Smithy row and the path. r: siteId, partyId, access, parent (a group's rights; none: the namespace of
    partyId), slug, name, description, visibility, repositoryKind, branch, bindRepositoryId. */
 function makeRepository(r) {
+    const artifactKindEnumId = artifactKindId(r.artifactKind ?? "code")
     const {siteId, partyId, parent} = r
     if (parent && parent.group.statusId !== "SmgActive") invalid("policyRefused[groupId]: The group is not active")
     const namespace = parent ? parent.group.groupPath : handleOf(siteId, partyId)
@@ -1093,7 +1118,7 @@ function makeRepository(r) {
             .count() >= core.GROUP_REPOSITORY_LIMIT
     )
         invalid("quotaExceeded: The group has as many repositories as a group may have")
-    if (!pathFree(siteId, parent?.group.groupId || null, parent ? null : partyId, slug, repositoryPath, partyId, r.access))
+    if (!pathFree(siteId, parent?.group.smithyGroupId || null, parent ? null : partyId, slug, repositoryPath, partyId, r.access))
         invalid("nameTaken[slug]: That name is taken")
     let repositoryId = text(r.bindRepositoryId)
     if (repositoryId) {
@@ -1136,11 +1161,12 @@ function makeRepository(r) {
     const created = forum.create(M + "SmithyRepository", {
         repositoryId,
         siteId,
-        groupId: parent?.group.groupId || null,
+        smithyGroupId: parent?.group.smithyGroupId || null,
         ownerPartyId: parent ? null : partyId,
         slug,
         name,
         visibilityEnumId,
+        artifactKindEnumId,
         issuesEnabled: "N",
         mergeRequestsEnabled: "Y",
         pipelinesEnabled: "N",
@@ -1148,7 +1174,7 @@ function makeRepository(r) {
         docsEnabled: "N",
         nextIssueNumber: 1,
         createdByPartyId: partyId,
-        createdAt: now(),
+        createdDate: now(),
         revision: 1
     })
     core.setPath(created, {repositoryPath})
@@ -1200,6 +1226,7 @@ const kit = {
     lockNames,
     makeGroup,
     makeRepository,
+    artifactKindId,
     pathFree,
     MERGE_METHODS,
     GIT_REPOSITORY,

@@ -114,10 +114,18 @@ const kinds = {
         revision(recordId) {
             const change = one(CHANGE, {employmentChangeId: recordId})
             if (!change) return "0"
+            // the salary asked for is the change's EmploymentChangePay (K5): a change of it is a change of the request
+            const pay = one("mantle.humanres.employment.EmploymentChangePay", {employmentChangeId: recordId})
             const salaries = rows("mantle.humanres.employment.EmploymentSalary", {
                 partyRelationshipId: change.partyRelationshipId
             })
-            return String(ms(change.lastUpdatedStamp) ?? 0) + ":pay:" + maxStamp(salaries)
+            return (
+                String(ms(change.lastUpdatedStamp) ?? 0) +
+                ":" +
+                String(ms(pay?.lastUpdatedStamp) ?? 0) +
+                ":pay:" +
+                maxStamp(salaries)
+            )
         },
         describe(recordId) {
             const change = one(CHANGE, {employmentChangeId: recordId})
@@ -173,7 +181,7 @@ const kinds = {
             const correction = one(ATTENDANCE_CORRECTION, {attendanceCorrectionId: recordId})
             if (!correction) return {label: "attendance correction " + recordId}
             const personName = personNameOf(correction.partyId)
-            const dayText = lib.calendarDateText(correction.attendanceDate)
+            const dayText = lib.calendarDateText(correction.attendanceDay)
             const minutes = Number(correction.workedMinutes || 0)
             const workedText = Math.floor(minutes / 60) + ":" + String(minutes % 60).padStart(2, "0")
             return {

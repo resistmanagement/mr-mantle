@@ -207,6 +207,18 @@ General Order Placement and eCommerce Usage
             <!-- a sales quote not yet placed is its own verbs' (SalesQuoteGuard.js; MR Upgrade round 2) -->
             <set field="quoteRefusal" from="ec.resource.script('component://mr-mantle/service/mantle/order/SalesQuoteGuard.js').refusalOf(orderId)"/>
             <if condition="quoteRefusal"><return error="true" message="${quoteRefusal}"/></if>
+            <!-- a person's call (Order Detail, Order Items, REST): the order's organization and the edit permission of the
+                part's direction, no status (its own actions change it), and for its ship-to a part still editable and an
+                address of its parties; a customer's own cart only its shipping (OrderNotes.js requirePartChange; mr-moqui
+                plans/Big-Reviews1.md 2.1); Mantle's own callers beneath pass. The fields given are the parameters given. -->
+            <script><![CDATA[
+                if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall()) {
+                    const partChanges = {}
+                    for (const name of Array.from(ec.service.getServiceDefinition('mantle.order.OrderServices.update#OrderPart').inParameterNames))
+                        if (name !== 'orderId' && name !== 'orderPartSeqId' && context[name] != null) partChanges[name] = context[name]
+                    ec.resource.script('component://mr-mantle/service/mantle/order/OrderNotes.js').requirePartChange(orderId, orderPartSeqId, partChanges)
+                }
+            ]]></script>
             <entity-find-one entity-name="mantle.party.PartyRole" value-field="customerOrgRole">
                 <field-map field-name="partyId" from="customerPartyId"/><field-map field-name="roleTypeId" value="OrgInternal"/></entity-find-one>
             <if condition="customerOrgRole != null">
@@ -220,10 +232,14 @@ General Order Placement and eCommerce Usage
     <!-- ======================================== -->
 
     <service verb="get" noun="OrderItemTotal">
+        <description>The line's amount and quantity, and its total rounded half up to the digits of the order's currency (two for
+            USD and EUR, three for KWD, none for JPY), so that the part, the order, the checkout and the invoice add the same
+            amounts (mr-moqui plans/Big-Reviews1.md 3.6).</description>
         <in-parameters>
             <parameter name="orderItem" type="EntityValue"><description>Can be a view-entity with OrderItem and at least
                 the fields orderId, orderItemSeqId, unitAmount, quantity, selectedAmount.</description></parameter>
             <parameter name="getChildrenTotals" type="Boolean" default="false"/>
+            <parameter name="currencyUomId"><description>The order's currency, read from its header when not given.</description></parameter>
         </in-parameters>
         <out-parameters>
             <parameter name="combinedAmount" type="BigDecimal"><description>unitAmount (default 0.0) * selectedAmount (default 1.0)</description></parameter>
@@ -243,10 +259,14 @@ General Order Placement and eCommerce Usage
             <set field="combinedAmount" from="toDecimal(orderItem.unitAmount ?? '0.0').multiply(selectedAmountFactor)"/>
 
             <set field="combinedQuantity" from="toDecimal(orderItem.quantity ?? '1.0').multiply(selectedAmountFactor)"/>
-            <!-- NOTE: also a sales/VAT tax calculation concern on item vs invoice level, but using 2 digits so consistent across order, invoice, GL TX entry
-                (tax should generally be calculated to 3 digits on the item level then summed and rounded to 2 digits to get a tax total) -->
-            <!-- NOTE: CurrencyRoundingMarker scale here may vary by currency, make configurable -->
-            <set field="itemTotal" from="combinedQuantity.multiply(orderItem.unitAmount ?? '0.0').setScale(2, 'HALF_UP')"/>
+            <if condition="!currencyUomId &amp;&amp; orderItem.orderId">
+                <entity-find-one entity-name="mantle.order.OrderHeader" value-field="currencyHeader" disable-authz="true">
+                    <field-map field-name="orderId" from="orderItem.orderId"/><select-field field-name="currencyUomId"/></entity-find-one>
+                <set field="currencyUomId" from="currencyHeader?.currencyUomId"/>
+            </if>
+            <!-- rounded to the currency's digits, as the invoice's lines and their GL entries are, so that order, invoice and
+                payment agree (tax should generally be calculated to more digits on the item level and the total rounded) -->
+            <set field="itemTotal" from="ec.l10n.roundCurrency(combinedQuantity.multiply(orderItem.unitAmount ?? '0.0'), currencyUomId || null)"/>
             <if condition="getChildrenTotals">
                 <!-- recursively get total of child OrderItems -->
                 <!-- don't use relationship, allow view-entities, etc <entity-find-related value-field="orderItem" relationship-name="Child#OrderItem" list="childOrderItemList"/> -->
@@ -259,7 +279,7 @@ General Order Placement and eCommerce Usage
                 <set field="promoQuantityUsed" from="toDecimal('0.0')"/>
                 <iterate list="childOrderItemList" entry="childOrderItem">
                     <service-call name="mantle.order.OrderServices.get#OrderItemTotal" out-map="getOitResult" out-map-add-to-existing="false"
-                            in-map="{orderItem:childOrderItem, getChildrenTotals:true}"/>
+                            in-map="{orderItem:childOrderItem, getChildrenTotals:true, currencyUomId:currencyUomId}"/>
                     <set field="childrenTotal" from="childrenTotal.add(getOitResult.itemPlusChildrenTotal)"/>
                     <if condition="childOrderItem.isPromo == 'Y' || getOitResult.hasPromo"><set field="hasPromo" from="true"/></if>
                     <set field="promoQuantityUsed" from="promoQuantityUsed.add(childOrderItem.promoQuantity ?? '0.0').add(getOitResult.promoQuantityUsed)"/>
@@ -270,11 +290,62 @@ General Order Placement and eCommerce Usage
         </actions>
     </service>
 
+    <service verb="get" noun="OrderTotals" allow-remote="false">
+        <description>An order's totals by kind, each the sum of its lines' totals as get#OrderItemTotal rounds them to the
+            order's currency, so they add up to the part totals and the grandTotal the order keeps, and a checkout asks what
+            the order records (mr-moqui plans/Big-Reviews1.md 3.6). A line is tax (ItemSalesTax, ItemVatTax), shipping
+            (ItemShipping), a discount (a promotion's line, ItemDiscount, ItemDiscountAppease, ItemPromoDiscount or
+            ItemCouponCredit) or a product (any other line), by OrderItemKinds.js. One part's when
+            orderPartSeqId is given. It checks no access: the caller has reached the order.</description>
+        <in-parameters>
+            <parameter name="orderId" required="true"/>
+            <parameter name="orderPartSeqId"/>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="currencyUomId"/>
+            <parameter name="productTotal" type="BigDecimal"/>
+            <parameter name="discountTotal" type="BigDecimal"/>
+            <parameter name="shippingTotal" type="BigDecimal"><description>Null when there is no shipping line.</description></parameter>
+            <parameter name="taxTotal" type="BigDecimal"><description>Null when there is no tax line.</description></parameter>
+            <parameter name="grandTotal" type="BigDecimal"/>
+        </out-parameters>
+        <actions>
+            <entity-find-one entity-name="mantle.order.OrderHeader" value-field="orderHeader"/>
+            <if condition="orderHeader == null"><return error="true" message="Order ${orderId} not found"/></if>
+            <set field="currencyUomId" from="orderHeader.currencyUomId"/>
+            <entity-find entity-name="mantle.order.OrderItem" list="orderItemList">
+                <econdition field-name="orderId"/><econdition field-name="orderPartSeqId" ignore-if-empty="true"/></entity-find>
+            <set field="productTotal" from="toDecimal(0)"/>
+            <set field="discountTotal" from="toDecimal(0)"/>
+            <set field="shippingTotal" from="null"/>
+            <set field="taxTotal" from="null"/>
+            <set field="grandTotal" from="toDecimal(0)"/>
+            <script>const orderItemKinds = ec.resource.script('component://mr-mantle/service/mantle/order/OrderItemKinds.js')</script>
+            <iterate list="orderItemList" entry="orderItem">
+                <service-call name="mantle.order.OrderServices.get#OrderItemTotal" out-map="itemTotalOut" out-map-add-to-existing="false"
+                        in-map="{orderItem:orderItem, currencyUomId:currencyUomId}"/>
+                <set field="itemTotal" from="itemTotalOut.itemTotal ?? toDecimal(0)"/>
+                <set field="grandTotal" from="grandTotal.add(itemTotal)"/>
+                <set field="itemKind" from="orderItemKinds.kindOf(orderItem)"/>
+                <if condition="itemKind == 'tax'"><then>
+                    <set field="taxTotal" from="(taxTotal ?? toDecimal(0)).add(itemTotal)"/>
+                </then><else-if condition="itemKind == 'shipping'">
+                    <set field="shippingTotal" from="(shippingTotal ?? toDecimal(0)).add(itemTotal)"/></else-if>
+                <else-if condition="itemKind == 'discount'">
+                    <set field="discountTotal" from="discountTotal.add(itemTotal)"/></else-if>
+                <else><set field="productTotal" from="productTotal.add(itemTotal)"/></else></if>
+            </iterate>
+        </actions>
+    </service>
+
     <service verb="create" noun="OrderItem">
         <!-- NOTE had transaction="cache" but causing issues with updating single Payment amount and sometimes part/header total when there are multiple promotions active (ie New Customer and BOGO) -->
         <in-parameters>
             <parameter name="orderId" required="true"/>
             <auto-parameters entity-name="mantle.order.OrderItem" include="nonpk"/>
+            <!-- the line's price list and rule keep their parameter names; its fields are named for their entities (K3) -->
+            <parameter name="priceListId"/>
+            <parameter name="priceRuleId"/>
             <parameter name="orderPartSeqId" required="true"/>
             <parameter name="itemTypeEnumId" default-value="ItemProduct"/>
             <parameter name="quantity" type="BigDecimal" default="1"/>
@@ -342,6 +413,8 @@ General Order Placement and eCommerce Usage
                 productStandardCostId=snapshot.sales &amp;&amp; snapshot.costAvailable?snapshot.productStandardCostId:null
                 if(snapshot.sales &amp;&amp; snapshot.costAvailable) { standardCost=snapshot.unitCost; ec.context.putAll({standardCost_changeReason:'Approved standard estimate at line creation',productStandardCostId_changeReason:'Approved standard estimate at line creation'}) }
             </script></if>
+            <set field="productPriceListId" from="priceListId ?? productPriceListId ?? null"/>
+            <set field="productPriceRuleId" from="priceRuleId ?? productPriceRuleId ?? null"/>
             <service-call name="create#mantle.order.OrderItem" in-map="context" out-map="context"/>
         </actions>
     </service>
@@ -360,6 +433,9 @@ General Order Placement and eCommerce Usage
         <in-parameters>
             <auto-parameters include="pk" required="true"/>
             <auto-parameters include="nonpk"/>
+            <!-- the line's price list and rule keep their parameter names; its fields are named for their entities (K3) -->
+            <parameter name="priceListId"/>
+            <parameter name="priceRuleId"/>
             <parameter name="unitAmount_changeReason"/>
             <parameter name="quantity_changeReason"/>
             <parameter name="requireInventory" type="Boolean">
@@ -560,6 +636,8 @@ General Order Placement and eCommerce Usage
                 } else if(productStandardCostId &amp;&amp; sales) standardCost=current.standardCost
                 else if(!sales) productStandardCostId=null
             </script>
+            <if condition="context.containsKey('priceListId')"><set field="productPriceListId" from="priceListId"/></if>
+            <if condition="context.containsKey('priceRuleId')"><set field="productPriceRuleId" from="priceRuleId"/></if>
             <service-call name="update#mantle.order.OrderItem" in-map="context"/>
             <!-- leave this out, may be nice to have a way to easily ignore messages from a specific service call: <message>Order item ${orderItemSeqId} updated</message> -->
         </actions>
@@ -612,9 +690,9 @@ General Order Placement and eCommerce Usage
                         orderPartSeqId:orderItem.orderPartSeqId}"/>
 
             <if condition="priceOut.priceAvailable"><then>
-                <if condition="orderItem.unitAmount == null || !toDecimal(priceOut.price).eq(orderItem.unitAmount) || orderItem.productPriceId !== priceOut.productPriceId || orderItem.priceListId !== priceOut.priceListId || orderItem.priceRuleId !== priceOut.priceRuleId">
+                <if condition="orderItem.unitAmount == null || !toDecimal(priceOut.price).eq(orderItem.unitAmount) || orderItem.productPriceId !== priceOut.productPriceId || orderItem.productPriceListId !== priceOut.priceListId || orderItem.productPriceRuleId !== priceOut.priceRuleId">
                     <service-call name="update#mantle.order.OrderItem" in-map="{orderId:orderId, orderItemSeqId:orderItem.orderItemSeqId,
-                        unitAmount:priceOut.price, unitListPrice:priceOut.listPrice, productPriceId:priceOut.productPriceId, priceListId:priceOut.priceListId, priceRuleId:priceOut.priceRuleId, isModifiedPrice:'N'}"/>
+                        unitAmount:priceOut.price, unitListPrice:priceOut.listPrice, productPriceId:priceOut.productPriceId, productPriceListId:priceOut.priceListId, productPriceRuleId:priceOut.priceRuleId, isModifiedPrice:'N'}"/>
                 </if>
             </then><else>
                 <message type="warning">No price found for Product ${orderItem.productId} on Order Item ${orderId}:${orderItemSeqId}, not resetting</message>
@@ -985,6 +1063,20 @@ General Order Placement and eCommerce Usage
                 <set field="orderPart" from="orderPartList[0]"/>
                 <set field="orderPartSeqId" from="orderPart.orderPartSeqId"/>
             </else></if>
+            <!-- a person's call (Order Detail, REST): the order's organization and the edit permission of the part's
+                direction, for its ship-to a part still editable and an address of its parties or facility, and the payment's
+                methods only while it is promised: a paying one of its customer or bill-to party, a receiving one of its seller
+                (a supplier's current bank account) (OrderNotes.js requirePartChange, PaymentRuns.js requireMethods; mr-moqui
+                plans/Big-Reviews1.md 2.1); a blank leaves a field as it is here. Mantle's own callers beneath (checkout,
+                returns) pass -->
+            <script>if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall())
+                ec.resource.script('component://mr-mantle/service/mantle/order/OrderNotes.js').requirePartChange(orderId, orderPartSeqId,
+                    {postalContactMechId: shippingPostalContactMechId || null, telecomContactMechId: shippingTelecomContactMechId || null,
+                        facilityId: shippingFacilityId || null, carrierAndShipmentMethod: carrierAndShipmentMethod || null,
+                        carrierPartyId: carrierPartyId || null, shipmentMethodEnumId: shipmentMethodEnumId || null,
+                        paymentId: paymentId || null, paymentInstrumentEnumId: paymentInstrumentEnumId || null,
+                        paymentMethodId: paymentMethodId || null, toPaymentMethodId: toPaymentMethodId || null,
+                        finAccountId: finAccountId || null})</script>
 
             <if condition="shippingPostalContactMechId &amp;&amp; !shippingTelecomContactMechId">
                 <entity-find-one entity-name="mantle.party.contact.PostalAddress" value-field="shippingPostalAddress">
@@ -1081,6 +1173,9 @@ General Order Placement and eCommerce Usage
         </actions>
     </service>
     <service verb="add" noun="OrderPartPayment">
+        <description>A payment of an order part, from its customer (or bill-to) to its vendor, or its settlement term's
+            payments. On a person's call (REST) the payment rule of create#Payment holds (PaymentRuns.js
+            requirePersonPayment).</description>
         <in-parameters>
             <auto-parameters entity-name="mantle.account.payment.Payment" include="nonpk"><exclude field-name="amountUomId"/>
                 <exclude field-name="fromPartyId"/><exclude field-name="toPartyId"/></auto-parameters>
@@ -1108,6 +1203,13 @@ General Order Placement and eCommerce Usage
 
             <set field="amountUomId" from="orderHeader.currencyUomId"/>
             <set field="toPartyId" from="orderPart.vendorPartyId"/>
+            <!-- a person's call (REST): the payment rule of create#Payment, the part's bill-to (else its customer) paying its
+                vendor, a method of the customer or a bill-to party (PaymentRuns.js requirePersonPayment, as
+                OrderNotes.js requirePayer) -->
+            <script>if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall())
+                ec.resource.script('component://mr-mantle/service/mantle/account/PaymentRuns.js').requirePersonPayment(
+                    {fromPartyId, toPartyId, statusId, paymentMethodId, toPaymentMethodId, finAccountId,
+                        payers: [orderPart.customerPartyId].concat(Array.from(billToList || []).map((row) => row.partyId))})</script>
 
             <if condition="settlementTermId">
                 <entity-find-one entity-name="mantle.account.invoice.SettlementTerm" value-field="settlementTerm" cache="true"/>
@@ -1756,6 +1858,57 @@ General Order Placement and eCommerce Usage
             <script>ec.resource.script('component://mr-mantle/service/mantle/order/OrderNotes.js').execute('removePartParty', context)</script>
         </actions>
     </service>
+    <!-- An order's ship-to (mr-moqui plans/Big-Reviews1.md 2.1, G:B2-5): the party's contact services no longer change an
+        order; Order Detail's address dialog and validate#PostalAddress's correction set it here -->
+    <service verb="set" noun="OrderPartAddress" allow-remote="false">
+        <description>An order's ship-to address (OrderPart.postalContactMechId): on the part named, and on each part that had
+            replacesContactMechId (when none is given, each part with no address yet), as the party's address services did
+            before. The order's organization, as create#OrderNote (ORDER_UNAVAILABLE, also for a part named that is not the
+            order's); the edit permission of each changed part's direction (SALES_ORDER_EDIT on a sales part,
+            PURCHASE_ORDER_EDIT on a purchase part: PERMISSION_DENIED); a part named that is no longer editable, or none left
+            to change, is refused (PART_NOT_EDITABLE: editable are Order Detail's statuses, get#OrderDisplayInfo's
+            editableStatusIds), and a part found by its old address that is no longer editable keeps the address it was sent
+            to. The address is a current one of the parts' customer or ship-to party (CustomerShipTo), of their facility, or
+            the replacement of replacesContactMechId (ContactMech.replacesContactMechId); else ADDRESS_UNAVAILABLE.</description>
+        <in-parameters>
+            <parameter name="orderId" required="true"/>
+            <parameter name="orderPartSeqId"/>
+            <parameter name="postalContactMechId" required="true"/>
+            <parameter name="replacesContactMechId"><description>The address the parts had (an address changed, or corrected
+                by validation): each part with it gets the new one</description></parameter>
+            <parameter name="openOnly" type="Boolean"><description>A correction (validate#PostalAddress): a part no longer
+                editable keeps its address with no refusal; the organization and the permission are still refused</description></parameter>
+        </in-parameters>
+        <out-parameters><parameter name="orderPartSeqIds" type="List"/></out-parameters>
+        <actions>
+            <set field="orderPartSeqIds" from="ec.resource.script('component://mr-mantle/service/mantle/order/OrderNotes.js')
+                    .execute('setPartAddress', context).orderPartSeqIds"/>
+        </actions>
+    </service>
+    <service verb="store" noun="OrderPartAddress" allow-remote="false">
+        <description>Order Detail's ship-to dialogs: the order checked first (its organization, ORDER_UNAVAILABLE; the edit
+            permission of the part's direction, PERMISSION_DENIED; a part still editable, PART_NOT_EDITABLE), then the address
+            in contactInfo (store#PartyContactInfo's fields) stored for the order's customer or ship-to party (another party
+            is PARTY_UNAVAILABLE), beneath this service, so the order's editor needs no right to change the customer itself;
+            then the parts sent to it as set#OrderPartAddress sends them (the part named, or each that had the address
+            changed, contactInfo.postalContactMechId).</description>
+        <in-parameters>
+            <parameter name="orderId" required="true"/>
+            <parameter name="orderPartSeqId"/>
+            <parameter name="contactInfo" type="Map" required="true"><description>store#PartyContactInfo's parameters; partyId
+                defaults to the part's customer</description></parameter>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="postalContactMechId"/>
+            <parameter name="orderPartSeqIds" type="List"/>
+        </out-parameters>
+        <actions>
+            <set field="out" from="ec.resource.script('component://mr-mantle/service/mantle/order/OrderNotes.js')
+                    .execute('storePartAddress', context)"/>
+            <set field="postalContactMechId" from="out.postalContactMechId"/>
+            <set field="orderPartSeqIds" from="out.orderPartSeqIds"/>
+        </actions>
+    </service>
 
     <service verb="autoApprove" noun="OrdersDelayed" authenticate="anonymous-all">
         <description>ServiceJob service (see default jobName 'autoApprove_OrdersDelayed') to try auto-approval for Placed orders in ProductStore with
@@ -2339,7 +2492,7 @@ General Order Placement and eCommerce Usage
                         quantity:itemQuantity.subtract(quantityCancelled)}"/>
                 </then><else>
                     <!-- quantity doesn't match, leave quantity alone and prorate unitAmount -->
-                    <set field="newUnitAmount" from="toDecimal(childOrderItem.unitAmount ?? 0).subtract(childCancelRatio.multiply(childOrderItem.unitAmount ?? 0).setScale(2, 'HALF_UP'))"/>
+                    <set field="newUnitAmount" from="toDecimal(childOrderItem.unitAmount ?? 0).subtract(ec.l10n.roundCurrency(childCancelRatio.multiply(childOrderItem.unitAmount ?? 0), orderItem.header?.currencyUomId || null))"/>
                     <service-call name="update#mantle.order.OrderItem" in-map="{orderId:orderId,
                         orderItemSeqId:childOrderItem.orderItemSeqId, unitAmount:newUnitAmount}"/>
                 </else></if>
@@ -2631,7 +2784,7 @@ General Order Placement and eCommerce Usage
                         quantity:itemQuantity.subtract(quantityCancelled)}"/>
                 </then><else>
                     <!-- quantity doesn't match, leave quantity alone and prorate unitAmount -->
-                    <set field="newUnitAmount" from="toDecimal(childOrderItem.unitAmount ?? 0).subtract(childCancelRatio.multiply(childOrderItem.unitAmount ?? 0).setScale(2, 'HALF_UP'))"/>
+                    <set field="newUnitAmount" from="toDecimal(childOrderItem.unitAmount ?? 0).subtract(ec.l10n.roundCurrency(childCancelRatio.multiply(childOrderItem.unitAmount ?? 0), orderItem.header?.currencyUomId || null))"/>
                     <service-call name="update#mantle.order.OrderItem" in-map="{orderId:orderId,
                         orderItemSeqId:childOrderItem.orderItemSeqId, unitAmount:newUnitAmount}"/>
                 </else></if>
@@ -2740,7 +2893,7 @@ General Order Placement and eCommerce Usage
             <parameter name="baseOrderId" required="true" default="orderId"/>
             <parameter name="orderId"/>
             <auto-parameters entity-name="mantle.order.OrderHeader" include="nonpk">
-                <exclude field-name="parentOrderId"/><exclude field-name="lastOrderedDate"/></auto-parameters>
+                <exclude field-name="parentOrderId"/></auto-parameters>
             <auto-parameters entity-name="mantle.order.OrderPart" include="nonpk"/>
             <parameter name="requiredByDate" type="Timestamp"/>
             <parameter name="statusId" default-value="OrderOpen"/>
@@ -2774,15 +2927,9 @@ General Order Placement and eCommerce Usage
             <!-- set or clear fields related to order cloning and recurrence -->
             <set field="orderHeader.parentOrderId" from="baseOrderId"/>
             <set field="orderHeader.leadOrderId" from="null"/>
-            <set field="orderHeader.recurCronExpression" from="null"/>
-            <set field="orderHeader.lastOrderedDate" from="null"/>
-            <set field="orderHeader.recurAutoInvoice" from="null"/>
-            <!-- Sales' recurrence fields (impl-sales P16, entity/order/OrderAndPurchaseAndReturnExtensions.xml) are a base's own, never a copy's -->
-            <script><![CDATA[
-                for (const field of ['recurTimeZone', 'recurFromDate', 'recurThruDate', 'recurPausedDate', 'recurResumedDate',
-                        'recurAgreementId', 'recurRevision', 'recurFailureDate', 'recurFailureMessage', 'recurOccurrenceDate'])
-                    orderHeader.set(field, null)
-            ]]></script>
+            <!-- a base's recurrence is its OrderRecurrence row, never copied; the occurrence a generated order was made for is set by
+                create#RecurringOrder -->
+            <set field="orderHeader.recurOccurrenceDate" from="null"/>
 
             <if condition="clearDates">
                 <!-- set the fields even if null, don't do this for other fields -->
@@ -2790,7 +2937,6 @@ General Order Placement and eCommerce Usage
                 <set field="orderHeader.placedDate" from="placedDate"/>
                 <set field="orderHeader.approvedDate" from="approvedDate"/>
                 <set field="orderHeader.completedDate" from="completedDate"/>
-                <!-- don't set this on clones, used for recurring orders to track last date/time of clone/recurrence: <set field="orderHeader.lastOrderedDate" from="lastOrderedDate"/> -->
             </if>
 
             <!-- create new OrderHeader -->
@@ -2920,8 +3066,10 @@ General Order Placement and eCommerce Usage
                 }
             ]]></script>
 
-            <!-- update OrderHeader -->
-            <service-call name="update#mantle.order.OrderHeader" in-map="context"/>
+            <!-- the base's recurrence (OrderRecurrence, K5): made with the first cadence, changed after -->
+            <service-call name="store#mantle.order.OrderRecurrence" in-map="Object.assign({orderId:orderId,
+                recurCronExpression:recurCronExpression, recurAutoInvoice:recurAutoInvoice},
+                lastOrderedDate != null ? {lastOrderedDate:lastOrderedDate} : {})"/>
 
             <!-- cancel reservations if there are any -->
             <service-call name="mantle.product.AssetServices.remove#OrderReservations" in-map="{orderId:orderId}"/>
@@ -2940,7 +3088,8 @@ General Order Placement and eCommerce Usage
             inside its dates and not paused; a base without those fields as before) and is ordered in its own transaction, one
             after another: a base that fails is named in the log and on the base, and the next one runs.</description>
         <actions>
-            <entity-find entity-name="mantle.order.OrderHeader" list="orderHeaderList" cache="false">
+            <!-- the bases: an approved order with its recurrence (OrderRecurrence, K5) -->
+            <entity-find entity-name="mantle.order.OrderHeaderAndRecurrence" list="orderHeaderList" cache="false">
                 <econdition field-name="statusId" value="OrderApproved"/>
                 <econdition field-name="recurCronExpression" operator="is-not-null"/>
                 <econdition field-name="recurPausedDate" operator="is-null"/>
@@ -2984,8 +3133,12 @@ General Order Placement and eCommerce Usage
             <parameter name="orderId"/>
         </out-parameters>
         <actions>
-            <!-- lock the order  -->
-            <entity-find-one entity-name="mantle.order.OrderHeader" value-field="baseOrderHeader" for-update="true">
+            <!-- lock the order, then its recurrence (OrderRecurrence, K5), read as the base with its recurrence -->
+            <entity-find-one entity-name="mantle.order.OrderHeader" value-field="lockedOrderHeader" for-update="true">
+                <field-map field-name="orderId" from="baseOrderId"/></entity-find-one>
+            <entity-find-one entity-name="mantle.order.OrderRecurrence" value-field="baseRecurrence" for-update="true">
+                <field-map field-name="orderId" from="baseOrderId"/></entity-find-one>
+            <entity-find-one entity-name="mantle.order.OrderHeaderAndRecurrence" value-field="baseOrderHeader">
                 <field-map field-name="orderId" from="baseOrderId"/></entity-find-one>
 
             <if condition="!baseOrderHeader?.recurCronExpression">
@@ -3034,11 +3187,11 @@ General Order Placement and eCommerce Usage
             <!-- Place the Order; auto-invoice bills it once it is approved (SalesRecurrence.secas.xml), now or later -->
             <service-call name="mantle.order.OrderServices.place#Order" in-map="{orderId:orderId, requireInventory:false}"/>
 
-            <!-- set lastOrderedDate on recurring order; a run that made its order clears the last failure -->
-            <set field="baseOrderHeader.lastOrderedDate" from="ec.user.nowTimestamp"/>
-            <set field="baseOrderHeader.recurFailureDate" from="null"/>
-            <set field="baseOrderHeader.recurFailureMessage" from="null"/>
-            <entity-update value-field="baseOrderHeader"/>
+            <!-- set lastOrderedDate on the base's recurrence; a run that made its order clears the last failure -->
+            <set field="baseRecurrence.lastOrderedDate" from="ec.user.nowTimestamp"/>
+            <set field="baseRecurrence.recurFailureDate" from="null"/>
+            <set field="baseRecurrence.recurFailureMessage" from="null"/>
+            <entity-update value-field="baseRecurrence"/>
         </actions>
     </service>
 
@@ -3330,7 +3483,8 @@ General Order Placement and eCommerce Usage
             <entity-find entity-name="mantle.order.OrderItem" list="orderItemList">
                 <econdition field-name="orderId"/><econdition field-name="orderPartSeqId"/></entity-find>
             <iterate list="orderItemList" entry="orderItem">
-                <service-call name="mantle.order.OrderServices.get#OrderItemTotal" out-map="itemTotalOut" in-map="{orderItem:orderItem}"/>
+                <service-call name="mantle.order.OrderServices.get#OrderItemTotal" out-map="itemTotalOut"
+                        in-map="{orderItem:orderItem, currencyUomId:orderHeader?.currencyUomId}"/>
                 <set field="totalSum" from="totalSum.add(itemTotalOut.itemTotal ?? 0)"/>
             </iterate>
 
@@ -3601,27 +3755,12 @@ General Order Placement and eCommerce Usage
             <entity-find-one entity-name="mantle.product.Product" value-field="product" cache="true">
                 <field-map field-name="productId" from="orderItem.productId"/></entity-find-one>
             <if condition="!product?.amountUomId || product.amountUomId == orderItem.quantityUomId"><return/></if>
-            <!-- the conversion read here, not through convert#Uom, which fails when there is none -->
-            <entity-find entity-name="moqui.basic.UomConversion" list="forward" cache="true">
-                <date-filter/>
-                <econdition field-name="uomId" from="orderItem.quantityUomId"/>
-                <econdition field-name="toUomId" from="product.amountUomId"/>
-                <order-by field-name="-fromDate"/>
-            </entity-find>
-            <entity-find entity-name="moqui.basic.UomConversion" list="backward" cache="true">
-                <date-filter/>
-                <econdition field-name="uomId" from="product.amountUomId"/>
-                <econdition field-name="toUomId" from="orderItem.quantityUomId"/>
-                <order-by field-name="-fromDate"/>
-            </entity-find>
-            <if condition="forward.length &amp;&amp; forward[0].conversionFactor &amp;&amp; !forward[0].conversionOffset"><then>
-                <set field="stockFactor" from="toDecimal(forward[0].conversionFactor)"/>
-                <set field="converted" from="true"/>
-            </then><else-if condition="backward.length &amp;&amp; backward[0].conversionFactor
-                    &amp;&amp; !backward[0].conversionOffset">
-                <set field="stockFactor" from="toDecimal(1).divide(toDecimal(backward[0].conversionFactor), 12, 'HALF_UP')"/>
-                <set field="converted" from="true"/>
-            </else-if></if>
+            <!-- the conversion in effect, not convert#Uom, which fails when there is none; a linear one only -->
+            <service-call name="org.moqui.impl.BasicServices.get#UomConversionFactor" out-map="found" disable-authz="true"
+                    in-map="{uomId:orderItem.quantityUomId, toUomId:product.amountUomId}"/>
+            <if condition="!found.factor || found.factor.compare(0) &lt;= 0 || (found.offset &amp;&amp; !found.offset.isZero())"><return/></if>
+            <set field="stockFactor" from="found.reverse ? toDecimal(1).divide(toDecimal(found.factor), 12, 'HALF_UP') : toDecimal(found.factor)"/>
+            <set field="converted" from="true"/>
         </actions>
     </service>
 

@@ -71,6 +71,25 @@ function requirement(row, original) {
         !original?.organizationPartyId || original.facilityId !== row.facilityId ? facilityOwner(row.facilityId) : null
     assign(row, original, REQUIREMENT, "requirementId", facility)
 }
+// What a new work effort of no parent takes its organization from (work below): its owner, when an internal organization;
+// its facility's (FacilityScope.facilityOrganization), for a maintenance task, a production run or a task with no owner
+function workSources(row) {
+    const owner = internal(row.ownerPartyId)
+    const facility =
+        row.purposeEnumId === "WepMaintenance" ||
+        row.purposeEnumId === "WepProductionRun" ||
+        (!row.ownerPartyId && row.workEffortTypeEnumId === "WetTask")
+            ? facilityOwner(row.facilityId)
+            : null
+    return {owner, facility}
+}
+// The organization a new work effort of no parent is in, as work assigns it: the one named, else its owner's or its
+// facility's (workSources); null for none. With a parent it is the parent's, which work reads itself.
+function newWorkOrganization(row) {
+    if (row.organizationPartyId) return String(row.organizationPartyId)
+    const {owner, facility} = workSources(row)
+    return owner || facility || null
+}
 function work(row, original) {
     if (
         original &&
@@ -96,13 +115,7 @@ function work(row, original) {
         assign(row, original, WORK, "workEffortId")
         return
     }
-    const owner = internal(row.ownerPartyId)
-    const facility =
-        row.purposeEnumId === "WepMaintenance" ||
-        row.purposeEnumId === "WepProductionRun" ||
-        (!row.ownerPartyId && row.workEffortTypeEnumId === "WetTask")
-            ? facilityOwner(row.facilityId)
-            : null
+    const {owner, facility} = workSources(row)
     if (!owner && !facility && ["WetEvent", "WetTask"].includes(row.workEffortTypeEnumId) && row.organizationPartyId) refused()
     assign(row, original, WORK, "workEffortId", owner, facility)
 }
@@ -130,9 +143,18 @@ function registration(row, original) {
         shared[ADOPT_EVENT] = before
     }
 }
+// The parents whose children follow them to another organization: a bill's match moves with the bill to its new payable
+// book (InvoiceScope.js matchesFollow), and its lines with it. Any other child keeps the organization it was made in.
+const FOLLOW_PARENT = ["mantle.account.invoice.InvoiceMatch"]
 function inherit(row, original, parent, key) {
     if (original) {
-        if (row.organizationPartyId !== original.organizationPartyId || row[key] !== original[key]) refused()
+        if (row[key] !== original[key]) refused()
+        if (row.organizationPartyId === original.organizationPartyId) return
+        if (
+            !FOLLOW_PARENT.includes(parent) ||
+            row.organizationPartyId !== (one(parent, {[key]: row[key]})?.organizationPartyId || null)
+        )
+            refused()
         return
     }
     // a row with no parent keeps the organization it was given; one with a parent takes the parent's
@@ -142,4 +164,4 @@ function inherit(row, original, parent, key) {
     if (owner) row.organizationPartyId = owner
 }
 
-;({request, requirement, work, registration, inherit, internal, checkRequestOwner})
+;({request, requirement, work, newWorkOrganization, registration, inherit, internal, checkRequestOwner})

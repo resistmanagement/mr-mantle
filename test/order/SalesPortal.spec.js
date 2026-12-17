@@ -44,12 +44,32 @@ function page(username, verb, input) {
     }
 }
 // a quote of A for the account, sent to the mailed contact: {orderId, issueId, revision, token (from the mail)}
+// a party's email addresses, lower case
+function addressesOf(partyId) {
+    if (!partyId) return []
+    const mechIds = Array.from(
+        ec.entity.find("mantle.party.contact.PartyContactMech").condition("partyId", partyId).disableAuthz().list()
+    ).map(row => row.contactMechId)
+    if (!mechIds.length) return []
+    return Array.from(
+        ec.entity.find("mantle.party.contact.ContactMech").condition("contactMechId", "in", mechIds).disableAuthz().list()
+    ).map(row => String(row.infoString || "").toLowerCase())
+}
 function issued(customerPartyId = f.accounts.a, contactPartyId = f.contacts.mailed) {
     capture.clear()
     const {orderId} = proposedQuote(f, f.users.rep, f.orgA, customerPartyId, contactPartyId)
     const sent = as(f.users.rep, "send#Quote", {orderId, orderRevision: revision(orderId), operationKey: key("send")})
+    // send#Quote attempts its deliveries on a service worker once it commits: a delivery that worker claims first is
+    // skipped by fx.attempt, so both are waited for before the capture is read, and the mail is the contact's
+    drain()
     fx.attempt(sent.issueId)
-    const body = String(capture.getMessages()[0]?.body || "")
+    drain()
+    const addresses = addressesOf(contactPartyId)
+    const messages = Array.from(capture.getMessages())
+    const mail = addresses.length
+        ? messages.find(message => Array.from(message.toList || []).some(to => addresses.includes(String(to).toLowerCase())))
+        : messages.find(message => String(message.body || "").includes("/sales/CustomerQuote?token="))
+    const body = String(mail?.body || "")
     const found = /\/sales\/CustomerQuote\?token=([^"'\s<&]+)/.exec(body)
     return {orderId, issueId: sent.issueId, revision: revision(orderId), token: found ? decodeURIComponent(found[1]) : null, body}
 }
@@ -62,7 +82,7 @@ const secondLink = quote =>
                 recordId: quote.orderId,
                 scopes: "QuoteView,QuoteRespond",
                 recordRevision: quote.revision,
-                thruDate: one("mantle.sales.quote.SalesQuoteIssue", {issueId: quote.issueId}).validThruDate
+                thruDate: one("mantle.sales.quote.SalesQuoteIssue", {salesQuoteIssueId: quote.issueId}).validThruDate
             }).token
     )
 const acceptance = (quote, more) =>
@@ -90,8 +110,8 @@ spec({
             make("mantle.public.PublicSite", {
                 siteId,
                 name: "Sales portal spec",
-                state: "published",
-                registrationMode: "invitation",
+                statusId: "PsiPublished",
+                registrationModeEnumId: "PrmInvitation",
                 locale: "en",
                 timeZone: "UTC",
                 policyRevision: 1,
@@ -101,7 +121,7 @@ spec({
             make("mantle.public.PublicSiteApp", {
                 siteId,
                 appMountId: "sales",
-                app: "sales",
+                appCode: "sales",
                 pathPrefix: "/sales",
                 enabled: "Y",
                 targetId: f.orgA
@@ -169,7 +189,7 @@ feature(
             const print = as(f.users.rep, "get#QuotePrint", {orderId: quote.orderId})
             as(f.users.rep, "revise#Quote", {orderId: quote.orderId, orderRevision: quote.revision, reason: "New terms"})
             const revised = page(null, "get#CustomerQuote", {token: quote.token})
-            const issueRow = one("mantle.sales.quote.SalesQuoteIssue", {issueId: quote.issueId})
+            const issueRow = one("mantle.sales.quote.SalesQuoteIssue", {salesQuoteIssueId: quote.issueId})
             shared.revised = quote.orderId
             // P13 review: a quote link is made only by send#Quote, never by create#AccessCapability (even for a quote sender)
             // (as the rep, with the service's own checks: artifact authorization off as a screen's transition would grant it)
@@ -270,7 +290,7 @@ feature(
             receipt.quote.state == "accepted"
             responses.length == 1
             responses[0].responseSourceEnumId == "SqsPortal" &&
-                responses[0].capabilityId != null &&
+                responses[0].externalAccessCapabilityId != null &&
                 responses[0].recordedByUserId == null
             statusId == "OrderPlaced"
         }
@@ -356,7 +376,7 @@ feature("above the seller's acceptance threshold a bearer link is refused and th
         bearer.kind == "Unprocessable" && bearer.error.includes("ACCEPTANCE_SIGN_IN_REQUIRED")
         contactView.capabilities.canAccept == true
         contact.response.accepted == true
-        response.contactPartyId == "SPT_BUYER" && response.capabilityId == null
+        response.contactPartyId == "SPT_BUYER" && response.externalAccessCapabilityId == null
         statusId == "OrderPlaced"
     }
 })
@@ -474,7 +494,7 @@ feature(
                 make("mantle.public.PublicSiteApp", {
                     siteId,
                     appMountId: "shop",
-                    app: "shop",
+                    appCode: "shop",
                     pathPrefix: "/shop",
                     enabled: "Y",
                     targetId: "SPT_STORE"
@@ -531,7 +551,7 @@ feature(
                 make("mantle.public.PublicSiteApp", {
                     siteId,
                     appMountId: "billing",
-                    app: "billing",
+                    appCode: "billing",
                     pathPrefix: "/billing",
                     enabled: "Y",
                     targetId: f.orgA

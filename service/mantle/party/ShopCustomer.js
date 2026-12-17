@@ -35,7 +35,8 @@ const limits = {pageSize: 20, maxPageSize: 50, recent: 5, addresses: 50, methods
 const hiddenOrderStatuses = ["OrderOpen", "OrderRequested", "OrderProposed"]
 const cancellableStatuses = ["OrderPlaced", "OrderProcessing", "OrderApproved", "OrderHold"]
 const physicalTypes = ["PtAsset", "PtDigitalAsset", "PtAssetUse", "PtPickAssembly"]
-const taxTypes = ["ItemSalesTax", "ItemVatTax"]
+// the tax line types (OrderItemKinds.js, the one list)
+const taxTypes = ec.resource.script("component://mr-mantle/service/mantle/order/OrderItemKinds.js").taxTypes
 const statusTexts = {
     OrderPlaced: "Received",
     OrderProcessing: "Received",
@@ -101,7 +102,8 @@ function orderReached(shop, p) {
 function ownOrder(shop, order, partyId) {
     if (!order || order.productStoreId !== shop.productStoreId || hiddenOrderStatuses.includes(order.statusId)) return false
     // a recurring base, also once its contract is cancelled and its schedule cleared (impl-sales P16)
-    if (order.recurCronExpression || order.orderPurposeEnumId === "OrpRecurringTemplate") return false
+    if (order.orderPurposeEnumId === "OrpRecurringTemplate") return false
+    if (one("mantle.order.OrderRecurrence", {orderId: order.orderId})?.recurCronExpression) return false
     const parts = rows(PART, {orderId: order.orderId})
     return (
         parts.length > 0 &&
@@ -173,7 +175,7 @@ function claimGuestPurchases(shop, partyId) {
 // only cart it has, with no account, no relationship, no role but Customer, and no order but that cart's. A party staff
 // merged with a guest (a customer of the organization's own, another account's, a colleague's) is never claimed by email.
 function anonymousGuest(guestPartyId, checkout) {
-    const cart = one("mantle.order.StoreCartAccess", {cartAccessId: checkout.cartAccessId})
+    const cart = one("mantle.order.StoreCartAccess", {storeCartAccessId: checkout.storeCartAccessId})
     if (!ownership.matches(cart, checkout) || cart.guestPartyId !== guestPartyId || cart.orderId !== checkout.orderId) return false
     if (find("mantle.order.StoreCartAccess", {guestPartyId}).count() !== 1) return false
     if (find("mantle.order.StoreCartAccess", {customerPartyId: guestPartyId}).count() > 0) return false
@@ -195,7 +197,6 @@ function ordersOf(shop, partyId) {
             .condition("orderId", "in", ids)
             .condition("productStoreId", shop.productStoreId)
             .condition("statusId", "not-in", hiddenOrderStatuses)
-            .condition("recurCronExpression", "is-null", null)
             .orderBy("-placedDate")
             .orderBy("-orderId")
             .limit(500)
@@ -246,7 +247,8 @@ function invoicesOf(shop, order, via) {
     return Array.from(
         find("mantle.account.invoice.InvoiceAndOrganization", {direction: "receivable", organizationPartyId: shop.store.organizationPartyId})
             .condition("invoiceId", "in", ids)
-            .condition("statusId", "in", ["InvoiceFinalized", "InvoiceSent", "InvoiceAcked", "InvoicePmtRecvd"])
+            .condition("statusId", "in", ec.resource.script("component://mr-mantle/service/mantle/ledger/InvoiceBalances.js")
+                .issuedStatuses)
             .orderBy("invoiceDate")
             .list()
     ).map(invoice => {
@@ -698,7 +700,7 @@ function contractsOf(paymentMethodId) {
     const shopContracts = rows("mantle.product.subscription.StoreRecurringContract", {paymentMethodId})
         .filter(row => ["ScsActive", "ScsPastDue"].includes(row.stateEnumId) && row.autoRenew === "Y")
         .map(row => ({
-            contractId: row.contractId,
+            contractId: row.storeRecurringContractId,
             orderId: row.baseOrderId || null,
             name: (one("mantle.product.Product", {productId: row.productId})?.productName || row.productId) + " subscription"
         }))
@@ -713,8 +715,9 @@ function recurringOrdersOf(paymentMethodId) {
                 .filter(Boolean)
         )
     ]
+    // the bases, each read with its recurrence (OrderRecurrence)
     return orderIds
-        .map(orderId => one(ORDER, {orderId}))
+        .map(orderId => one("mantle.order.OrderHeaderAndRecurrence", {orderId}))
         .filter(
             order =>
                 order &&
@@ -823,9 +826,9 @@ function endPaymentMethod(p) {
     // customer to choose another card (ChangeMethod), never charging the ended one;
     // the contract's revision moves on, so a form shown before the change is refused as stale (Shop F114)
     for (const contract of contracts.filter(row => row.contractId)) {
-        const row = one("mantle.product.subscription.StoreRecurringContract", {contractId: contract.contractId})
+        const row = one("mantle.product.subscription.StoreRecurringContract", {storeRecurringContractId: contract.contractId})
         call("update#mantle.product.subscription.StoreRecurringContract", {
-            contractId: contract.contractId,
+            storeRecurringContractId: contract.contractId,
             consentDate: null,
             consentMethodId: null,
             consentEndedReason: "METHOD_ENDED",

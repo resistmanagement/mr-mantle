@@ -1,5 +1,6 @@
 // Standard estimates and the one cost calculator. Approval freezes an estimate; Accounting alone changes book value.
 const policy = () => ec.resource.script("component://mr-mantle/service/mantle/product/CostPolicy.js")
+const accountingApprovers = () => ec.resource.script("component://mr-mantle/service/mantle/account/AccountingApprovers.js")
 const entityLib = () => ec.resource.script("component://mr-mantle/service/mantle/ledger/EntityLib.js")
 const H = "mantle.product.cost.ProductStandardCost",
     C = "mantle.product.cost.ProductStandardCostComponent",
@@ -117,7 +118,12 @@ function projectedComponent(row, s) {
 function detail(p) {
     const g = get(p.productStandardCostId)
     return {
-        standardCost: g.estimate,
+        // who approved it is its approval's, read beside the row (not part of the estimate's revision)
+        // the answer keeps calculationId, the source calculation's former key name (K3)
+        standardCost: Object.assign({}, g.estimate, {
+            calculationId: g.estimate.productCostCalculationId ?? null,
+            approvedByUserId: g.estimate.state === "approved" ? approverOf(g.estimate) : null
+        }),
         componentRows: components(p.productStandardCostId).map(r => projectedComponent(r, g.scope)),
         estimateRevision: revision(g.estimate),
         costAccess: g.scope
@@ -138,7 +144,7 @@ function list(p) {
             continue
         try {
             policy().product(row.productId, s)
-            out.push(map(row))
+            out.push(Object.assign(map(row), {calculationId: row.productCostCalculationId ?? null}))
         } catch (e) {
             ec.logger.error("Standard estimate " + row.productStandardCostId + " omitted: " + e)
         }
@@ -188,7 +194,7 @@ function recalculate(id, why) {
     const h = map(one(H, {productStandardCostId: id})),
         lines = components(id),
         findings = []
-    if (h.calculationId) return pick(h, [...totalsFields, "complete", "findingsJson"])
+    if (h.productCostCalculationId) return pick(h, [...totalsFields, "complete", "findingsJson"])
     if (!lines.length) findings.push({recordId: id, message: "Add at least one explicit cost component"})
     for (const r of lines)
         if (r.amount == null)
@@ -234,7 +240,7 @@ function store(p) {
         ["priceUomId", "quantityUomId", "quantity"].some(f => String(data[f]) !== String(old.estimate[f]))
     )
         throw new Error("Create a new draft for another quantity, unit or currency")
-    if (old?.estimate.calculationId && headerFields.some(f => String(data[f] ?? "") !== String(old.estimate[f] ?? "")))
+    if (old?.estimate.productCostCalculationId && headerFields.some(f => String(data[f] ?? "") !== String(old.estimate[f] ?? "")))
         throw new Error("Recalculate sourced estimates to change their inputs")
     validateHeader(data, s)
     policy().audit([...headerFields, "state", "draftedByUserId", "lastEditedByUserId", "changeReason"], why)
@@ -249,6 +255,7 @@ function store(p) {
             })
         ),
         id = p.productStandardCostId || out.productStandardCostId
+    contribute(id, !old)
     recalculate(id, why)
     return detail({productStandardCostId: id})
 }
@@ -262,7 +269,7 @@ function storeComponent(p) {
     if (g.estimate.state !== "draft") throw new Error("Approved cost components are immutable")
     if ((p.productStandardCostId && p.productStandardCostId !== id) || (p.productStandardCostComponentId && !old))
         throw new Error("Cost component is not available")
-    if (g.estimate.calculationId || old?.sourceRecordEntityName) throw new Error("Recalculate sourced components; they are read only")
+    if (g.estimate.productCostCalculationId || old?.sourceRecordEntityName) throw new Error("Recalculate sourced components; they are read only")
     if (p.sourceRecordEntityName || p.sourceRecordId)
         throw new Error("The calculator records source identities; a manual component has a manual rate")
     const data = Object.assign(
@@ -281,7 +288,7 @@ function storeComponent(p) {
         throw new Error("Component quantity must be positive and its rate zero or positive")
     policy().unit(data.quantityUomId)
     policy().audit([...componentFields, "lastEditedByUserId", "changeReason"], why)
-    const componentId = old?.productStandardCostComponentId || "scc-" + ec.user.randomString(24)
+    const componentId = old?.productStandardCostComponentId || ec.entity.sequencedIdPrimary(C, 0, 50)
     call(
         (old ? "update#" : "create#") + C,
         Object.assign(
@@ -298,6 +305,7 @@ function storeComponent(p) {
         )
     )
     call("update#" + H, {productStandardCostId: id, lastEditedByUserId: ec.user.userId, changeReason: why})
+    contribute(id)
     recalculate(id, why)
     return detail({productStandardCostId: id})
 }
@@ -334,7 +342,7 @@ function print(p, approvedHeader = null, canonical = false) {
             ". This estimate does not post inventory or ledger changes.</p><p>Effective " +
             esc(h.fromDate ? iso(h.fromDate) : "Draft") +
             " · Approved by " +
-            esc(h.approvedByUserId || "Pending") +
+            esc(approverOf(h) || "Pending") +
             " · Approval time " +
             esc(h.approvedDate ? iso(h.approvedDate) : "Pending") +
             "</p><table><thead><tr><th>Component</th><th>Description</th><th>Quantity</th><th>Rate</th><th>Allocation</th><th>Amount</th></tr></thead><tbody>" +
@@ -369,6 +377,77 @@ function print(p, approvedHeader = null, canonical = false) {
             "</p></body></html>"
     }
 }
+// ===== approval (plans/archive/Data-Model-Review.md M5, R43: kind AakStandardCost of the one approval model) =====
+const approvals = () => ec.resource.script("component://mr-mantle/service/mantle/approval/Approvals.js")
+const KIND = "AakStandardCost"
+// Whoever writes a draft estimate (its header or a component) is its contributor (ApprovalContributor): none of them approves
+// it unless the organization's dated catalog setting allows self-approval.
+function contribute(id, creator = false) {
+    approvals().contribute(H, id, {creator})
+}
+// The authors of an estimate: its contributors and the authors its rows name (drafter, last editor, each component's
+// creator and last editor), so an estimate written before the contributor rows has its authors too.
+function authorsOf(h, lines) {
+    return Array.from(
+        new Set(
+            approvals()
+                .contributorsOf(H, h.productStandardCostId)
+                .concat([h.draftedByUserId, h.lastEditedByUserId], lines.flatMap(r => [r.createdByUserId, r.lastEditedByUserId]))
+                .filter(Boolean)
+        )
+    )
+}
+// The organization's dated self-approval setting (ProductCatalogSetting.allowCostSelfApproval) in effect now.
+function selfApprovalAllowed(organizationPartyId) {
+    const setting = entityLib().rowInEffect(
+        rows("mantle.product.ProductCatalogSetting", {organizationPartyId}),
+        ec.user.nowTimestamp
+    )
+    return setting?.allowCostSelfApproval === "Y"
+}
+// Who approved an estimate: the last approver of its latest approval (an imported or older estimate may have none).
+function approverOf(h) {
+    const decided = approvals()
+        .decisionsOfRecord(H, h.productStandardCostId, KIND)
+        .filter(row => row.decisionEnumId === "AdrApproved")
+    return decided.length ? decided[decided.length - 1].decidedByUserId : null
+}
+// answer#ApprovalKind, the hook of AakStandardCost (mantle.approval.ApprovalServices.define#Kind): an estimate's revision is its
+// header and components (revision), its words name the product, its authors are those of every step, and the organization's
+// dated allowCostSelfApproval is its self-approval policy where a rule says nothing.
+function answerKind(p) {
+    const id = p.recordId == null ? null : String(p.recordId)
+    const row = id ? one(H, {productStandardCostId: id}) : null
+    switch (p.hookOperation) {
+        case "kind":
+            // its approvers are accounting's users of the organization, and an all-organizations holder decides too
+            return {defaultRoleText: "Cost approver", approvers: true, holdsPermission: true}
+        case "approvers":
+        case "mayDecide":
+        case "holdsPermission":
+            return accountingApprovers().answer(p)
+        case "revision":
+            return row ? {revision: revision(map(row))} : {}
+        case "describe":
+            return {
+                label: "standard estimate of " + (row?.productId || id),
+                message: {productStandardCostId: id, productId: row?.productId || null, subjectText: "a standard estimate"}
+            }
+        case "facts": {
+            const authors = row ? authorsOf(map(row), components(id)) : []
+            const byPolicy = {default: authors}
+            for (const approvalPolicyId of Array.from(p.approvalPolicyIds || [])) byPolicy[approvalPolicyId] = authors
+            return {
+                contributorsByPolicy: byPolicy,
+                selfApprovalAllowed: p.organizationPartyId && selfApprovalAllowed(p.organizationPartyId) ? "Y" : null
+            }
+        }
+        case "candidates":
+        case "completed":
+            return {}
+    }
+    throw new Error("Unknown approval hook operation " + p.hookOperation)
+}
 function approve(p) {
     const reviewedEstimate = get(p.productStandardCostId, "approve")
     find("mantle.party.Party", {partyId: reviewedEstimate.estimate.organizationPartyId}).forNoKeyUpdate(true).one()
@@ -380,15 +459,13 @@ function approve(p) {
     if (h.state !== "draft") throw new Error("This estimate is already approved")
     if (ms(date) < ms(now) || (p.thruDate && ms(p.thruDate) <= ms(date)))
         throw new Error("Estimate approval must start now or later, with its end after the start")
-    const lines = components(h.productStandardCostId),
-        setting = entityLib().rowInEffect(rows("mantle.product.ProductCatalogSetting", {organizationPartyId: h.organizationPartyId}), now),
-        authors = [h.draftedByUserId, h.lastEditedByUserId, ...lines.flatMap(r => [r.createdByUserId, r.lastEditedByUserId])]
-    if (authors.includes(ec.user.userId) && setting?.allowCostSelfApproval !== "Y")
+    const lines = components(h.productStandardCostId)
+    if (authorsOf(h, lines).includes(ec.user.userId) && !selfApprovalAllowed(h.organizationPartyId))
         throw new Error("The drafter cannot approve this estimate unless the dated self-approval setting allows it")
     if (!lines.length || h.complete !== "Y" || lines.some(r => r.amount == null))
         throw new Error("An incomplete estimate cannot be approved")
-    if (h.calculationId) {
-        const calculation = one(P, {calculationId: h.calculationId})
+    if (h.productCostCalculationId) {
+        const calculation = one(P, {productCostCalculationId: h.productCostCalculationId})
         if (!calculation) throw new Error("The source calculation is unavailable")
         const current = calculate(JSON.parse(calculation.requestJson))
         if (!current.complete || current.inputFingerprint !== h.inputFingerprint)
@@ -401,13 +478,28 @@ function approve(p) {
         previous = history.filter(r => ms(r.fromDate) < ms(date)).at(-1),
         next = history.find(r => ms(r.fromDate) > ms(date))
     if (history.some(r => ms(r.fromDate) === ms(date))) throw new Error("An approved estimate already starts on this date")
+    // the approval is the one approval model's (kind AakStandardCost): asked by the estimate and decided by the caller, a
+    // candidate of its step (a holder of PRODUCT_COST_APPROVE among the organization's users, or an all-organizations holder, with no rule) and not one of its
+    // authors unless the dated self-approval setting allows it; while an organization's rule asks for more it stays a draft
+    const engine = approvals(),
+        asked = engine.summary(KIND, h.productStandardCostId, h.organizationPartyId),
+        approvalId = asked?.waiting
+            ? asked.approvalId
+            : engine.request({
+                  approvalKindEnumId: KIND,
+                  recordId: h.productStandardCostId,
+                  organizationPartyId: h.organizationPartyId,
+                  systemRequest: true
+              }).approvalId,
+        decided = engine.decide({approvalId, recordId: h.productStandardCostId, decision: "approve", reason: why})
+    if (!decided.complete)
+        return Object.assign(detail({productStandardCostId: h.productStandardCostId}), {approvalId, approvalStatusId: decided.statusId})
     const end = next ? (!p.thruDate || ms(p.thruDate) > ms(next.fromDate) ? iso(next.fromDate) : p.thruDate) : p.thruDate || null
     const approvedHeader = Object.assign({}, h, {
         state: "approved",
         fromDate: iso(date),
         thruDate: end,
         approvedDate: now,
-        approvedByUserId: ec.user.userId,
         changeReason: why
     })
     // PDF failure is a failed approval: the required approved print and the estimate commit together.
@@ -416,11 +508,11 @@ function approve(p) {
         location = "dbresource://mantle/content/standard-cost/" + h.productStandardCostId + "/approved.pdf"
     ec.resource.getLocationReference(location).putBytes(pdf)
     policy().audit(
-        ["fromDate", "thruDate", "state", "approvedDate", "approvedByUserId", "approvedPdfLocation", "changeReason"],
+        ["fromDate", "thruDate", "state", "approvedDate", "approvedPdfLocation", "changeReason"],
         why
     )
     if (previous && (!previous.thruDate || ms(previous.thruDate) > ms(date)))
-        call("update#" + H, {productStandardCostId: previous.productStandardCostId, thruDate: iso(date), changeReason: why})
+        entityLib().endRow(H, {productStandardCostId: previous.productStandardCostId}, iso(date), why)
     call(
         "update#" + H,
         Object.assign(
@@ -430,13 +522,12 @@ function approve(p) {
                 "fromDate",
                 "thruDate",
                 "approvedDate",
-                "approvedByUserId",
                 "changeReason"
             ]),
             {approvedPdfLocation: location}
         )
     )
-    return detail({productStandardCostId: h.productStandardCostId})
+    return Object.assign(detail({productStandardCostId: h.productStandardCostId}), {approvalId, approvalStatusId: decided.statusId})
 }
 function material(productId, quantity, unit, request, s, evidence) {
     const product = policy().product(productId, s),
@@ -522,7 +613,7 @@ function material(productId, quantity, unit, request, s, evidence) {
         const source = price.productPriceId
             ? one("mantle.product.ProductPrice", {productPriceId: price.productPriceId})
             : price.priceRuleId
-              ? one("mantle.product.ProductPriceRule", {priceRuleId: price.priceRuleId})
+              ? one("mantle.product.ProductPriceRule", {productPriceRuleId: price.priceRuleId})
               : null
         if (!source) throw new Error("Material price has no auditable source identity")
         const fx = policy().convertCurrency(price.price, priceUomId, currency, date),
@@ -531,7 +622,7 @@ function material(productId, quantity, unit, request, s, evidence) {
             source: map(source),
             currencyConversion: fx.source,
             trace: price.priceTrace || [],
-            priceList: price.priceListId ? map(one("mantle.product.ProductPriceList", {priceListId: price.priceListId})) : null
+            priceList: price.priceListId ? map(one("mantle.product.ProductPriceList", {productPriceListId: price.priceListId})) : null
         })
         return {
             quantity: String(quantity),
@@ -980,15 +1071,15 @@ function preview(p) {
     const result = calculate(p)
     if (p.includePathTotals) result.pathTotals = pathTotals(result.componentRows)
     if (p.transientPreview) return result
-    const id = "pcalc-" + ec.user.randomString(24),
+    const id = ec.entity.sequencedIdPrimary(P, 0, 50),
         now = ec.user.nowTimestamp
     call("create#" + P, {
-        calculationId: id,
+        productCostCalculationId: id,
         productId: result.request.productId,
         organizationPartyId: result.request.organizationPartyId,
         userId: ec.user.userId,
         createdDate: now,
-        expiresDate: new Date(ms(now) + 1800000).toISOString(),
+        expireDate: new Date(ms(now) + 1800000).toISOString(),
         requestJson: JSON.stringify(result.request),
         inputFingerprint: result.inputFingerprint,
         complete: result.complete ? "Y" : "N"
@@ -996,7 +1087,7 @@ function preview(p) {
     return Object.assign(result, {calculationId: id})
 }
 function savePreview(p) {
-    const calculation = find(P, {calculationId: p.calculationId}).forUpdate(true).one()
+    const calculation = find(P, {productCostCalculationId: p.calculationId}).forUpdate(true).one()
     if (!calculation) throw new Error("Cost preview is not available")
     policy().scope(calculation, "edit")
     if (calculation.userId !== ec.user.userId) throw new Error("Review your own calculation before saving")
@@ -1016,7 +1107,7 @@ function savePreview(p) {
         {
             authorized: () => calculation.userId === ec.user.userId,
             lockPreview: () => ({
-                expireDate: calculation.expiresDate, fingerprint: calculation.inputFingerprint, inclusiveEnd: true
+                expireDate: calculation.expireDate, fingerprint: calculation.inputFingerprint, inclusiveEnd: true
             }),
             recalculate() {
                 result = calculate(JSON.parse(calculation.requestJson))
@@ -1036,13 +1127,13 @@ function saveCalculation(p, result, why) {
         state: "draft",
         complete: result.complete ? "Y" : "N",
         findingsJson: JSON.stringify(result.findings),
-        calculationId: p.calculationId,
+        productCostCalculationId: p.calculationId,
         inputFingerprint: result.inputFingerprint,
         draftedByUserId: ec.user.userId,
         lastEditedByUserId: ec.user.userId,
         changeReason: why
     })
-    policy().audit([...headerFields, ...totalsFields, "complete", "calculationId", "inputFingerprint", "changeReason"], why)
+    policy().audit([...headerFields, ...totalsFields, "complete", "productCostCalculationId", "inputFingerprint", "changeReason"], why)
     const out = call("create#" + H, h),
         id = out.productStandardCostId
     for (let i = 0; i < result.componentRows.length; i++) {
@@ -1059,7 +1150,7 @@ function saveCalculation(p, result, why) {
             })
         )
     }
-    call("update#" + P, {calculationId: p.calculationId, savedProductStandardCostId: id})
+    call("update#" + P, {productCostCalculationId: p.calculationId, savedProductStandardCostId: id})
     return id
 }
 
@@ -1070,7 +1161,7 @@ function clone(p) {
     const out = call(
             "create#" + H,
             Object.assign(
-                pick(source, [...headerFields, ...totalsFields, "complete", "findingsJson", "calculationId", "inputFingerprint"]),
+                pick(source, [...headerFields, ...totalsFields, "complete", "findingsJson", "productCostCalculationId", "inputFingerprint"]),
                 {state: "draft", draftedByUserId: ec.user.userId, lastEditedByUserId: ec.user.userId, changeReason: why}
             )
         ),
@@ -1088,20 +1179,20 @@ function clone(p) {
     return detail({productStandardCostId: id})
 }
 function reviewed(p) {
-    const c = one(P, {calculationId: p.calculationId})
+    const c = one(P, {productCostCalculationId: p.calculationId})
     if (!c) throw new Error("Cost preview is not available")
     const s = policy().scope(c)
     if (c.userId !== ec.user.userId && !s.systemAdmin) throw new Error("Review your own calculation")
     const result = calculate(JSON.parse(c.requestJson)),
-        stale = result.inputFingerprint !== c.inputFingerprint || ms(c.expiresDate) < ms(ec.user.nowTimestamp)
+        stale = result.inputFingerprint !== c.inputFingerprint || ms(c.expireDate) < ms(ec.user.nowTimestamp)
     if (stale) {
         result.complete = false
         result.findings.push({
-            recordId: c.calculationId,
+            recordId: c.productCostCalculationId,
             message: "Inputs changed or this review expired. Preview again before saving."
         })
     }
-    return Object.assign(result, {calculationId: c.calculationId, inputFingerprint: c.inputFingerprint, stale})
+    return Object.assign(result, {calculationId: c.productCostCalculationId, inputFingerprint: c.inputFingerprint, stale})
 }
 function previewMany(p) {
     const results = []
@@ -1305,7 +1396,8 @@ function execute(op, p) {
         margin,
         clone,
         reviewed,
-        previewMany
+        previewMany,
+        answerKind
     }[op](p)
 }
 ;({

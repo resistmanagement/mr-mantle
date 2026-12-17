@@ -114,13 +114,8 @@ function requirePermission(permission) {
     if (!ec.user.userId) denied("SIGN_IN", "Sign in to administer identities")
     if (!access.has(permission)) denied("PERMISSION_DENIED", permission + " is required")
 }
-function partyName(partyId) {
-    if (!partyId) return ""
-    const organization = one("mantle.party.Organization", {partyId})
-    if (organization?.organizationName) return organization.organizationName
-    const person = one("mantle.party.Person", {partyId})
-    return (person ? [person.firstName, person.lastName].filter(Boolean).join(" ") : "") || partyId
-}
+// a party's name, another user's personal contact by its ID (EntityLib partyName)
+const partyName = partyId => lib.partyName(partyId)
 const userNames = new Map()
 function userName(userId) {
     if (!userId) return ""
@@ -349,7 +344,7 @@ function makeStep(operationId, seq, fields) {
     value.setFields(
         Object.assign(
             {
-                operationId,
+                userLifecycleOperationId: operationId,
                 stepSeqId: String(seq).padStart(2, "0"),
                 providerKey: "identity",
                 ownerApp: "Admin",
@@ -498,7 +493,7 @@ function runIdentityStep(operation, stepKind, reasonText, previousEnds = null) {
     try {
         outcome = {statusId: "UlstDone", reason: identitySteps[stepKind](operation, reasonText, membershipEnds) || null}
     } catch (error) {
-        ec.logger.error("Lifecycle " + operation.operationId + " step " + stepKind + " failed: " + error.message)
+        ec.logger.error("Lifecycle " + operation.userLifecycleOperationId + " step " + stepKind + " failed: " + error.message)
         ec.message.clearErrors()
         outcome = {statusId: "UlstFailed", reasonCode: "STEP_FAILED", reason: String(error.message).slice(0, 1000)}
     }
@@ -514,13 +509,13 @@ function runPause(operation, step, reasonText) {
         const out = participantCall(step.actionService, "pause", {userId: operation.userId, reason: reasonText})
         return {statusId: "UlstDone", reason: Number(out.pausedCount || 0) + " paused"}
     } catch (error) {
-        ec.logger.error("Lifecycle " + operation.operationId + " pause " + step.providerKey + " failed: " + error.message)
+        ec.logger.error("Lifecycle " + operation.userLifecycleOperationId + " pause " + step.providerKey + " failed: " + error.message)
         return {statusId: "UlstFailed", reasonCode: "STEP_FAILED", reason: String(error.message).slice(0, 1000)}
     }
 }
 function refreshStatus(operationId) {
-    const operation = one(OPERATION, {operationId})
-    const steps = rows(STEP, {operationId})
+    const operation = one(OPERATION, {userLifecycleOperationId: operationId})
+    const steps = rows(STEP, {userLifecycleOperationId: operationId})
     const statusId = steps.some(step => step.statusId === "UlstFailed" || step.statusId === "UlstWaiting")
         ? "UlopAttention"
         : (ms(operation.effectiveDate) ?? 0) > nowMs()
@@ -528,7 +523,7 @@ function refreshStatus(operationId) {
           : "UlopCompleted"
     if (statusId !== operation.statusId) {
         const value = ec.entity.makeValue(OPERATION)
-        value.setFields({operationId, statusId}, true, null, null)
+        value.setFields({userLifecycleOperationId: operationId, statusId}, true, null, null)
         value.update()
     }
     return statusId
@@ -542,7 +537,7 @@ function startLifecycle(p) {
         if (earlier) {
             if (earlier.userId !== text(p.userId) || earlier.requestedByUserId !== ec.user.userId)
                 return refused("KEY_IN_USE", "That operation key belongs to another request")
-            return {applied: true, retried: true, operationId: earlier.operationId, statusId: earlier.statusId}
+            return {applied: true, retried: true, operationId: earlier.userLifecycleOperationId, statusId: earlier.statusId}
         }
     }
     const planned = plan(p)
@@ -579,8 +574,8 @@ function startLifecycle(p) {
         null
     )
     operation.create()
-    const operationId = operation.get("operationId")
-    const record = one(OPERATION, {operationId})
+    const operationId = operation.get("userLifecycleOperationId")
+    const record = one(OPERATION, {userLifecycleOperationId: operationId})
     // the account's own steps, in order: access revoked before the account changes (its own transaction, so it stays revoked
     // whatever follows), then the account, its relationships and memberships
     const order =
@@ -655,7 +650,7 @@ function startLifecycle(p) {
 // An operation the caller may read: the organization it was requested for is in the caller's scope (an operation of no
 // organization, an identity of none, is ADMIN's); refused alike when missing or out of scope.
 function scopedOperation(operationId, userScope = identityLib.scope()) {
-    const row = text(operationId) ? one(OPERATION, {operationId: text(operationId)}) : null
+    const row = text(operationId) ? one(OPERATION, {userLifecycleOperationId: text(operationId)}) : null
     const visible = row && (row.organizationPartyId ? userScope.organizationIds.includes(row.organizationPartyId) : userScope.all)
     if (!visible) denied("RECORD_UNAVAILABLE", "Lifecycle operation " + text(operationId) + " is not available")
     return row
@@ -692,7 +687,7 @@ function operationView(row, steps) {
     const waiting = steps.filter(step => step.statusId === "UlstWaiting").length
     const operatorWaits = steps.filter(step => step.statusId === "UlstWaiting" && step.reasonCode === "OPERATOR_REQUIRED").length
     return {
-        operationId: row.operationId,
+        operationId: row.userLifecycleOperationId,
         userId: row.userId,
         userName: userName(row.userId) || partyName(row.partyId),
         kind: kindOf(row.kindEnumId),
@@ -729,7 +724,7 @@ function operationView(row, steps) {
 function getLifecycle(p) {
     requirePermission(VIEW)
     const row = scopedOperation(p.operationId)
-    const steps = rows(STEP, {operationId: row.operationId}).sort((a, b) => a.stepSeqId.localeCompare(b.stepSeqId))
+    const steps = rows(STEP, {userLifecycleOperationId: row.userLifecycleOperationId}).sort((a, b) => a.stepSeqId.localeCompare(b.stepSeqId))
     const canManage = access.has(MANAGE)
     return {operation: operationView(row, steps), stepList: steps.map(step => stepView(step, canManage)), canManage}
 }
@@ -763,7 +758,7 @@ function findLifecycleOperations(p) {
     const offset = Math.max(0, Number(p.pageIndex || 0)) * limit
     const operationList = all
         .slice(offset, offset + limit)
-        .map(row => operationView(row, rows(STEP, {operationId: row.operationId})))
+        .map(row => operationView(row, rows(STEP, {userLifecycleOperationId: row.userLifecycleOperationId})))
     return {operationList, operationListCount: all.length, pageIndex: offset / limit, pageSize: limit}
 }
 
@@ -795,7 +790,7 @@ function retryLifecycleStep(p) {
     requirePermission(MANAGE)
     const userScope = identityLib.scope()
     const operation = scopedOperation(p.operationId, userScope)
-    const step = one(STEP, {operationId: operation.operationId, stepSeqId: text(p.stepSeqId)})
+    const step = one(STEP, {userLifecycleOperationId: operation.userLifecycleOperationId, stepSeqId: text(p.stepSeqId)})
     if (!step) denied("RECORD_UNAVAILABLE", "The step is not available")
     if (text(p.expectedRevision) && text(p.expectedRevision) !== stamp(step))
         return refused("REVISION_CHANGED", "The step changed since you read it; reload it", {revision: stamp(step)})
@@ -854,7 +849,7 @@ function retryLifecycleStep(p) {
                     : {statusId: "UlstFailed", reasonCode: "NOT_TRANSFERRED", reason: "The owner did not move it"}
             } catch (error) {
                 ec.logger.error(
-                    "Lifecycle " + operation.operationId + " transfer of " + step.resourceId + " failed: " + error.message
+                    "Lifecycle " + operation.userLifecycleOperationId + " transfer of " + step.resourceId + " failed: " + error.message
                 )
                 outcome = {statusId: "UlstFailed", reasonCode: "STEP_FAILED", reason: String(error.message).slice(0, 1000)}
             }
@@ -862,7 +857,7 @@ function retryLifecycleStep(p) {
     const value = ec.entity.makeValue(STEP)
     value.setFields(
         Object.assign({reasonCode: null}, outcome, {
-            operationId: step.operationId,
+            userLifecycleOperationId: step.userLifecycleOperationId,
             stepSeqId: step.stepSeqId,
             attemptCount: Number(step.attemptCount || 0) + 1,
             lastAttemptDate: ec.user.nowTimestamp,
@@ -875,7 +870,7 @@ function retryLifecycleStep(p) {
         null
     )
     value.update()
-    const statusId = refreshStatus(operation.operationId)
+    const statusId = refreshStatus(operation.userLifecycleOperationId)
     return {
         applied: outcome.statusId === "UlstDone",
         reasonCode: outcome.statusId === "UlstDone" ? null : outcome.reasonCode || "STEP_FAILED",
@@ -961,10 +956,10 @@ function workAddress(partyId) {
 }
 // the grant proposal the operation carries (its grants step's resource)
 function proposalOf(operation) {
-    const step = rows(STEP, {operationId: operation.operationId, stepKind: "grants"})[0]
+    const step = rows(STEP, {userLifecycleOperationId: operation.userLifecycleOperationId, stepKind: "grants"})[0]
     return text(step?.resourceId).split(",").map(text).filter(Boolean)
 }
-const invitationKey = operation => "people-invite-" + operation.operationId
+const invitationKey = operation => "people-invite-" + operation.userLifecycleOperationId
 const invitationOf = operation => one(INVITATION, {operationKey: invitationKey(operation)})
 // The employment is the organization membership (F49): the PrtEmployee relationship from the person to the organization, open
 // at the operation's date or later.
@@ -996,13 +991,13 @@ function inviteFor(operation) {
     })
     if (out.applied === false) throw new Error(out.reason || "The invitation was not sent")
     const invitation = invitationOf(operation)
-    const notify = rows(STEP, {operationId: operation.operationId, stepKind: "notify"})[0]
+    const notify = rows(STEP, {userLifecycleOperationId: operation.userLifecycleOperationId, stepKind: "notify"})[0]
     if (notify && notify.statusId !== "UlstDone" && invitation?.mailSent === "Y")
         recordWrite(() => {
             const value = ec.entity.makeValue(STEP)
             value.setFields(
                 {
-                    operationId: notify.operationId,
+                    userLifecycleOperationId: notify.userLifecycleOperationId,
                     stepSeqId: notify.stepSeqId,
                     statusId: "UlstDone",
                     reasonCode: null,
@@ -1046,7 +1041,7 @@ function newOperation(fields) {
         null
     )
     operation.create()
-    return one(OPERATION, {operationId: operation.get("operationId")})
+    return one(OPERATION, {userLifecycleOperationId: operation.get("userLifecycleOperationId")})
 }
 // The change's answer recorded on it (EmploymentChange accessOperationId, the failure cleared) and its IT checklist tasks linked
 // to the operation (People's ChecklistStep, the task showing Admin's outcome).
@@ -1076,7 +1071,7 @@ function recordOnChange(change, operationId) {
         find(CHECKLIST_STEP).condition("workEffortId", "in", tasks).condition("sourceLinkEnumId", "ClsItAccess").list()
     )) {
         const linked = ec.entity.makeValue(CHECKLIST_STEP)
-        linked.setFields({workEffortId: step.workEffortId, operationId}, true, null, null)
+        linked.setFields({workEffortId: step.workEffortId, userLifecycleOperationId: operationId}, true, null, null)
         linked.update()
     }
 }
@@ -1085,8 +1080,8 @@ function earlierAnswer(change, operationKey) {
     if (!earlier) return null
     if (earlier.sourceReference !== peopleSource(change.employmentChangeId))
         return refused("KEY_IN_USE", "That operation key belongs to another request")
-    recordWrite(() => recordOnChange(change, earlier.operationId))
-    return {applied: true, retried: true, operationId: earlier.operationId, statusId: earlier.statusId}
+    recordWrite(() => recordOnChange(change, earlier.userLifecycleOperationId))
+    return {applied: true, retried: true, operationId: earlier.userLifecycleOperationId, statusId: earlier.statusId}
 }
 // ===== the identity operators told (the user's call, Nov 11) =====
 // A People request whose steps wait for an identity operator (OPERATOR_REQUIRED) notifies the employer's operators on the
@@ -1132,8 +1127,8 @@ function identityOperators(organizationPartyId, exceptUserIds) {
 }
 function notifyOperators(operationId, kind) {
     try {
-        const operation = one(OPERATION, {operationId})
-        const waiting = rows(STEP, {operationId}).some(
+        const operation = one(OPERATION, {userLifecycleOperationId: operationId})
+        const waiting = rows(STEP, {userLifecycleOperationId: operationId}).some(
             step => step.statusId === "UlstWaiting" && step.reasonCode === "OPERATOR_REQUIRED"
         )
         if (!operation || !waiting) return 0
@@ -1149,7 +1144,8 @@ function notifyOperators(operationId, kind) {
                 operationId,
                 kind,
                 actionText: kind === "provision" ? "An account to set up" : "Access to end",
-                personName: partyName(operation.partyId),
+                // kept for the operators to read: a personal contact by its ID, whoever writes it
+                personName: lib.partyName(operation.partyId, {stored: true}),
                 organizationName: partyName(operation.organizationPartyId),
                 dateText: operation.effectiveDate ? timeText(ms(operation.effectiveDate)) : ""
             })
@@ -1207,7 +1203,7 @@ function requestProvisioning(p) {
             operationKey
         })
     )
-    const operationId = operation.operationId
+    const operationId = operation.userLifecycleOperationId
     const membership = membershipReason(operation)
     const record = (seq, fields) => recordWrite(() => makeStep(operationId, seq, fields))
     record(1, {
@@ -1257,7 +1253,7 @@ function requestProvisioning(p) {
         recordWrite(() => {
             const value = ec.entity.makeValue(STEP)
             value.setFields(
-                Object.assign({operationId, stepSeqId: grantsStep.get("stepSeqId"), reasonCode: null}, outcome, {
+                Object.assign({userLifecycleOperationId: operationId, stepSeqId: grantsStep.get("stepSeqId"), reasonCode: null}, outcome, {
                     attemptCount: 1,
                     completedDate: outcome.statusId === "UlstDone" ? ec.user.nowTimestamp : null
                 }),
@@ -1312,7 +1308,7 @@ function requestAccessEnd(p) {
             operationKey
         })
     )
-    const operationId = operation.operationId
+    const operationId = operation.userLifecycleOperationId
     let seq = 0
     const record = (stepKind, outcome) =>
         recordWrite(() =>
@@ -1390,7 +1386,7 @@ function withdrawAccessEnd(employmentChangeId, reasonText) {
             return thru != null && thru === Math.max(at, ms(row.fromDate) ?? at)
         }
         recordWrite(() => {
-            for (const step of rows(STEP, {operationId: operation.operationId})) {
+            for (const step of rows(STEP, {userLifecycleOperationId: operation.userLifecycleOperationId})) {
                 let undone = ""
                 if (step.stepKind === "endMemberships" && step.membershipEndsJson && operation.userId) {
                     const privileged = new Set(Array.from(UserSecurityChecks.privilegedGroups()))
@@ -1453,7 +1449,7 @@ function withdrawAccessEnd(employmentChangeId, reasonText) {
                 const value = ec.entity.makeValue(STEP)
                 value.setFields(
                     {
-                        operationId: step.operationId,
+                        userLifecycleOperationId: step.userLifecycleOperationId,
                         stepSeqId: step.stepSeqId,
                         statusId: "UlstSkipped",
                         reasonCode: "WITHDRAWN",
@@ -1467,7 +1463,7 @@ function withdrawAccessEnd(employmentChangeId, reasonText) {
                 value.update()
             }
             const value = ec.entity.makeValue(OPERATION)
-            value.setFields({operationId: operation.operationId, statusId: "UlopWithdrawn"}, true, null, null)
+            value.setFields({userLifecycleOperationId: operation.userLifecycleOperationId, statusId: "UlopWithdrawn"}, true, null, null)
             value.update()
         })
         withdrawn++

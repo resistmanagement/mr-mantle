@@ -2,7 +2,8 @@
 // approved payable may settle. A shared finalized header alone never approves a bill.
 const organizations = ec.resource.script("component://mr-mantle/service/mantle/account/InvoiceOrganizations.js")
 const {access, call, denied, errorsError, find, one} = ec.resource.script("component://mr-mantle/service/mantle/ledger/EntityLib.js")
-const issued = ["InvoiceFinalized", "InvoiceSent", "InvoiceAcked"]
+// issued and not yet paid (InvoiceBalances openStatuses)
+const issued = ec.resource.script("component://mr-mantle/service/mantle/ledger/InvoiceBalances.js").openStatuses
 const seller = invoiceId => organizations.forInvoice(invoiceId).some(side => side.direction === "receivable")
 const keys = side => ({invoiceId: side.invoiceId, organizationPartyId: side.organizationPartyId, direction: side.direction})
 // The organization can issue its own payable credit (a prompt discount or a recovered employee advance).
@@ -25,12 +26,12 @@ const awaitsApproval = book => book.direction === "payable" &&
         (issued.includes(book.statusId) && !credit(book.invoiceId)) ||
         (book.statusId === "InvoiceInProcess" && seller(book.invoiceId) && !credit(book.invoiceId)))
 // Whether a payment of the book's invoice can be delivered by the user: approved, or approved by paying it (approveByPayer).
-const preference = organizationPartyId =>
-    call("mantle.ledger.LedgerServices.find#PartyAcctgPreference", {organizationPartyId}).partyAcctgPreference
 const accountingPolicy = organizationPartyId =>
     call("mantle.ledger.LedgerServices.find#AccountingPolicy", {organizationPartyId}).accountingPolicy
+// A payer approves only where no approval is required of the bill: no rule of the kind applies (its amount band, the
+// organization's rules) and no default step (invoiceApprovalRequired) does; else its approvers decide it first.
 const payable = book => !awaitsApproval(book) || (access.has("INVOICE_APPROVE") &&
-    preference(book.organizationPartyId)?.invoiceApprovalRequired !== "Y")
+    !ec.resource.script("component://mr-mantle/service/mantle/account/InvoiceApprovals.js").approvalRequired(book))
 // What a service's own code is doing, while it does it: named in the shared context, as GroupPayment's steps, so a caller
 // cannot name it.
 // - ISSUE: the seller settles its own invoice as it issues it, from money the customer paid or authorized before
@@ -53,7 +54,7 @@ function within(key, id, action) {
     }
 }
 // With no user it answers yes: a job's cash is recorded as taken. What posts on its own (an application) asks postsFor.
-const worksFor = organizationPartyId => !ec.user.userId || access.systemAdmin() || access.has("ACCOUNTING_ALL_ORGANIZATIONS") ||
+const worksFor = organizationPartyId => !ec.user.userId || access.has("ACCOUNTING_ALL_ORGANIZATIONS") ||
     Array.from(call("mantle.party.PartyServices.get#PartyOrganizationInfo").userOrgIds || []).includes(organizationPartyId)
 const postsFor = organizationPartyId => accountingPolicy(organizationPartyId)?.postingGuardEnabled !== "Y" ||
     (!!ec.user.userId && worksFor(organizationPartyId))
@@ -107,8 +108,8 @@ function approve(p) {
 // transaction of its own that is always rolled back. An invoice this transaction made or changed cannot be read there, so it
 // is approved first; this transaction may hold the payment, whose writes keep a key lock of its invoice, so what an approval
 // locks of an invoice is for no key update. Any other lock this transaction holds (an earlier bill it paid keeps its
-// organization's) would hold the trial forever, so it waits a few seconds and is refused: captures of bills go one to a
-// transaction.
+// organization's) would hold the trial forever, so it waits a few seconds and is refused (BILL_BUSY; a capture answers it
+// without an error, busyOrChargeable, so its transaction keeps the earlier charge).
 const LOCK_WAIT = "2s"
 function refusal(book, invoiceId) {
     const version = () => {
@@ -127,6 +128,8 @@ function refusal(book, invoiceId) {
                 "SET LOCAL lock_timeout = '" + LOCK_WAIT + "'", 1)
         if (version() !== current)
             denied("APPROVAL_REQUIRED", "Bill " + invoiceId + " is not approved: it was just changed, so approve it before it is paid")
+        // a trial of the whole approval, its record in the one approval model too (whose lock of the invoice is for no key
+        // update, so it does not wait for this transaction's own key lock of it); the rollback undoes it
         approveByPayer(book, invoiceId)
         return null
     } catch (error) {
@@ -249,6 +252,18 @@ function incoming({invoiceId, organizationPartyId, direction}) {
     if (ar.statusId !== "InvoiceInProcess" || doing(ISSUE, invoiceId)) return false
     return sideOf(sides, {organizationPartyId, direction}) !== ar || !worksFor(ar.organizationPartyId)
 }
+// requireChargeable for one capture of several in a transaction: a bill whose approval waits on a lock this transaction holds
+// (BILL_BUSY: a bill it captured before) answers that refusal's text in place of throwing it, so the transaction goes on with
+// the record of every earlier charge, and this payment's gateway is not asked. Any other refusal throws.
+function busyOrChargeable(p) {
+    try {
+        requireChargeable(p)
+        return null
+    } catch (error) {
+        if (error?.reason === "BILL_BUSY" || /^BILL_BUSY:/.test(String(error?.message))) return String(error.message)
+        throw error
+    }
+}
 // An action that asks gateways for several payments of one invoice, which it checks once, before the action locks it.
 function checked(p, action) {
     requireChargeable(p)
@@ -273,4 +288,4 @@ function check(invoiceId) {
     paid(invoiceId, totals.unpaidTotal)
 }
 ;({seller, issue, issuing, returning, status, payable, finalizes, approve, delivering, waits, leaves, recording, taken, charged, requireSide,
-    requireCash, requireApplicable, requireChargeable, incoming, checked, paid, reopened, check})
+    requireCash, requireApplicable, requireChargeable, busyOrChargeable, incoming, checked, paid, reopened, check})

@@ -29,7 +29,7 @@ function clean() {
     wipe("mantle.request.support.CaseProfile", {requestId: ids.caseRequest})
     for (const requestId of [ids.caseRequest, ids.plainRequest]) wipe("mantle.request.Request", {requestId})
     wipe("mantle.request.support.CaseStatusMapping", {caseWorkflowId: ids.workflow})
-    wipe("moqui.basic.Enumeration", {enumId: ids.workflow})
+    wipe("moqui.basic.StatusFlow", {statusFlowId: ids.workflow})
     for (const row of localized) wipe("moqui.basic.LocalizedMessage", {original: row.original, locale: row.locale})
 }
 
@@ -53,13 +53,13 @@ spec({
         // a quote declined after a revision; the withdrawn quote was never issued (withdraw#Quote of a proposed quote no issue
         // stood for): no issue tells it, its never being placed and not declined does
         make("mantle.sales.quote.SalesQuoteIssue", {
-            issueId: "STLBL_I1",
+            salesQuoteIssueId: "STLBL_I1",
             orderId: ids.declined,
             endReasonEnumId: "SqeRevised",
             endedDate: past
         })
         make("mantle.sales.quote.SalesQuoteIssue", {
-            issueId: "STLBL_I2",
+            salesQuoteIssueId: "STLBL_I2",
             orderId: ids.declined,
             endReasonEnumId: "SqeDeclined",
             endedDate: new Date()
@@ -91,7 +91,7 @@ spec({
             releasedDate: past
         })
         // a case on a workflow of its own, whose In progress the agents call "Being worked"
-        make("moqui.basic.Enumeration", {enumId: ids.workflow, enumTypeId: "CaseWorkflow", description: "Status labels spec"})
+        make("moqui.basic.StatusFlow", {statusFlowId: ids.workflow, statusTypeId: "Request", description: "Status labels spec"})
         make("mantle.request.support.CaseStatusMapping", {
             caseStatusMappingId: "STLBL_CSM",
             caseWorkflowId: ids.workflow,
@@ -283,5 +283,37 @@ feature("the labels are localized in the user's language", {
         r.released == "xx released"
         r.awaiting == "xx awaiting approval"
         r.untranslated == "Running"
+    }
+})
+
+// The statusColor seed (Big-Reviews1 5.1, Q8; plans/big-reviews1/status-colors.tsv): a status the maps agreed on keeps its
+// color where the framework's word guess differs, the ones the maps disagreed on take the rule, and cancelled is grey.
+feature("Mantle's statuses carry the seeded colors, which win over the word guess", {
+    when() {
+        const statusIdList = [
+            "OrderPlaced",
+            "AstQuarantine",
+            "ApvApproved",
+            "ReqSubmitted",
+            "ShipShipped",
+            "InvoiceWriteOff",
+            "InvoiceCancelled",
+            "PmntCancelled"
+        ]
+        return ec.service
+            .sync()
+            .name("org.moqui.ui.StatusServices.get#StatusColors")
+            .parameter("statusIdList", statusIdList)
+            .call().colors
+    },
+    then(r) {
+        r.OrderPlaced == "warning"
+        r.AstQuarantine == "negative"
+        r.ApvApproved == "positive"
+        r.ReqSubmitted == "warning"
+        r.ShipShipped == "info"
+        r.InvoiceWriteOff == "negative"
+        r.InvoiceCancelled == "grey-7"
+        r.PmntCancelled == "grey-7"
     }
 })

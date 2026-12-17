@@ -7,7 +7,8 @@ const find = (n, p = {}) => policy().find(n, p),
     rows = (n, p = {}) => policy().rows(n, p),
     call = (n, p = {}) => policy().call(n, p),
     map = r => policy().map(r),
-    hash = v => policy().fingerprint(v)
+    hash = v => policy().fingerprint(v),
+    lib = () => ec.resource.script("component://mr-mantle/service/mantle/ledger/EntityLib.js")
 const templates = [
     {value: "product-50x30", label: "Product · 50 × 30 mm", width: 50, height: 30, moduleWidth: 0.33, barcodeHeight: 19},
     {value: "shipping-100x60", label: "Shipping · 100 × 60 mm", width: 100, height: 60, moduleWidth: 0.5, barcodeHeight: 40}
@@ -34,14 +35,14 @@ function normalize(p) {
               .map(productId => ({
                   productId,
                   productIdTypeEnumId: p.productIdTypeEnumId,
-                  productOtherIdentId: p.productOtherIdentId,
+                  productIdentificationId: p.productIdentificationId,
                   copies: p.copies ?? 1
               }))
     if (!raw.length || raw.length > 200) throw new Error("Select between 1 and 200 products")
     const items = raw.map(r => ({
         productId: r.productId,
         productIdTypeEnumId: r.productIdTypeEnumId || null,
-        productOtherIdentId: r.productOtherIdentId || null,
+        productIdentificationId: r.productIdentificationId || null,
         copies: Number(r.copies ?? p.copies ?? 1)
     }))
     if (
@@ -71,11 +72,12 @@ function calculate(request) {
         const item = request.items[i]
         try {
             const product = policy().product(item.productId, s),
-                available = rows("mantle.product.ProductIdentification", {productId: item.productId}).sort((a, b) =>
-                    String(a.productIdTypeEnumId).localeCompare(String(b.productIdTypeEnumId))
-                ),
-                source = item.productOtherIdentId
-                    ? one("mantle.product.ProductOtherIdentification", {productOtherIdentId: item.productOtherIdentId})
+                // the product's own identifiers (isOther empty); an other one only when the item names it (K2)
+                available = rows("mantle.product.ProductIdentification", {productId: item.productId})
+                    .filter(r => r.isOther !== "Y")
+                    .sort((a, b) => String(a.productIdTypeEnumId).localeCompare(String(b.productIdTypeEnumId))),
+                source = item.productIdentificationId
+                    ? one("mantle.product.ProductIdentification", {productIdentificationId: item.productIdentificationId})
                     : item.productIdTypeEnumId
                       ? available.find(r => r.productIdTypeEnumId === item.productIdTypeEnumId)
                       : available.find(r => r.productIdTypeEnumId === "PidtGtin") ||
@@ -197,7 +199,8 @@ function job(p) {
 function prepare(p) {
     const request = normalize(p),
         result = calculate(request),
-        operationKey = "labels-" + ec.user.randomString(24)
+        // a new selection each time: the batch extends its own receipt (M6, #45), whose key is the handle
+        {operationKey} = lib().claimBatch("labels", "labels-" + ec.user.randomString(24), request.organizationPartyId, request)
     call("create#" + J, {
         operationKey,
         operationType: "labels",
@@ -292,7 +295,7 @@ function render(p) {
     try {
         const printHtml = html(g.request, result),
             pdf = ec.resource.xslFoTransform(printHtml, null, null, "application/pdf"),
-            location = "dbresource://mantle/labels/" + p.operationKey + "/labels.pdf"
+            location = "dbresource://mantle/labels/" + lib().batchPath(p.operationKey) + "/labels.pdf"
         ec.resource.getLocationReference(location).putBytes(pdf)
         call("update#" + J, {operationKey: p.operationKey, state: "rendered", outputContentLocation: location, lastError: null})
         return {operationKey: p.operationKey, rendered: true, artifactAvailable: true, printHtml}

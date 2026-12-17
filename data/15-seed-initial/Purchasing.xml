@@ -35,13 +35,15 @@
             serviceName="mantle.party.AgreementServices.expire#PurchaseAgreements" cronExpression="0 5 0 * * ?" paused="N"
             transactionTimeout="1800"/>
 
-    <!-- The purchase approvals waiting for a decision (impl-purchasing P4, F23; design-purchasing §6 Approvals): one message
-        per approver of the step waiting (decide#PurchaseApproval and submit#SupplierApproval send them, and mark them read
-        once the step is decided). The framework's approve#NotificationMessage and refuse#NotificationMessage call
+    <!-- The purchase approvals waiting for a decision (impl-purchasing P4, F23; design-purchasing §6 Approvals; the kinds'
+        topics, entity/order/PurchaseEntities.xml): one message to the approvers of the step waiting, sent by the approval
+        engine (mantle/approval/Approvals.js) when a source is asked for and after each decision, and read once the step is
+        decided; it carries the request (approvalId, recordRevision, approvalStepIds) beside Purchasing's fields. The framework's approve#NotificationMessage and refuse#NotificationMessage call
         mantle.order.PurchaseServices approve#PurchaseSource and refuse#PurchaseSource as the user, which decide the source at
         the revision in the message (sourceRevision) and refuse a stale one naming the current revision; a refusal needs a
-        reason. The message holds sourceEntityName, sourceId, sourceRevision, organizationPartyId, organizationName,
-        supplierName, amountText, stepText and, for an order, orderId; for a supplier, supplierPartyId. The app that shows
+        reason. The message holds sourceEntityName, sourceId, sourceText, sourceRevision, organizationPartyId,
+        organizationName, supplierName, amountText, stepText and, for an order, orderId; for an agreement, agreementId; for a
+        supplier (whose record is its profile row), supplierPartyId. The app that shows
         them sets the links (IronStone Purchasing: BossSetupData05PurchasingAndCustomerService.xml). P10 seeds PurchaseRequestApproval and P12
         PurchaseAwardApproval the same way; an agreement's activation comes on PurchaseOrderApproval (P13). -->
     <moqui.security.user.NotificationTopic topic="PurchaseOrderApproval" inboxEnumId="NinNotifications"
@@ -49,7 +51,7 @@
             receiveNotifications="Y" isPrivate="Y" emailTemplateId="NOTIFICATION"
             approveServiceName="mantle.order.PurchaseServices.approve#PurchaseSource"
             refuseServiceName="mantle.order.PurchaseServices.refuse#PurchaseSource" refuseReasonRequired="Y"
-            titleTemplate="Approve purchase order ${orderId} revision ${sourceRevision} from ${supplierName}, ${amountText} (${stepText})"/>
+            titleTemplate="Approve ${sourceText} revision ${sourceRevision} from ${supplierName}, ${amountText} (${stepText})"/>
     <moqui.security.user.NotificationTopic topic="PurchaseSupplierApproval" inboxEnumId="NinNotifications"
             description="Supplier to approve" typeString="info" showAlert="Y" persistOnSend="Y" receiveNotifications="Y"
             isPrivate="Y" emailTemplateId="NOTIFICATION"
@@ -61,7 +63,8 @@
         P6). The buyer resolves the source or asks for the hold's release on the bill; the notice has no approve service. -->
     <moqui.security.user.NotificationTopic topic="PurchaseMatchException" inboxEnumId="NinNotifications"
             description="Supplier bill held on its match" typeString="warning" showAlert="Y" persistOnSend="Y"
-            receiveNotifications="Y" isPrivate="Y" titleTemplate="Bill ${invoiceId} is held on its match"/>
+            receiveNotifications="Y" isPrivate="Y" emailTemplateId="NOTIFICATION"
+            titleTemplate="Bill ${invoiceId} is held on its match"/>
 
     <!-- A purchase order sent to its supplier (mantle.order.OrderServices.send#PurchaseOrder, impl-purchasing P3): from the
         buying organization's order or primary address, with the PDF attached; the service passes subject, fromAddress and
@@ -75,7 +78,7 @@
         buyers (PURCHASE_ORDER_EDIT). No link template: the order's screen belongs to the app. -->
     <moqui.security.user.NotificationTopic topic="PurchaseLateReceipt" inboxEnumId="NinNotifications"
             description="Late purchase receipt" typeString="warning" showAlert="N" persistOnSend="Y"
-            receiveNotifications="Y" isPrivate="Y"
+            receiveNotifications="Y" isPrivate="Y" emailTemplateId="NOTIFICATION"
             titleTemplate="Order ${orderId} from ${supplierName} is late: due ${dueDay}"/>
     <moqui.service.job.ServiceJob jobName="notify_LateReceipts" description="Tell buyers of late purchase receipts"
             serviceName="mantle.order.PurchaseReceiptServices.notify#LateReceipts" cronExpression="0 15 6 * * ?" paused="N"
@@ -152,7 +155,7 @@
         and detailText (the revision, and late when it is). The app that shows them sets the link (IronStone Purchasing: BossSetupData05PurchasingAndCustomerService.xml). -->
     <moqui.security.user.NotificationTopic topic="PurchaseSupplierResponse" inboxEnumId="NinNotifications"
             description="Supplier response to review" typeString="info" showAlert="Y" persistOnSend="Y"
-            receiveNotifications="Y" isPrivate="Y"
+            receiveNotifications="Y" isPrivate="Y" emailTemplateId="NOTIFICATION"
             titleTemplate="${supplierName}: ${kindText} for ${orderId}${detailText}"/>
 
     <!-- The plan schedule (crosscut CX-PLANNING, D20; impl-manufacturing P13): every 15 minutes, the active PlanSchedule rows

@@ -14,6 +14,9 @@ const posting = ec.resource.script("component://mr-mantle/service/mantle/shipmen
 const {find, one, oneWith, rows, denied, call, access, ms, dateText} = lib
 
 const PI = "mantle.product.asset.PhysicalInventory",
+    // a count's own fields (InventoryCount, an extension of the PhysicalInventory, K5), and the count read with them
+    COUNT = "mantle.product.asset.InventoryCount",
+    PIC = "mantle.product.asset.PhysicalInventoryAndCount",
     LINE = "mantle.product.asset.PhysicalInventoryCount",
     ASSET = "mantle.product.asset.Asset",
     DETAIL = "mantle.product.asset.AssetDetail",
@@ -21,6 +24,39 @@ const PI = "mantle.product.asset.PhysicalInventory",
     LOCATION = "mantle.facility.FacilityLocation",
     SCHEDULE = "mantle.facility.CountSchedule",
     PRODUCT_FACILITY = "mantle.facility.ProductFacility"
+const countFields = [
+    "countModeEnumId",
+    "isBlind",
+    "assigneePartyId",
+    "plannedDate",
+    "countSourceEnumId",
+    "sourceReference",
+    "countScheduleId",
+    "scopeLocationTypeEnumId",
+    "scopeAreaId",
+    "scopeLocationSeqId",
+    "scopeProductId",
+    "scopeProductCategoryId",
+    "scopeLotId",
+    "scopeAbcClassEnumId",
+    "scopeVersion",
+    "startedDate",
+    "startedByUserId",
+    "submittedDate",
+    "reviewedDate",
+    "reviewedByUserId",
+    "reviewVersion",
+    "completedDate"
+]
+// A count's change: its own fields to its InventoryCount, the others (status, comments) to its PhysicalInventory.
+function writeCount(changes) {
+    const keys = Object.keys(changes).filter(field => field !== "physicalInventoryId")
+    const own = keys.filter(field => countFields.includes(field)),
+        rest = keys.filter(field => !countFields.includes(field))
+    const of = fields => Object.fromEntries([["physicalInventoryId", changes.physicalInventoryId]].concat(fields.map(f => [f, changes[f]])))
+    if (rest.length) call("update#" + PI, of(rest))
+    if (own.length) call("update#" + COUNT, of(own))
+}
 const openCountStatuses = ["PIInPlanning", "PIInProgress", "PIInValidation"]
 const finalLineStatuses = ["PicPosted", "PicSkipped"]
 const reviewedStatuses = ["PIInValidation", "PIComplete"]
@@ -57,9 +93,9 @@ function requireAny(permissions) {
 // The count, locked when asked, in a facility of the user's organizations: a missing count, an immediate posting (no count
 // mode, such as scrap or record#PhysicalInventoryQuantity's) and one outside the scope are refused alike.
 function countOf(userScope, physicalInventoryId, lock = false, historical = false) {
-    let query = find(PI, {physicalInventoryId: physicalInventoryId || "_NA_"})
-    if (lock) query = query.forUpdate(true)
-    const count = blank(physicalInventoryId) ? null : query.one()
+    // the count's PhysicalInventory locked first, then read with its InventoryCount (an immediate posting has none)
+    if (lock && !blank(physicalInventoryId)) find(PI, {physicalInventoryId}).forUpdate(true).one()
+    const count = blank(physicalInventoryId) ? null : one(PIC, {physicalInventoryId})
     const facility = count?.facilityId ? one(FACILITY, {facilityId: count.facilityId}) : null
     if (!count?.countModeEnumId || !facility || !facilityScope.owns(userScope, count.organizationPartyId) ||
         (!historical && facility.ownerPartyId !== count.organizationPartyId))
@@ -84,7 +120,7 @@ function lineOf(userScope, physicalInventoryCountId, physicalInventoryId) {
 // Expected quantities and variances are shown for a count that is not blind, and for a blind one once it is submitted, to
 // reviewers and adjusters only (design CountDetail States).
 function showsExpected(count) {
-    if (count.blindIndicator !== "Y") return true
+    if (count.isBlind !== "Y") return true
     return reviewedStatuses.includes(count.statusId) && (access.has("STOCK_COUNT_REVIEW") || access.has("STOCK_ADJUST"))
 }
 function checkEnum(value, enumTypeId, label) {
@@ -192,10 +228,10 @@ function stockQuery(facilityId) {
         .condition(anyOf([cond("assetTypeEnumId", "is-null", null), cond("assetTypeEnumId", "in", posting.stockTypes)]))
         .condition(anyOf([cond("statusId", "is-null", null), cond("statusId", "not-equals", "AstMorgue")]))
 }
-// Whether an asset's stock went to zero by scrap (P6's scrap PhysicalInventory, scrapIndicator): no zero to confirm.
+// Whether an asset's stock went to zero by scrap (P6's scrap PhysicalInventory, isScrap): no zero to confirm.
 function scrapDepleted(detail) {
     if (!detail?.physicalInventoryId) return false
-    return one(PI, {physicalInventoryId: detail.physicalInventoryId})?.scrapIndicator === "Y"
+    return one(PI, {physicalInventoryId: detail.physicalInventoryId})?.isScrap === "Y"
 }
 // The last movement of an asset (its latest AssetDetail).
 function lastMovement(assetId) {
@@ -278,16 +314,19 @@ function createCount(p, userScope) {
     if (p.assigneePartyId) checkAssignee(p.assigneePartyId, facility.ownerPartyId)
     if (p.countScheduleId && one(SCHEDULE, {countScheduleId: p.countScheduleId})?.organizationPartyId !== facility.ownerPartyId)
         denied("COUNT_INVALID", "Count schedule " + p.countScheduleId + " is not the facility's organization's")
-    const created = call(
-        "create#" + PI,
+    const created = call("create#" + PI, {
+        statusId: "PIInPlanning",
+        organizationPartyId: facility.ownerPartyId,
+        facilityId: facility.facilityId,
+        partyId: ec.user.userAccount?.partyId || null,
+        comments: text(p.comments)
+    })
+    call(
+        "create#" + COUNT,
         Object.assign({}, scope, {
-            statusId: "PIInPlanning",
-            organizationPartyId: facility.ownerPartyId,
-            facilityId: facility.facilityId,
-            partyId: ec.user.userAccount?.partyId || null,
-            comments: text(p.comments),
+            physicalInventoryId: created.physicalInventoryId,
             countModeEnumId: mode,
-            blindIndicator: blind,
+            isBlind: blind,
             assigneePartyId: text(p.assigneePartyId),
             plannedDate: p.plannedDate || null,
             countSourceEnumId: source,
@@ -339,14 +378,14 @@ function update(p) {
         }
     }
     if (p.countModeEnumId) changes.countModeEnumId = checkEnum(p.countModeEnumId, "CountMode", "count mode")
-    if (!blank(p.blindIndicator)) changes.blindIndicator = truthy(p.blindIndicator) ? "Y" : "N"
+    if (!blank(p.blindIndicator)) changes.isBlind = truthy(p.blindIndicator) ? "Y" : "N"
     if (p.assigneePartyId != null) {
         if (p.assigneePartyId) checkAssignee(p.assigneePartyId, facility.ownerPartyId)
         changes.assigneePartyId = text(p.assigneePartyId)
     }
     if (p.plannedDate != null) changes.plannedDate = p.plannedDate || null
     if (p.comments != null) changes.comments = text(p.comments)
-    call("update#" + PI, changes)
+    writeCount(changes)
     return {physicalInventoryId: count.physicalInventoryId, scopeVersion: changes.scopeVersion ?? count.scopeVersion}
 }
 function start(p) {
@@ -389,7 +428,7 @@ function start(p) {
         )
         added++
     }
-    call("update#" + PI, {
+    writeCount({
         physicalInventoryId: count.physicalInventoryId,
         statusId: "PIInProgress",
         startedDate: at,
@@ -442,7 +481,7 @@ function record(p) {
     const changes = {physicalInventoryCountId: line.physicalInventoryCountId, countedByUserId: ec.user.userId}
     if (p.comments != null) changes.comments = text(p.comments)
     if (skipping) {
-        if (line.extraIndicator === "Y") denied("COUNT_INVALID", "Remove found stock by counting zero, not by skipping")
+        if (line.isExtra === "Y") denied("COUNT_INVALID", "Remove found stock by counting zero, not by skipping")
         Object.assign(changes, {
             statusId: "PicSkipped",
             skipReasonEnumId: checkEnum(p.skipReasonEnumId, "CountSkipReason", "skip reason"),
@@ -486,19 +525,19 @@ function extraLine(userScope, p) {
     if (lotId && !one("mantle.product.asset.Lot", {lotId})) denied("COUNT_INVALID", "Lot " + lotId + " is not available")
     const same = {physicalInventoryId: count.physicalInventoryId, productId: product.productId, locationSeqId, lotId}
     const existing = rows(LINE, same)
-    const snapshotLine = existing.find(line => line.extraIndicator !== "Y")
+    const snapshotLine = existing.find(line => line.isExtra !== "Y")
     if (snapshotLine)
         denied(
             "LINE_EXISTS",
             "Count this stock on line " + snapshotLine.physicalInventoryCountId + " (" + snapshotLine.assetId + ")"
         )
-    let line = existing.find(row => row.extraIndicator === "Y")
+    let line = existing.find(row => row.isExtra === "Y")
     if (!line) {
         const created = call(
             "create#" + LINE,
             Object.assign({}, same, {
                 facilityId: facility.facilityId,
-                extraIndicator: "Y",
+                isExtra: "Y",
                 statusId: "PicOpen",
                 quantityUomId: product.amountUomId || null,
                 snapshotQuantity: 0,
@@ -546,7 +585,7 @@ const quantityDrifted = (asset, line, intervening) =>
 // A line compared: the balance when it was counted, the movements since the snapshot, a move of the asset, and the delta
 // it would post (observed less snapshot; with a conflict, observed less the balance at the count's time once carried).
 function compare(line, count) {
-    if (line.extraIndicator === "Y" || !line.assetId)
+    if (line.isExtra === "Y" || !line.assetId)
         return {countTime: dec(0), intervening: dec(0), conflict: null, delta: dec(line.quantityOnHand)}
     const asset = one(ASSET, {assetId: line.assetId})
     const countTime = quantityAsOf(line.assetId, line.countDate || now())
@@ -622,7 +661,7 @@ function review(p) {
         call("update#" + LINE, changes)
     }
     const reviewVersion = Number(count.reviewVersion || 0) + 1
-    call("update#" + PI, {
+    writeCount({
         physicalInventoryId: count.physicalInventoryId,
         reviewedDate: at,
         reviewedByUserId: ec.user.userId,
@@ -662,11 +701,11 @@ function recountLine(line) {
             snapshotQuantity: asset.quantityOnHandTotal ?? 0,
             snapshotDate: now()
         })
-    else if (line.extraIndicator === "Y") changes.snapshotDate = now()
+    else if (line.isExtra === "Y") changes.snapshotDate = now()
     call("update#" + LINE, changes)
 }
 function backToCounting(count) {
-    call("update#" + PI, {
+    writeCount({
         physicalInventoryId: count.physicalInventoryId,
         statusId: "PIInProgress",
         reviewVersion: Number(count.reviewVersion || 0) + 1
@@ -735,7 +774,7 @@ function resolve(p) {
         postReasonCode: null,
         postMessage: null
     })
-    call("update#" + PI, {physicalInventoryId: count.physicalInventoryId, reviewVersion: Number(count.reviewVersion || 0) + 1})
+    writeCount({physicalInventoryId: count.physicalInventoryId, reviewVersion: Number(count.reviewVersion || 0) + 1})
     return {
         physicalInventoryCountId: line.physicalInventoryCountId,
         resolution: "carry",
@@ -863,7 +902,7 @@ function periodOpen(facility, lines, stamp) {
 // A count with every line posted or skipped is complete; a single location's count dates that location even with no line
 // (a zero confirmed where nothing was found).
 function complete(count) {
-    call("update#" + PI, {physicalInventoryId: count.physicalInventoryId, statusId: "PIComplete", completedDate: now()})
+    writeCount({physicalInventoryId: count.physicalInventoryId, statusId: "PIComplete", completedDate: now()})
     if (count.scopeLocationSeqId) {
         const counted = rows(LINE, {physicalInventoryId: count.physicalInventoryId, locationSeqId: count.scopeLocationSeqId})
         if (!counted.some(line => line.statusId === "PicSkipped"))
@@ -1088,7 +1127,7 @@ function lineView(line, count, expected, financial, names = {}) {
         ownerPartyId: line.ownerPartyId || null,
         assetStatusId: line.assetStatusId || null,
         quantityUomId: line.quantityUomId || null,
-        extra: line.extraIndicator === "Y",
+        extra: line.isExtra === "Y",
         counted: line.quantityOnHand != null,
         quantityOnHand: textOf(line.quantityOnHand),
         countDate: line.countDate || null,
@@ -1176,7 +1215,7 @@ function headerView(count, facility) {
         countSourceEnumId: count.countSourceEnumId || null,
         countSourceText: enums.get(count.countSourceEnumId) || null,
         sourceReference: count.sourceReference || null,
-        blind: count.blindIndicator === "Y",
+        blind: count.isBlind === "Y",
         assigneePartyId: count.assigneePartyId || null,
         assigneeName: party[count.assigneePartyId] || count.assigneePartyId || null,
         plannedDate: count.plannedDate || null,
@@ -1266,7 +1305,7 @@ function list(p) {
     requireAny(["STOCK_COUNT", "STOCK_COUNT_REVIEW", "STOCK_ADJUST"])
     const userScope = posting.scope()
     const countQuery = () => {
-        let query = find(PI).condition("countModeEnumId", "is-not-null", null)
+        let query = find(PIC).condition("countModeEnumId", "is-not-null", null)
         const owners = userScope.organizationPartyIds
         if (owners) query = query.condition("organizationPartyId", "in", owners.length ? owners : ["_NA_"])
         const facilityIds = p.facilityIds == null ? null : Array.from(p.facilityIds).map(String)
@@ -1409,7 +1448,7 @@ function dueOf(facility, throughDay, todayDay) {
             countScheduleId: schedule.countScheduleId,
             kind: kindNames[schedule.scheduleKindEnumId] || "periodic",
             countModeEnumId: schedule.countModeEnumId || "CntModeCycle",
-            blindIndicator: schedule.blindIndicator || null,
+            blindIndicator: schedule.isBlind || null,
             assigneePartyId: schedule.assigneePartyId || null
         }
         const fromDay = dayOf(schedule.fromDate) || todayDay
@@ -1487,7 +1526,7 @@ function dueOf(facility, throughDay, todayDay) {
     }
     // the open counts of a location mark it (a count already planned or running there)
     const openCounts = Array.from(
-        find(PI, {facilityId: facility.facilityId})
+        find(PIC, {facilityId: facility.facilityId})
             .condition("countModeEnumId", "is-not-null", null)
             .condition("statusId", "in", openCountStatuses)
             .limit(500)
@@ -1524,7 +1563,7 @@ function dueOf(facility, throughDay, todayDay) {
             locationSeqId: count.scopeLocationSeqId || null,
             productId: count.scopeProductId || null,
             countModeEnumId: count.countModeEnumId,
-            blindIndicator: count.blindIndicator || null,
+            blindIndicator: count.isBlind || null,
             assigneePartyId: count.assigneePartyId || null,
             nextDate,
             overdue: nextDate < todayDay
@@ -1580,7 +1619,7 @@ function zeroDaysOf(facilityId, locations) {
                     "in",
                     unique([...latest.values()].map(row => row.physicalInventoryId)).concat(["_NA_"])
                 )
-                .condition("scrapIndicator", "Y")
+                .condition("isScrap", "Y")
                 .selectField("physicalInventoryId")
                 .list()
         ).map(row => row.physicalInventoryId)
@@ -1769,7 +1808,7 @@ function request(p) {
     }
     if (shortPick) {
         const open = Array.from(
-            find(PI, {facilityId: facility.facilityId, countSourceEnumId: "CntSrcShortPick", statusId: "PIInPlanning"}).list()
+            find(PIC, {facilityId: facility.facilityId, countSourceEnumId: "CntSrcShortPick", statusId: "PIInPlanning"}).list()
         ).find(
             count =>
                 (p.scopeLocationSeqId && count.scopeLocationSeqId === p.scopeLocationSeqId) ||
@@ -1835,7 +1874,7 @@ function importLines(p) {
                     locationSeqId,
                     lotId: lotId || null
                 })
-                const existing = same.find(line => line.extraIndicator !== "Y") || same[0]
+                const existing = same.find(line => line.isExtra !== "Y") || same[0]
                 if (existing) parameters.physicalInventoryCountId = existing.physicalInventoryCountId
                 else Object.assign(parameters, {productId, locationSeqId, lotId})
             } else if (!oneWith(LINE, {physicalInventoryCountId: lineId}, {physicalInventoryId: count.physicalInventoryId}))
@@ -1878,7 +1917,7 @@ function variance(p) {
     const userScope = posting.scope()
     const financial = access.has("ACCOUNTING_VIEW")
     const facilityIds = facilityIdsOf(userScope, p.facilityIds)
-    let counts = find(PI).condition("countModeEnumId", "is-not-null", null).condition("statusId", "in", reviewedStatuses)
+    let counts = find(PIC).condition("countModeEnumId", "is-not-null", null).condition("statusId", "in", reviewedStatuses)
     if (facilityIds) counts = counts.condition("facilityId", "in", facilityIds.length ? facilityIds : ["_NA_"])
     if (!blank(p.facilityId)) counts = counts.condition("facilityId", p.facilityId)
     if (!blank(p.physicalInventoryId)) counts = counts.condition("physicalInventoryId", p.physicalInventoryId)
@@ -1909,7 +1948,7 @@ function variance(p) {
             : []
     )
     const varianceRows = paged.rows.map(line => {
-        const view = lineView(line, {blindIndicator: "N"}, true, financial, names)
+        const view = lineView(line, {isBlind: "N"}, true, financial, names)
         view.countedByName = users.get(line.countedByUserId) || line.countedByUserId || null
         return view
     })
@@ -1949,6 +1988,7 @@ const operations = {
 }
 ;({
     countOf,
+    writeCount,
     checkAssignee,
     requireStatus,
     showsExpected,

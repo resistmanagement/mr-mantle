@@ -57,12 +57,9 @@ const blank = value => value == null || String(value).trim() === ""
 const given = values => Object.fromEntries(Object.entries(values).filter(([, value]) => value != null))
 const text = value => (blank(value) ? null : String(value).trim())
 const dec = value => toDecimal(value == null || value === "" ? 0 : value)
-const partyName = partyId => {
-    const org = partyId && one("mantle.party.Organization", {partyId})
-    if (org) return org.organizationName || partyId
-    const person = partyId && one("mantle.party.Person", {partyId})
-    return person ? [person.firstName, person.lastName].filter(Boolean).join(" ") : ""
-}
+// a party's name on the supplier's own pages: the supplier and the buyer as the documents to the supplier name them, a
+// supplier that is someone's personal contact too (EntityLib partyName, own)
+const partyName = partyId => lib.partyName(partyId, {own: true})
 const day = value => (value == null || value === "" ? null : dateText(value).slice(0, 10))
 const dayValue = value => (value == null || value === "" ? null : ec.l10n.format(new Date(ms(value)), "yyyy-MM-dd"))
 const quantityText = value => (value == null ? "" : ec.l10n.format(dec(value), "#,##0.###"))
@@ -133,7 +130,7 @@ function refused(error) {
 // The organization the Supplier app of a published site serves.
 function served(siteId) {
     const site = siteId && one("mantle.public.PublicSite", {siteId})
-    if (!site || site.state !== "published") unavailable()
+    if (!site || site.statusId !== "PsiPublished") unavailable()
     const mount = apps.mount(siteId, "supplier")
     if (!mount?.targetId) unavailable()
     return mount.targetId
@@ -199,13 +196,13 @@ const claimOf = checked => ({
     supplierPartyId: checked.partyId
 })
 const responder = checked => ({
-    capabilityId: checked.capabilityId || null,
+    externalAccessCapabilityId: checked.capabilityId || null,
     contactPartyId: checked.via === "contact" ? ec.user.userAccount?.partyId || null : null
 })
 
 // ===== receipts and the buyers' notice =====
 function receiptOf(row) {
-    return Object.assign(lib.json(row.resultJson, {}), {responseId: row.responseId})
+    return Object.assign(lib.json(row.resultJson, {}), {responseId: row.supplierPortalResponseId})
 }
 // The receipt of an operation already made, or of the revision already answered (a repeat answers it).
 function earlierReceipt(orderId, kind, key, revision) {
@@ -234,7 +231,7 @@ function keepReceipt(checked, kind, key, revision, data, receipt, late = false) 
         savedDate: ec.user.nowTimestamp,
         submittedDate: ec.user.nowTimestamp
     })
-    return Object.assign({}, receipt, {responseId: created.responseId})
+    return Object.assign({}, receipt, {responseId: created.supplierPortalResponseId})
 }
 // The organization's buyers told of the response, a claim to review; a failure is logged and the response stands.
 function tellBuyers(checked, kind, kindText, detailText) {
@@ -247,7 +244,8 @@ function tellBuyers(checked, kind, kindText, detailText) {
                 orderId: checked.recordId,
                 responseKind: kind,
                 kindText,
-                supplierName: partyName(checked.partyId),
+                // told to the organization's buyers: a personal contact by its ID, whoever sends it
+                supplierName: lib.partyName(checked.partyId, {stored: true}),
                 organizationPartyId: checked.organizationPartyId,
                 detailText: detailText ? " (" + detailText + ")" : ""
             })
@@ -350,7 +348,7 @@ function revokeRecord(recordType, recordId) {
     )
     for (const row of live)
         call("update#mantle.party.ExternalAccessCapability", {
-            capabilityId: row.capabilityId,
+            externalAccessCapabilityId: row.externalAccessCapabilityId,
             revokedDate: ec.user.nowTimestamp,
             revokedByUserId: ec.user.userId
         })
@@ -531,7 +529,7 @@ function getSupplierHome(p) {
                     "/BillUpload?orderId=" +
                     encodeURIComponent(row.orderId) +
                     "&submissionId=" +
-                    encodeURIComponent(row.submissionId)
+                    encodeURIComponent(row.supplierBillSubmissionId)
             })
     }
     return {
@@ -705,7 +703,7 @@ function saveQuoteResponse(p) {
         savedDate: ec.user.nowTimestamp,
         ...responder(checked)
     }
-    if (draft) call("update#" + RESPONSE, Object.assign({responseId: draft.responseId}, values))
+    if (draft) call("update#" + RESPONSE, Object.assign({supplierPortalResponseId: draft.supplierPortalResponseId}, values))
     else
         call(
             "create#" + RESPONSE,
@@ -779,7 +777,7 @@ function submitQuoteResponse(p) {
         unstage(staged)
     }
     for (const draft of rows(RESPONSE, {orderId: checked.recordId, responseKind: "QuoteResponse", state: "draft"}))
-        call("delete#" + RESPONSE, {responseId: draft.responseId})
+        call("delete#" + RESPONSE, {supplierPortalResponseId: draft.supplierPortalResponseId})
     const order = one(ORDER, {orderId: checked.recordId})
     const receipt = {
         kind: "QuoteResponse",

@@ -98,6 +98,8 @@ along with this software (see the LICENSE.md file). If not, see
         </in-parameters>
         <out-parameters>
             <parameter name="queryString"/>
+            <parameter name="noteMatchesTruncated" type="Boolean"><description>More staff notes or their parties matched
+                the words than the search took in (PartyNoteSearch.js: the newest 500 notes, 200 parties)</description></parameter>
             <parameter name="documentList" type="List"><parameter name="document" type="Map"/></parameter>
             <parameter name="documentListCount" type="Integer"/>
             <parameter name="documentListPageIndex" type="Integer"/>
@@ -115,10 +117,13 @@ along with this software (see the LICENSE.md file). If not, see
 
             <!-- auto prefix with '*:' so that highlighting works -->
             <set field="queryString" from="anyField ? elasticQueryAutoWildcard(anyField, true) : ''"/>
+            <set field="noteMatchesTruncated" from="false"/>
 
             <if condition="queryString">
                 <if condition="documentType === 'MantleParty'">
-                    <set field="queryString" from="ec.resource.script('component://mr-mantle/service/mantle/party/PartyNoteSearch.js').query(anyField, queryString)"/>
+                    <set field="noteQuery" from="ec.resource.script('component://mr-mantle/service/mantle/party/PartyNoteSearch.js').queryOf(anyField, queryString)"/>
+                    <set field="queryString" from="noteQuery.queryString"/>
+                    <set field="noteMatchesTruncated" from="noteQuery.truncated"/>
                 </if>
                 <set field="queryString" from="'(' + queryString + ')'"/>
             </if>
@@ -531,7 +536,7 @@ along with this software (see the LICENSE.md file). If not, see
             }
         ]]></script></actions>
     </service>
-    <service verb="setup" noun="UserOrganizationInfo" authenticate="anonymous-view">
+    <service verb="setup" noun="UserOrganizationInfo" authenticate="anonymous-view" read-only="true">
         <description>
             Get internal organizations the current user is related to and the user's active organization if set
             (in the ACTIVE_ORGANIZATION UserPreference) Designed to be called per screen render in screen.pre-actions,
@@ -700,7 +705,7 @@ along with this software (see the LICENSE.md file). If not, see
             <!-- Accounting in every organization (ACCOUNTING_ALL_ORGANIZATIONS, ADMIN's; never ACCOUNTING_ADMIN alone, SEC-BOS-02) may
                 select another internal organization; this only selects scope and grants no financial operation. -->
             <set field="financeActiveOrgAllowed" from="false"/>
-            <if condition="activeOrgId &amp;&amp; partyId == ec.user.userAccount?.partyId &amp;&amp; (ec.user.isInGroup('ADMIN') || ec.user.hasPermission('ACCOUNTING_ALL_ORGANIZATIONS'))">
+            <if condition="activeOrgId &amp;&amp; partyId == ec.user.userAccount?.partyId &amp;&amp; (ec.resource.script('component://mr-mantle/service/mantle/Access.js').has('ACCOUNTING_ALL_ORGANIZATIONS'))">
                 <entity-find-one entity-name="mantle.party.PartyRole" value-field="financeActiveOrgRole" cache="true">
                     <field-map field-name="partyId" from="activeOrgId"/><field-map field-name="roleTypeId" value="OrgInternal"/>
                 </entity-find-one>
@@ -931,7 +936,8 @@ along with this software (see the LICENSE.md file). If not, see
     <service verb="create" noun="PartyUserAccount">
         <description>Create a UserAccount for a Party, and set EmailPrimary if applicable. A userGroupId is given through
             org.moqui.admin.AccessServices.store#Membership (ADMIN_ACCESS_MANAGE and its bundle rules) for a caller with
-            authorization on, and must be of a type groupTypeEnumIdList names when it names any (SEC-ADM-91).</description>
+            authorization on, and must be of a type groupTypeEnumIdList names when it names any (SEC-ADM-91). A person's call
+            (EntityLib personCall) is refused another user's personal contact (RECORD_UNAVAILABLE).</description>
         <in-parameters>
             <!-- NOTE: these are the same excludes as org.moqui.impl.UserServices.create#UserAccount -->
             <auto-parameters entity-name="moqui.security.UserAccount" include="nonpk"><exclude field-name="currentPassword"/>
@@ -966,6 +972,10 @@ along with this software (see the LICENSE.md file). If not, see
             <entity-find entity-name="moqui.security.UserAccount" list="existingUaList">
                 <econdition field-name="emailAddress" ignore-case="true"/></entity-find>
             <if condition="(existingUaList?.length > 0)"><return error="true" message="Email ${emailAddress} is already in use. Login with username ${existingUaList[0].username}"/></if>
+            <!-- another user's personal contact is not a person's call's to give an account (REST /parties/{partyId}/user; the
+                privacy rule of MANTLE_PRIVATE_CONTACT); Mantle's own callers beneath (an accepted invitation) check their own -->
+            <if condition="ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall() &amp;&amp; !ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').partyVisible(partyId)">
+                <return error="true" message="RECORD_UNAVAILABLE: Party ${partyId} is not available"/></if>
 
             <!-- handle emailAddress, EmailPrimary -->
             <entity-find entity-name="mantle.party.contact.PartyContactMech" list="primaryEmailList">
@@ -1460,6 +1470,43 @@ along with this software (see the LICENSE.md file). If not, see
         <out-parameters><parameter name="partyClassificationApplId"/></out-parameters>
         <actions>
             <script>ec.resource.script('component://mr-mantle/service/mantle/party/Classifications.js').expire(context)</script>
+        </actions>
+    </service>
+
+    <service verb="update" noun="PartyIdentification">
+        <description>Change one of the party's identifications, named by its ID (a party may have more than one of a type,
+            plans/archive/Data-Model-Review.md K2): the stored row's party must be the one given, and its party and type never
+            change. Only the fields given are written.</description>
+        <in-parameters>
+            <parameter name="partyId" required="true"/>
+            <parameter name="partyIdentificationId" required="true"/>
+            <parameter name="idValue"/>
+            <parameter name="issuedBy"/>
+            <parameter name="issuedByPartyId"/>
+            <parameter name="expireDate" type="Date"/>
+        </in-parameters>
+        <out-parameters><parameter name="partyIdentificationId"/></out-parameters>
+        <actions>
+            <entity-find-one entity-name="mantle.party.PartyIdentification" value-field="stored" for-update="true"/>
+            <if condition="stored == null || stored.partyId != partyId">
+                <return error="true" message="RECORD_UNAVAILABLE: No such identification of this party"/></if>
+            <service-call name="update#mantle.party.PartyIdentification" in-map="Object.assign({partyIdentificationId:partyIdentificationId},
+                Object.fromEntries(['idValue', 'issuedBy', 'issuedByPartyId', 'expireDate'].filter((field) => field in context)
+                    .map((field) => [field, context[field] || null])))"/>
+        </actions>
+    </service>
+    <service verb="delete" noun="PartyIdentification">
+        <description>Remove one of the party's identifications, named by its ID; the stored row's party must be the one
+            given.</description>
+        <in-parameters>
+            <parameter name="partyId" required="true"/>
+            <parameter name="partyIdentificationId" required="true"/>
+        </in-parameters>
+        <actions>
+            <entity-find-one entity-name="mantle.party.PartyIdentification" value-field="stored" for-update="true"/>
+            <if condition="stored == null || stored.partyId != partyId">
+                <return error="true" message="RECORD_UNAVAILABLE: No such identification of this party"/></if>
+            <service-call name="delete#mantle.party.PartyIdentification" in-map="{partyIdentificationId:partyIdentificationId}"/>
         </actions>
     </service>
 

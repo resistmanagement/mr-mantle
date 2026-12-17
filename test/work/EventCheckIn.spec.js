@@ -57,7 +57,7 @@ function offer(name, startMs) {
         publishedDate: new Date()
     })
     make("mantle.work.registration.EventTicketType", {
-        ticketTypeId: eventRegistrationOfferId + "_T",
+        eventTicketTypeId: eventRegistrationOfferId + "_T",
         eventRegistrationOfferId,
         ticketName: "Standard",
         priceSourceEnumId: "EtpFree",
@@ -66,18 +66,20 @@ function offer(name, startMs) {
     })
     return {workEffortId, eventRegistrationOfferId, ticketTypeId: eventRegistrationOfferId + "_T"}
 }
-// a confirmed place of an attendee on an offer with an entry code (the code kept for the spec), then moved to statusId when given
-function place(name, of, statusId = null) {
+// a confirmed place of an attendee on an offer with an entry code (the code kept for the spec), then moved to statusId when given;
+// extra: the party's privateOwnerUserId, the person's lastName and the registration's attendeeName
+function place(name, of, statusId = null, extra = {}) {
     const partyId = prefix + "_P_" + name.toUpperCase()
-    make("mantle.party.Party", {partyId, partyTypeEnumId: "PtyPerson"})
-    make("mantle.party.Person", {partyId, firstName: name, lastName: "Doorspec"})
+    make("mantle.party.Party", {partyId, partyTypeEnumId: "PtyPerson", privateOwnerUserId: extra.privateOwnerUserId || null})
+    make("mantle.party.Person", {partyId, firstName: name, lastName: extra.lastName || "Doorspec"})
     const registrationId = prefix + "_R_" + name.toUpperCase()
     make(R, {
-        registrationId,
+        eventRegistrationId: registrationId,
         eventRegistrationOfferId: of.eventRegistrationOfferId,
-        ticketTypeId: of.ticketTypeId,
+        eventTicketTypeId: of.ticketTypeId,
         attendeePartyId: partyId,
         buyerPartyId: partyId,
+        attendeeName: extra.attendeeName || null,
         statusId: "EvrConfirmed",
         confirmedDate: new Date(),
         createdDate: new Date()
@@ -85,7 +87,7 @@ function place(name, of, statusId = null) {
     const places = ec.resource.script("component://mr-mantle/service/mantle/work/EventRegistrationPlaces.js")
     codes[name] = ec.transaction.runRequireNew(null, "Spec entry code", () => places.issueCode(registrationId)).code
     // the state set straight (no transition from confirmed leads there), the code kept, so the door sees why it is refused
-    if (statusId) ec.entity.find(R).condition("registrationId", registrationId).disableAuthz().updateAll({statusId})
+    if (statusId) ec.entity.find(R).condition("eventRegistrationId", registrationId).disableAuthz().updateAll({statusId})
     ids[name] = registrationId
     return registrationId
 }
@@ -109,9 +111,10 @@ function promoted(fn) {
         )
     }
 }
-const attendances = registrationId => rows(ATTENDANCE, {registrationId})
+const attendances = registrationId => rows(ATTENDANCE, {eventRegistrationId: registrationId})
 const actions = registrationId =>
-    rows("mantle.work.registration.EventRegistrationAction", {registrationId, actionEnumId: "EraCheckedIn"}).length
+    rows("mantle.work.registration.EventRegistrationAction", {eventRegistrationId: registrationId, actionEnumId: "EraCheckedIn"})
+        .length
 // a call at the door tablet: its request, with its cookie, to the spec's screen the route group admits
 function atDoor(op, parameters = {}) {
     const rendered = ec.screen
@@ -146,6 +149,9 @@ spec({
             place("Gus", ids.door)
             place("Hal", ids.later)
             place("Ivy", ids.door)
+            // a reader's personal contact, registered under the name typed at registration
+            ids.named = offer("NAMED", now - hourMs)
+            place("Jo", ids.named, null, {privateOwnerUserId: users.reader, lastName: "Hiddenname", attendeeName: "Jo Typedname"})
             // the door tablet's display account: a member of A, in a registered bundle holding MARKETING_CHECKIN alone
             state.displayParty = prefix + "_DISPLAY"
             make("mantle.party.Party", {partyId: state.displayParty, partyTypeEnumId: "PtyPerson"})
@@ -194,7 +200,7 @@ spec({
                 nameIsPattern: "N"
             })
             make("moqui.security.DeviceRouteGroup", {
-                routeGroupId: prefix,
+                deviceRouteGroupId: prefix,
                 description: "Check-in spec doors",
                 artifactGroupId: prefix,
                 homePath: "/apps/AppList",
@@ -230,7 +236,7 @@ spec({
         login(lib.OPERATOR)
         system(() => {
             ec.entity.find("moqui.security.DeviceCredential").condition("displayUserId", state.display).deleteAll()
-            ec.entity.find("moqui.security.DeviceRouteGroup").condition("routeGroupId", prefix).deleteAll()
+            ec.entity.find("moqui.security.DeviceRouteGroup").condition("deviceRouteGroupId", prefix).deleteAll()
             // its Marketing bundle row and its groups' MARKETING_CHECKIN grants, so Admin's registry of Marketing's bundles and the
             // permission's holders are the seeded ones for a later spec of the worker (MarketingAccess; follow-up 7)
             ec.entity
@@ -238,9 +244,12 @@ spec({
                 .condition("userPermissionId", "MARKETING_CHECKIN")
                 .condition("userGroupId", "like", prefix + "_%")
                 .deleteAll()
-            if (state.display) ec.entity.find("moqui.security.CapabilityBundlePermission").condition("userGroupId", state.display).deleteAll()
-            if (state.display) ec.entity.find("moqui.security.CapabilityBundleArtifact").condition("userGroupId", state.display).deleteAll()
-            if (state.display) ec.entity.find("moqui.security.CapabilityBundle").condition("userGroupId", state.display).deleteAll()
+            if (state.display)
+                ec.entity.find("moqui.security.CapabilityBundlePermission").condition("userGroupId", state.display).deleteAll()
+            if (state.display)
+                ec.entity.find("moqui.security.CapabilityBundleArtifact").condition("userGroupId", state.display).deleteAll()
+            if (state.display)
+                ec.entity.find("moqui.security.CapabilityBundle").condition("userGroupId", state.display).deleteAll()
         })
     }
 })
@@ -258,7 +267,7 @@ feature("an entry code checks a confirmed place in once and a second scan answer
         // a substitution revokes the old attendee's code
         const corrected = as(users.manager, E + "correct#Registration", {
             registrationId: ids.Gus,
-            expectedRevision: row(R, {registrationId: ids.Gus}).lastUpdatedStamp,
+            expectedRevision: row(R, {eventRegistrationId: ids.Gus}).lastUpdatedStamp,
             attendeeName: "Gus Newcomer",
             reason: "Gus sent a colleague"
         })
@@ -308,6 +317,26 @@ feature("an entry code checks a confirmed place in once and a second scan answer
     }
 })
 
+feature("the door names an attendee as typed at registration; a lookup by a personal contact's own name finds nothing", {
+    when() {
+        const door = ids.named.eventRegistrationOfferId
+        const lookup = term =>
+            (as(users.manager, E + "preview#CheckIn", {eventRegistrationOfferId: door, term}).candidates || []).filter(
+                candidate => candidate.registrationId == ids.Jo
+            )
+        return {
+            hidden: lookup("hiddenname"),
+            typed: lookup("typedname"),
+            scanned: as(users.manager, E + "preview#CheckIn", {eventRegistrationOfferId: door, entryCode: codes.Jo}).decision
+        }
+    },
+    then({hidden, typed, scanned}) {
+        hidden.length == 0
+        typed.length == 1 && typed[0].attendeeText == "Jo Typedname"
+        scanned.attendeeText == "Jo Typedname"
+    }
+})
+
 feature("staff find an attendee by name and check them in with a reason; an override of a pending place keeps its state", {
     when() {
         const door = ids.door.eventRegistrationOfferId
@@ -335,7 +364,7 @@ feature("staff find an attendee by name and check them in with a reason; an over
             waitlistedOverride,
             attendance,
             ivyAttendance: attendances(ids.Ivy)[0],
-            cleo: row(R, {registrationId: ids.Cleo}),
+            cleo: row(R, {eventRegistrationId: ids.Cleo}),
             reader: as(users.reader, E + "preview#CheckIn", {eventRegistrationOfferId: door, entryCode: codes.Finn}),
             other: as(users.managerB, E + "checkIn#Registration", {eventRegistrationOfferId: door, entryCode: codes.Finn}),
             outside: as(users.checkin, E + "checkIn#Registration", {eventRegistrationOfferId: door, entryCode: codes.Finn}),
@@ -390,7 +419,7 @@ feature("at the door tablet a code checks in with the attendee as a first name a
         r.entered.error == "" && r.entered.checkedIn && !r.entered.repeated
         r.entered.decision.attendeeText == "Finn D." && r.entered.decision.stateText == null
         r.repeat.error == "" && r.repeat.repeated && r.repeat.decision.attendance.byText == null
-        r.finn.length == 1 && r.finn[0].deviceId == state.deviceId && r.finn[0].checkInByUserId == state.display
+        r.finn.length == 1 && r.finn[0].deviceCredentialId == state.deviceId && r.finn[0].checkInByUserId == state.display
         code(r.lookup) == "PERMISSION_DENIED"
         code(r.byId) == "PERMISSION_DENIED"
         code(r.otherOccurrence) == "RECORD_UNAVAILABLE"

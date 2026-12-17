@@ -50,6 +50,18 @@ P4 and P5 use Mantle's existing services and extend them with parameters; the re
   done (an invoice in another currency with no rate does not post, so it is refused, `RATE_MISSING`). Drafts are
   edited through `create#Receivable`, `store#InvoiceDraft`, `store#InvoiceDraftItem` and `delete#InvoiceDraftItem`;
   `reverse#DraftInvoice` calls `reverse#Invoice`.
+- **Approval.** A book's approval is an approval of the one model (`mantle.approval`, M5): kind `AakInvoice` for a
+  receivable book, `AakPayable` for a payable one, of the invoice and the book's organization, bound to the draft's
+  fingerprint (`InvoiceApprovals.js`; the hook `InvoiceApprovalServices.answer#ApprovalKind`). The drafter and each user
+  who changed the draft are its `ApprovalContributor` rows, and none of them approves it unless `allowAccountingSelfApproval`
+  is `Y`, the decision then marked self-approved; a change of the draft voids the approval. Where the kind requires an
+  approval (the organization's rules, else the default step where `invoiceApprovalRequired` is `Y`) the finance
+  approver's decision goes through the engine's `request` and `decide`, so rules, a quorum and steps apply and the invoice
+  moves once every step is approved (`APPROVAL_WAITING` till then). The deciders are the hook's: the holders of the step's
+  permission who work for the organization, and an `ACCOUNTING_ALL_ORGANIZATIONS` holder or an administrator holding it
+  through a group.
+  Where none is required the workflow's check is the decision, recorded with `record`; R39's payer and an opening bill
+  (`AdsImport`) are recorded too.
 - **Reads.** `find#Receivables`, `get#ReceivableSummary` and `get#InvoiceFinanceDetail` read the stored
   `invoiceTotal` and `unpaidTotal`, and leave out parties another user keeps private.
 - **Print and send.** `get#InvoiceOutput` renders `template/account/Invoice.print.html.fancy` over
@@ -187,7 +199,7 @@ for the same authority. A settlement funds no application and no refund, and has
 
 **Supplier profile.** `mantle.party.supplier.SupplierProfile` keeps an organization's profile of a supplier as
 effective-dated rows with audit-logged fields: the default payment term of its bills (`settlementTermId`) and
-self-billing (`selfBillingIndicator`). `mantle.party.SupplierServices.store#SupplierProfile` ends the row in effect and
+self-billing (`isSelfBilling`). `mantle.party.SupplierServices.store#SupplierProfile` ends the row in effect and
 starts the next (`SUPPLIER_TERMS_EDIT` for these finance fields; Purchasing adds the buyer fields under
 `SUPPLIER_PROFILE_EDIT`); `get#SupplierFinance` reads a supplier's bills, payments, open, in-review, held and overdue
 amounts, agreements, profile rows and, by permission, its masked bank accounts, masked identifications (never a tax
@@ -249,8 +261,10 @@ its field, or `filter-through`.
 `invoiceApprovalRequired` is `Y`, and otherwise approves the bill for its payer (`approveByPayer`). Before a gateway is asked
 for the money (`capture#`, a sale, `refund#SinglePayment`, an order's payments), `requireChargeable` runs the whole approval
 in a transaction that is rolled back, and reads the payment's own book day (`PostingGuard.cashFindings`: the fiscal period and
-the posting locks of each organization whose cash moves), so nothing it refuses is found after the charge. Payments of
-unapproved bills are captured one to a transaction (`BILL_BUSY`). A charge the gateway reports as made is delivered whatever
+the posting locks of each organization whose cash moves), so nothing it refuses is found after the charge. A capture of an
+unapproved bill in a transaction that captured another before is not sent (`capture#SinglePayment`, and
+`authorize#SinglePayment` for a sale, answer `reasonCode` `BILL_BUSY` with a warning and no error), so the transaction keeps
+the record of the earlier charge. A charge the gateway reports as made is delivered whatever
 the bill's state, and stays unapplied with a `PAYMENT_UNAPPROVED` warning until the bill's approval applies it; its posting,
 refused by the guard, is held in the error journal (`PAYMENT_UNPOSTED`) for finance to post. An approver of the buyer alone
 leaves it waiting for a user of both organizations (`PAYMENT_WAITS`). An order's unapproved bill takes no payment. An order's payment that does not name
@@ -366,8 +380,9 @@ explicit account; on a bill its credit is approved, so a user without `INVOICE_A
 (`ADJUSTMENT_APPROVAL_REQUIRED`). A payment run takes a bill's discount the same way (below).
 
 **Payment runs.** `mantle.account.payment.PaymentRun` (organization, the bank account paid from, ACH or check, currency,
-due-through and pay dates, status `PrunDraft` → `PrunApproved` → `PrunExecuted`, or `PrunCancelled`; the approval's
-total, version and approver; the execution's operation key; the bank file) and `PaymentRunItem` (a bill, its supplier
+due-through and pay dates, status `PrunDraft` → `PrunApproved` → `PrunExecuted`, or `PrunCancelled`; the execution's
+operation key; the bank file; its approval is an `AakPaymentRun` approval of the one model at the version of its selection,
+its total in `PaymentRunApprovalFact`, its creator and changers its contributors) and `PaymentRunItem` (a bill, its supplier
 and the supplier's bank account, due and discount dates, open, discount and payment amounts, in the run or left out with
 a `PaymentRunExclusion` reason, and at execution its payment and `PaymentRunResult`). `mantle.account.PaymentRunServices`
 (logic in `account/PaymentRuns.js`):
@@ -378,8 +393,11 @@ a `PaymentRunExclusion` reason, and at execution its payment and `PaymentRunResu
   changing an item of an approved run sends it back to proposed.
 - `request#RunApproval` (`PAYABLE_EDIT`): the PaymentRunApproval notification to the organization's users holding
   `PAYMENT_RUN_APPROVE`. `approve#Run` (`PAYMENT_RUN_APPROVE`): the revision, no held bill, and not the run's creator
-  unless `allowAccountingSelfApproval`; it records the total and a version of the selection (bank, pay date, instrument,
-  each bill's supplier account and amounts) and marks the notifications read.
+  or one who changed its selection unless `allowAccountingSelfApproval`; it decides the run's approval through the engine at
+  the version of the selection (bank, pay date, instrument, each bill's supplier account and amounts) with the total, and
+  once every step of the organization's rules is approved marks the run approved and the notifications read (`waiting`
+  till then). A change of the selection or of a supplier's bank details voids the approval (`ApvVoided`, its
+  reason), and execution refuses a run whose approval no longer holds (`RUN_CHANGED`).
 - `execute#Run` (`PAYMENT_EDIT`, an operation key): a completed execution under the key is answered first from its
   `PostingOperation` (type `PaymentRunExecute`); another key is refused while the run's claim (`executeOperationKey`)
   holds it, and the same key resumes an execution that stopped. A pay date in the past is refused. `claim#RunExecution`
@@ -489,9 +507,12 @@ Neither checks the organization: their callers do. Nothing uses OrderBeingChange
   approves with `creditWarning`; an order with an open hold reason is refused, `ORDER_HOLD_OPEN`, which
   `check#OrderPreApprove` also warns of) and as the `OrderPreApproveCredit` SECA (`service/AccountingCredit.secas.xml`) on `check#OrderPreApprove`, adding its warning,
   which stops `autoApprove#Order`; `autoApprove#Order` passes `approving`, so only then is the hold placed.
-- `release#CreditHold` (`CREDIT_HOLD_RELEASE`; a reason; a part for an order held by part): a `CreditHoldDecision` with
-  the exposure and limit it was made on and until when it stands (a past expiry refused), then `release#OrderHold`; the
-  notifications are marked read, and an order back in Placed goes through `autoApprove#Order`.
+- `release#CreditHold` (`CREDIT_HOLD_RELEASE`; a reason; a part for an order held by part): an approval of the hold in
+  the one approval model (kind `AakCreditHold`, asked by the hold and decided by the caller at once; the order's enterer
+  and placer do not release it unless `allowAccountingSelfApproval`), its decision standing until `expireDate` (a past
+  expiry refused) and `CreditHoldRelease` keeping the exposure and limit it was made on; then `release#OrderHold`; the
+  notifications are marked read, and an order back in Placed goes through `autoApprove#Order`. The credit check passes
+  an order while a release of one of its holds still holds (`Approvals.js holds`).
 - `get#CustomerCreditStatus` (`CUSTOMER_CREDIT_VIEW`): the policy in effect and its history, the exposure by part, what is
   left, the open credit holds and the decisions.
 
@@ -532,9 +553,19 @@ at most 12 periods a schedule a run). Drafts only.
 
 **Aging (AC-12).** `LedgerReportServices.run#Aging` (report read or the side's view; an organization the user works in):
 each invoice open on the day (issued by then, less what was applied by then, `InvoiceWorkflowLib.totalsMany`), each
-portion of its due schedule (`PaymentTerms.schedules`) in the bucket of its days past due, by party and currency, the
-totals of each currency and, for one party, its invoices; calendar days compared in JavaScript (`ledger/Aging.js`). More
-than 5,000 open invoices give `complete` false with `incompleteReason`. `InvoiceAgingSummary` is fixed (F36): H2's day
+portion of its due schedule (`PaymentTerms.schedules`) in the bucket of its days past due, or with `ageBy` invoiceDate its
+open amount by the days since its invoice day; by party and currency (another user's personal contact under its ID, an
+invoice with no party under none), each with the party's payments unapplied on the day and the balance due net of them;
+the totals of each currency; and, for one party or with `detail` Y, each invoice's row with its buckets, a page of up to
+500. Calendar days compared in JavaScript (`ledger/Aging.js`). More than 5,000 open invoices give `complete` false with
+`incompleteReason`. Marble's AR Aging Summary and Invoice Aging Detail are this service (Big-Reviews1 3.2).
+
+**Overdue (Big-Reviews1 1.12, 3.1).** One rule, `Aging.js` on `pastDue`: an invoice is overdue when a portion of its due
+schedule was due before its organization's today and is unpaid, so not on its due day, and by an earlier instalment
+though its due date is later; one with no due date by its accounting (or invoice) day; a credit never. `overdueNow` answers it for invoices read (Payables' supplier summary, Projects' chips),
+`overdueCondition` for a list and its count (the Overdue queues of Receivables, Payables and Marble's Find Invoice).
+`CollectionServices.find#CollectionWork` is the collections work list over it, grouped by customer and currency, as
+dunning and the credit check age. `InvoiceAgingSummary` is fixed (F36): H2's day
 sign, the last bucket from 4×periodDays+1 and no party role joins.
 
 ## Period close (P11)
@@ -734,18 +765,20 @@ landed costs and repairs cost data. Every read checks Accounting's report read i
 ## Budgets (P15)
 
 `mantle.other.BudgetServices` and `BudgetReportServices`, with `other/Budgets.js`; the records are Mantle's `Budget`,
-`BudgetItem`, `BudgetRevision`, `BudgetRevisionImpact`, `BudgetReview` and `BudgetParty`, with `BudgetControlPolicy`,
+`BudgetItem`, `BudgetRevision`, `BudgetRevisionImpact` and `BudgetParty`, with `BudgetControlPolicy`,
 `BudgetCommitment` (`entity/other/BudgetAndTaxEntities.xml`). A budget's organization is its period's
 party (`TimePeriod.partyId`); its other parties are `BudgetParty` rows (`store#BudgetParty`, `BUDGET_EDIT`).
 
 - **States.** Draft, Approved, Closed and Cancelled (`StatusFlowTransition`). `create#Budget` makes a draft and records
   its creator; it and the item writers need `BUDGET_EDIT` in the budget's organization. `change#BudgetState` approves
-  (`BUDGET_APPROVE`; a self-approval is stamped on the review; not by the creator unless `allowAccountingSelfApproval`;
-  each account's sub periods must add up to its total), closes an approved budget or cancels a draft (`BUDGET_EDIT`,
+  (`BUDGET_APPROVE`; an approval of the one approval model, kind `AakBudget`, decided by a holder on the organization's
+  staff; not by any who wrote the draft, its creator and the editors of its amounts (`ApprovalContributor`), unless
+  `allowAccountingSelfApproval`, when the decision is marked self-approved; each account's sub periods must add up to its
+  total; while an organization's rule asks for more approvers the budget stays a draft), closes an approved budget or cancels a draft (`BUDGET_EDIT`,
   with a reason). The item writers (`store#BudgetItem`, `store#BudgetItemsSubPeriods`, `store#BudgetItemDetail`,
   `store#BudgetItemDetailsSubPeriods`) refuse a budget that is not a draft (`BUDGET_NOT_DRAFT`). The control and the
   BOSS lists read an approved budget as of its latest revision, never items written around `revise#Budget`.
-- **Revisions.** Approval is revision `000`: a `BudgetRevision`, a `BudgetReview` and a `BudgetRevisionImpact` holding
+- **Revisions.** Approval is revision `000`: a `BudgetRevision` and a `BudgetRevisionImpact` holding
   each item's amount. `revise#Budget` (`BUDGET_EDIT`) changes an approved budget's amounts (lines by item or by account
   and sub period, or the matrix form `glAccountId` with `amountMain` and `amountPer1`–`12`) as the next revision with its
   reason; `BudgetItem.amount` is audit-logged with the reason. `get#BudgetAmounts` and `run#BudgetVariance` read the
@@ -776,7 +809,8 @@ party (`TimePeriod.partyId`); its other parties are `BudgetParty` rows (`store#B
 - **Bills.** `change#InvoiceState`'s approval of a bill (so `approve#Payable` too) calls `convert#Commitment` with the
   bill after its posting: each debit line of the posting in effect converts its purchase order line's open commitment
   (`OrderItemBilling`; each commitment's open amount used once across the bill's lines) and becomes an actual
-  commitment, keyed by the bill's `approvedSourceVersion`; an account's lines are decided together, with the budgets
+  commitment, keyed by the bill's approved version (its draft's fingerprint, what its `AakPayable` approval is bound to);
+  an account's lines are decided together, with the budgets
   locked in order, and `budgetOverrideReason` passes a Stop. When the approval is undone (Approved to Received) or the
   bill cancelled, the revert SECAs call `reverse#InvoiceActuals`: its actuals are Reversed and the order commitments
   open again. `get#InvoiceFinanceDetail`'s `budgetRows` are the invoice's commitments (F75).
@@ -830,7 +864,7 @@ caller are scoped (F6), and answers `asOf` with `complete` and the reasons a fig
 ## Returns and order changes (P17)
 
 **Flags.** Two dated switches, off by default: `AccountingPolicy.returnSettlementRequired`, set through `store#Preferences`,
-and `SalesPolicy.salesInvoiceFinalizedAtShip`, set with the Sales defaults (plans/Data-Model-Review.md R42), since Mantle's
+and `SalesPolicy.salesInvoiceFinalizedAtShip`, set with the Sales defaults (plans/archive/Data-Model-Review.md R42), since Mantle's
 ReturnToResponse and OrderToCash flows assert the old behavior:
 - `returnSettlementRequired` (D11): `ReturnApprovedProcess` only creates the return shipment, `ShipmentDeliveredReturnReceive`
   and `ReturnReceivedProcess` stand aside, and responses come only from `settle#Return`. `ReturnServices.get#ReturnSettlementMode`

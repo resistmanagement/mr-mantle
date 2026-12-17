@@ -15,7 +15,7 @@ const NOTICE = "mantle.account.invoice.DunningNotice"
 const ACTIVITY_INVOICE = ACTIVITY + "Invoice",
     PROMISE_INVOICE = PROMISE + "Invoice",
     NOTICE_INVOICE = NOTICE + "Invoice"
-const OPEN_STATUSES = ["InvoiceFinalized", "InvoiceSent", "InvoiceAcked"]
+const OPEN_STATUSES = ec.resource.script("component://mr-mantle/service/mantle/ledger/InvoiceBalances.js").openStatuses
 const PURPOSES = {call: "WepPhoneCall", email: "WepEmail", todo: "WepToDo"}
 const RUN_LIMIT = 2000
 const cf = () => ec.entity.conditionFactory
@@ -76,14 +76,15 @@ function invoicesOf(entity, ownerField, ownerIds, conditions = {}) {
 }
 // A notice's invoices, sorted.
 function noticeInvoiceIds(dunningRunId, noticeSeqId) {
-    return rows(NOTICE_INVOICE, {dunningRunId, noticeSeqId})
+    return rows(NOTICE_INVOICE, {dunningRunId, dunningNoticeSeqId: noticeSeqId})
         .map(row => row.invoiceId)
         .sort()
 }
-// A notice names exactly these invoices: the others' rows go, the missing ones are added.
+// A notice (its key {dunningRunId, dunningNoticeSeqId}) names exactly these invoices: the others' rows go, the missing ones
+// are added.
 function setNoticeInvoices(key, invoiceIds) {
     const wanted = new Set(invoiceIds)
-    const have = noticeInvoiceIds(key.dunningRunId, key.noticeSeqId)
+    const have = noticeInvoiceIds(key.dunningRunId, key.dunningNoticeSeqId)
     for (const invoiceId of have) if (!wanted.has(invoiceId)) call("delete#" + NOTICE_INVOICE, {...key, invoiceId})
     for (const invoiceId of wanted) if (!have.includes(invoiceId)) call("create#" + NOTICE_INVOICE, {...key, invoiceId})
 }
@@ -331,6 +332,167 @@ function customerCollections(p) {
     }
 }
 
+// ---------- The work list ----------
+const WORK_LIMIT = 5000
+const BUCKETS = ["d30", "d60", "d90", "over"]
+const bucketOf = days => (days <= 30 ? "d30" : days <= 60 ? "d60" : days <= 90 ? "d90" : "over")
+// The organization's overdue customers (find#CollectionWork, Big-Reviews1 3.1): its open receivables that are not credits,
+// each with what is past due on its organization's today as dunning and the credit check have it (Aging.pastDue: the portions
+// of its due schedule past due, less what was applied; with no due date, its invoice day), grouped by customer and currency
+// with the oldest due day; then each group's disputes, last contact, next action and its collector, and latest promise;
+// filtered by collector, bucket, dispute and promise state, most overdue first, a page at a time. More overdue invoices
+// than one list reads are named (incomplete).
+function collectionWork(p) {
+    const organizationPartyId = lib.organization(p.organizationPartyId, null)
+    if (!has("RECEIVABLE_VIEW") && !has("ACCOUNTING_VIEW") && !has("ACCOUNTING_ADMIN"))
+        denied("PERMISSION_DENIED", "RECEIVABLE_VIEW authority is required")
+    const aging = ec.resource.script("component://mr-mantle/service/mantle/ledger/Aging.js")
+    // People P27 review (AC-23): a receivable from a person a pay run made is a reader of payroll's (PayrollOrigin.js)
+    const payroll = ec.resource.script("component://mr-mantle/service/mantle/account/PayrollOrigin.js").invoiceCondition()
+    const open = () => {
+        let query = find("mantle.account.invoice.InvoiceAndOrganization", {organizationPartyId, direction: "receivable"})
+            .condition(
+                cf().makeCondition(
+                    [
+                        cf().makeCondition("invoiceTypeEnumId", "not-equals", "InvoiceCreditMemo"),
+                        cf().makeCondition("invoiceTypeEnumId", "is-null", null)
+                    ],
+                    "or"
+                )
+            )
+            .condition("statusId", "in", OPEN_STATUSES)
+            .condition("unpaidTotal", "greater", toDecimal(0))
+        if (payroll) query = query.condition(payroll)
+        if (p.customerPartyId) query = query.condition("toPartyId", p.customerPartyId)
+        return query
+    }
+    const overdue = aging.overdue(open, organizationPartyId, {direction: "receivable", statuses: OPEN_STATUSES})
+    const found = Array.from(
+        open()
+            .condition(overdue.condition)
+            .orderBy("toPartyId,currencyUomId,invoiceId")
+            .limit(WORK_LIMIT + 1)
+            .list()
+    )
+    const incomplete = found.length > WORK_LIMIT || overdue.incomplete
+    const invoices = found.slice(0, WORK_LIMIT)
+    const asOf = today(organizationPartyId)
+    const groups = new Map()
+    for (let start = 0; start < invoices.length; start += 500) {
+        const batch = invoices.slice(start, start + 500)
+        const late = aging.pastDue(batch, asOf)
+        for (const invoice of batch) {
+            const due = late[invoice.invoiceId]
+            if (!due) continue
+            const key = invoice.toPartyId + "|" + invoice.currencyUomId
+            if (!groups.has(key))
+                groups.set(key, {
+                    customerPartyId: invoice.toPartyId,
+                    currencyUomId: invoice.currencyUomId,
+                    overdueTotal: toDecimal(0),
+                    oldestDueDay: due.oldestDueDay,
+                    invoiceCount: 0
+                })
+            const group = groups.get(key)
+            group.overdueTotal = group.overdueTotal.add(due.amount)
+            group.invoiceCount++
+            if (due.oldestDueDay < group.oldestDueDay) group.oldestDueDay = due.oldestDueDay
+        }
+    }
+    const list = Array.from(groups.values())
+    const customerIds = [...new Set(list.map(row => row.customerPartyId))]
+    // a customer partyNames leaves out (another user's personal contact) is listed, named by its ID (partyName)
+    const names = lib.partyNames(customerIds)
+    for (const partyId of customerIds) if (partyId && !names[partyId]) names[partyId] = lib.entityLib.partyName(partyId)
+    const inIds = (entity, field, ids, conditions = {}) => {
+        const out = []
+        for (let start = 0; start < ids.length; start += 500)
+            out.push(
+                ...Array.from(
+                    find(entity, conditions)
+                        .condition(field, "in", ids.slice(start, start + 500))
+                        .list()
+                )
+            )
+        return out
+    }
+    const disputed = {}
+    for (const row of inIds("mantle.account.invoice.InvoiceAndOrganization", "toPartyId", customerIds, {
+        organizationPartyId,
+        direction: "receivable"
+    }))
+        if (row.disputedDate && OPEN_STATUSES.includes(row.statusId)) disputed[row.toPartyId] = (disputed[row.toPartyId] || 0) + 1
+    const links = inIds(ACTIVITY, "customerPartyId", customerIds, {organizationPartyId})
+    const effortIds = [...new Set(links.map(row => row.workEffortId))]
+    const efforts = Object.fromEntries(
+        inIds("mantle.work.effort.WorkEffort", "workEffortId", effortIds).map(row => [row.workEffortId, row])
+    )
+    const assignees = {}
+    for (const row of inIds("mantle.work.effort.WorkEffortParty", "workEffortId", effortIds, {roleTypeId: "Assignee"}))
+        assignees[row.workEffortId] = row.partyId
+    const collectorNames = lib.partyNames(Object.values(assignees))
+    const promises = promiseStates(inIds(PROMISE, "customerPartyId", customerIds, {organizationPartyId}))
+    let workRows = list.map(group => {
+        const customerPartyId = group.customerPartyId
+        const mine = links.filter(link => link.customerPartyId === customerPartyId && efforts[link.workEffortId])
+        const done = mine
+            .filter(link => ["WeComplete", "WeClosed"].includes(efforts[link.workEffortId].statusId))
+            .map(link => efforts[link.workEffortId])
+            .sort((a, b) => lib.ms(b.actualCompletionDate) - lib.ms(a.actualCompletionDate))
+        const next =
+            mine
+                .filter(link => !["WeComplete", "WeClosed", "WeCancelled"].includes(efforts[link.workEffortId].statusId))
+                .map(link => efforts[link.workEffortId])
+                .sort((a, b) => lib.ms(a.estimatedCompletionDate) - lib.ms(b.estimatedCompletionDate))[0] || null
+        const collectorPartyId = next ? assignees[next.workEffortId] || null : null
+        const promise =
+            promises
+                .filter(row => row.customerPartyId === customerPartyId && row.currencyUomId === group.currencyUomId)
+                .sort((a, b) => lib.ms(b.createdDate) - lib.ms(a.createdDate))[0] || null
+        const daysOverdue = dayNumber(asOf) - dayNumber(group.oldestDueDay)
+        const nextDueDay = next ? dayOf(next.estimatedCompletionDate, organizationPartyId) : null
+        return {
+            customerPartyId,
+            customerName: names[customerPartyId] || customerPartyId,
+            currencyUomId: group.currencyUomId,
+            overdueTotal: ec.l10n.roundCurrency(group.overdueTotal, group.currencyUomId),
+            invoiceCount: group.invoiceCount,
+            oldestDueDateText: group.oldestDueDay,
+            daysOverdue,
+            bucket: bucketOf(daysOverdue),
+            disputedCount: disputed[customerPartyId] || 0,
+            lastContactDate: done.length ? done[0].actualCompletionDate : null,
+            nextActionWorkEffortId: next?.workEffortId || null,
+            nextActionName: next?.workEffortName || "",
+            nextActionDueDay: nextDueDay,
+            nextActionOverdue: !!nextDueDay && nextDueDay < asOf,
+            collectorPartyId,
+            collectorName: collectorNames[collectorPartyId] || "",
+            promise
+        }
+    })
+    if (p.collectorPartyId) workRows = workRows.filter(row => row.collectorPartyId === p.collectorPartyId)
+    if (BUCKETS.includes(p.bucket)) workRows = workRows.filter(row => row.bucket === p.bucket)
+    else if (p.bucket) workRows = []
+    if (p.disputed === "Y") workRows = workRows.filter(row => row.disputedCount > 0)
+    if (p.promiseState) workRows = workRows.filter(row => (row.promise?.state || "none") === p.promiseState)
+    workRows.sort((a, b) => b.daysOverdue - a.daysOverdue || b.overdueTotal.compare(a.overdueTotal))
+    const recordCount = workRows.length
+    const pageSize = Math.min(100, Math.max(1, Number(p.pageSize) || 20))
+    const pageMaxIndex = Math.max(0, Math.ceil(recordCount / pageSize) - 1)
+    const pageIndex = Math.min(pageMaxIndex, Math.max(0, Number(p.pageIndex) || 0))
+    return {
+        workRows: workRows.slice(pageIndex * pageSize, (pageIndex + 1) * pageSize),
+        workRowsCount: recordCount,
+        workRowsPageIndex: pageIndex,
+        workRowsPageSize: pageSize,
+        workRowsPageMaxIndex: pageMaxIndex,
+        workRowsPageRangeLow: recordCount ? pageIndex * pageSize + 1 : 0,
+        workRowsPageRangeHigh: Math.min(recordCount, (pageIndex + 1) * pageSize),
+        incomplete
+    }
+}
+
 // ---------- Dunning ----------
 function levelsInEffect(organizationPartyId, date = ec.user.nowTimestamp) {
     return Array.from(
@@ -504,7 +666,7 @@ function previewDunning(p) {
     })
     let seq = 0
     const add = ({invoiceIds, ...values}) => {
-        const key = {dunningRunId: run.dunningRunId, noticeSeqId: String(++seq).padStart(4, "0")}
+        const key = {dunningRunId: run.dunningRunId, dunningNoticeSeqId: String(++seq).padStart(4, "0")}
         call("create#" + NOTICE, Object.assign({}, key, values))
         for (const invoiceId of new Set(invoiceIds)) call("create#" + NOTICE_INVOICE, {...key, invoiceId})
     }
@@ -630,19 +792,23 @@ function sendDunning(p) {
     )
     const results = []
     for (const notice of waiting) {
-        const key = {dunningRunId: notice.dunningRunId, noticeSeqId: notice.noticeSeqId}
+        const key = {dunningRunId: notice.dunningRunId, dunningNoticeSeqId: notice.dunningNoticeSeqId}
         const record = values => lib.probe("update#" + NOTICE, Object.assign({}, key, values))
         const result = (statusId, reasonCode) =>
-            results.push({noticeSeqId: notice.noticeSeqId, customerPartyId: notice.customerPartyId, statusId, reasonCode})
+            results.push({noticeSeqId: notice.dunningNoticeSeqId, customerPartyId: notice.customerPartyId, statusId, reasonCode})
         try {
             record({statusId: "DntSending", errorMessage: null})
         } catch (error) {
-            ec.logger.error("Dunning notice " + notice.noticeSeqId + " not marked sending: " + error.message)
+            ec.logger.error("Dunning notice " + notice.dunningNoticeSeqId + " not marked sending: " + error.message)
             continue
         }
         let prepared
         try {
-            prepared = lib.probe("mantle.account.CollectionServices.prepare#DunningNotice", key).prepared || {}
+            prepared =
+                lib.probe("mantle.account.CollectionServices.prepare#DunningNotice", {
+                    dunningRunId: key.dunningRunId,
+                    noticeSeqId: key.dunningNoticeSeqId
+                }).prepared || {}
         } catch (error) {
             record({statusId: "DntFailed", errorMessage: ("SEND_FAILED: " + error.message).slice(0, 255)})
             result("DntFailed", "SEND_FAILED")
@@ -689,11 +855,11 @@ function sendDunning(p) {
             result("DntSent", null)
         } catch (error) {
             // its email may have gone: it stays sending, with the error, and is not sent again on its own
-            ec.logger.error("Dunning run " + notice.dunningRunId + " notice " + notice.noticeSeqId + ": " + error.message)
+            ec.logger.error("Dunning run " + notice.dunningRunId + " notice " + notice.dunningNoticeSeqId + ": " + error.message)
             try {
                 record({errorMessage: ("SEND_UNKNOWN: " + error.message).slice(0, 255)})
             } catch (recordError) {
-                ec.logger.error("Dunning notice " + notice.noticeSeqId + " error not recorded: " + recordError.message)
+                ec.logger.error("Dunning notice " + notice.dunningNoticeSeqId + " error not recorded: " + recordError.message)
             }
             result("DntSending", "SEND_UNKNOWN")
         }
@@ -723,11 +889,11 @@ function resolveNotice(p) {
     const note = String(p.note || "").trim()
     if (!note) denied("NOTE_REQUIRED", "Say how the outcome was found")
     if (!["DntSent", "DntFailed"].includes(p.statusId)) denied("STATUS_INVALID", "Choose sent or failed")
-    const notice = find(NOTICE, {dunningRunId: run.dunningRunId, noticeSeqId: p.noticeSeqId}).forUpdate(true).one()
+    const notice = find(NOTICE, {dunningRunId: run.dunningRunId, dunningNoticeSeqId: p.noticeSeqId}).forUpdate(true).one()
     if (!notice || notice.statusId !== "DntSending") denied("NOTICE_NOT_SENDING", "Only a notice left sending is settled")
     call("update#" + NOTICE, {
         dunningRunId: run.dunningRunId,
-        noticeSeqId: p.noticeSeqId,
+        dunningNoticeSeqId: p.noticeSeqId,
         statusId: p.statusId,
         sentDate: p.statusId === "DntSent" ? ec.user.nowTimestamp : null,
         errorMessage: ("Settled: " + note).slice(0, 255)
@@ -739,13 +905,13 @@ function resolveNotice(p) {
 // includes disputed invoices is left out; nothing left leaves the notice out), its recipients checked, and its email
 // rendered. Sends nothing.
 function prepareNotice(p) {
-    const notice = find(NOTICE, {dunningRunId: p.dunningRunId, noticeSeqId: p.noticeSeqId}).forUpdate(true).one()
+    const notice = find(NOTICE, {dunningRunId: p.dunningRunId, dunningNoticeSeqId: p.noticeSeqId}).forUpdate(true).one()
     if (!notice || notice.statusId !== "DntSending") return {statusId: notice?.statusId || null, ready: false}
     const run = one(RUN, {dunningRunId: p.dunningRunId})
     const asOf = dayText(run.asOfDate)
     const update = values =>
-        call("update#" + NOTICE, Object.assign({dunningRunId: p.dunningRunId, noticeSeqId: p.noticeSeqId}, values))
-    const ids = noticeInvoiceIds(notice.dunningRunId, notice.noticeSeqId)
+        call("update#" + NOTICE, Object.assign({dunningRunId: p.dunningRunId, dunningNoticeSeqId: p.noticeSeqId}, values))
+    const ids = noticeInvoiceIds(notice.dunningRunId, notice.dunningNoticeSeqId)
     const level = one(LEVEL, {dunningLevelId: notice.dunningLevelId})
     const open = Array.from(find("mantle.account.invoice.InvoiceAndOrganization", {organizationPartyId: run.organizationPartyId, direction: "receivable"}).condition("invoiceId", "in", ids).orderBy("invoiceDate,invoiceId").list()).filter(
         row => OPEN_STATUSES.includes(row.statusId) && toDecimal(row.unpaidTotal ?? 0).compare(0) > 0
@@ -789,7 +955,7 @@ function prepareNotice(p) {
     if (!issuer?.emailAddress) return fail("SENDER_REQUIRED", "The organization has no billing email address to send from")
     // once it can be sent, the notice names the invoices it is prepared, and then sent, for; a failed notice keeps its own
     setNoticeInvoices(
-        {dunningRunId: p.dunningRunId, noticeSeqId: p.noticeSeqId},
+        {dunningRunId: p.dunningRunId, dunningNoticeSeqId: p.noticeSeqId},
         lines.map(line => line.invoiceId)
     )
     return {
@@ -814,11 +980,12 @@ function getRun(p) {
     const run = runScope(p, null)
     if (!has("RECEIVABLE_VIEW") && !has("ACCOUNTING_VIEW") && !has("ACCOUNTING_ADMIN"))
         denied("PERMISSION_DENIED", "RECEIVABLE_VIEW authority is required")
-    const notices = Array.from(find(NOTICE, {dunningRunId: run.dunningRunId}).orderBy("noticeSeqId").list()).map(row =>
-        lib.display(row)
+    // a notice answers its key as noticeSeqId
+    const notices = Array.from(find(NOTICE, {dunningRunId: run.dunningRunId}).orderBy("dunningNoticeSeqId").list()).map(row =>
+        Object.assign(lib.display(row), {noticeSeqId: row.dunningNoticeSeqId})
     )
     const names = lib.partyNames(notices.map(row => row.customerPartyId))
-    const noticeInvoices = invoicesOf(NOTICE_INVOICE, "noticeSeqId", notices.map(row => row.noticeSeqId), {
+    const noticeInvoices = invoicesOf(NOTICE_INVOICE, "dunningNoticeSeqId", notices.map(row => row.noticeSeqId), {
         dunningRunId: run.dunningRunId
     })
     for (const notice of notices) notice.invoiceIds = (noticeInvoices[notice.noticeSeqId] || []).join(",")
@@ -856,6 +1023,7 @@ const operations = {
     recordActivity,
     storePromise,
     customerCollections,
+    collectionWork,
     storeLevel,
     previewDunning,
     sendDunning,

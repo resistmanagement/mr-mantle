@@ -13,7 +13,7 @@ const noticeRows = key =>
         Object.assign(helper().lib.map(notice), {
             invoiceIds: rows("mantle.account.invoice.DunningNoticeInvoice", {
                 dunningRunId: notice.dunningRunId,
-                noticeSeqId: notice.noticeSeqId
+                dunningNoticeSeqId: notice.dunningNoticeSeqId
             })
                 .map(row => row.invoiceId)
                 .sort()
@@ -65,7 +65,7 @@ function overdue(customerPartyId, amount, daysAgo, fixture = f) {
     for (const row of rows("mantle.account.invoice.InvoiceDueSchedule", {invoiceId: made.invoiceId}))
         svc("update#mantle.account.invoice.InvoiceDueSchedule", {
             invoiceId: made.invoiceId,
-            scheduleSeqId: row.scheduleSeqId,
+            dueScheduleSeqId: row.dueScheduleSeqId,
             dueDate: day(-daysAgo)
         })
     return made.invoiceId
@@ -304,7 +304,7 @@ feature("a failed recipient does not stop the others, and sending again sends on
         const failed = noticeRows({dunningRunId: runId, customerPartyId: second})[0]
         svc("update#mantle.account.invoice.DunningNotice", {
             dunningRunId: runId,
-            noticeSeqId: failed.noticeSeqId,
+            dunningNoticeSeqId: failed.dunningNoticeSeqId,
             toAddresses: "billing@second.example"
         })
         login(f.users.ar)
@@ -371,7 +371,7 @@ feature("an invoice disputed after the preview is left out when the run is sent,
     }
 })
 
-feature("an instalment past due is reminded for its portion, and the credit check ages it by its schedule", {
+feature("an instalment past due is reminded and listed for its portion, and the credit check ages it by its schedule", {
     when() {
         const fourth = prefix + "_FOURTH"
         customer(fourth, "ap@fourth.example")
@@ -379,12 +379,12 @@ feature("an instalment past due is reminded for its portion, and the credit chec
         const invoiceId = overdue(fourth, "200", -20)
         login("john.doe")
         for (const row of rows("mantle.account.invoice.InvoiceDueSchedule", {invoiceId}))
-            svc("delete#mantle.account.invoice.InvoiceDueSchedule", {invoiceId, scheduleSeqId: row.scheduleSeqId})
-        for (const [scheduleSeqId, offset] of [
+            svc("delete#mantle.account.invoice.InvoiceDueSchedule", {invoiceId, dueScheduleSeqId: row.dueScheduleSeqId})
+        for (const [dueScheduleSeqId, offset] of [
             ["01", -10],
             ["02", 20]
         ])
-            svc("create#mantle.account.invoice.InvoiceDueSchedule", {invoiceId, scheduleSeqId, dueDate: day(offset), amount: 100})
+            svc("create#mantle.account.invoice.InvoiceDueSchedule", {invoiceId, dueScheduleSeqId, dueDate: day(offset), amount: 100})
         login(f.users.ar)
         const preview = collections("preview#Dunning", {organizationPartyId: f.org})
         const notice = noticeRows({
@@ -394,15 +394,54 @@ feature("an instalment past due is reminded for its portion, and the credit chec
         const credit = ec.resource
             .script("component://mr-mantle/service/mantle/account/Credit.js")
             .exposure(f.org, fourth, "USD", true)
-        return {notice, credit, invoiceId}
+        // the collections work list (Big-Reviews1 3.1), though the invoice's due date is in twenty days
+        const work = collections("find#CollectionWork", {organizationPartyId: f.org, customerPartyId: fourth}).workRows
+        return {notice, credit, invoiceId, work}
     },
-    then({notice, credit, invoiceId}) {
+    then({notice, credit, invoiceId, work}) {
         notice.statusId == "DntPending"
         notice.invoiceIds == invoiceId
         notice.overdueAmount.eq(100)
+        work.length == 1
+        work[0].overdueTotal.eq(100)
+        work[0].daysOverdue == 10
+        work[0].invoiceCount == 1
+        work[0].bucket == "d30"
         credit.overdueDays == 10
         credit.overdueInvoices.eq(100)
         credit.unpaidInvoices.eq(200)
+    }
+})
+
+// Big-Reviews1 3.1, 1.13: an invoice with no due date is overdue from its invoice day (R:C1-2); a customer another user
+// keeps private is listed under its ID
+feature("an invoice with no due date is listed from its invoice day, and another user's private customer under its ID", {
+    when() {
+        const fifth = prefix + "_FIFTH"
+        customer(fifth, "ap@fifth.example")
+        const invoiceId = overdue(fifth, "45", 0)
+        login("john.doe")
+        // with no due date, as an imported invoice may be: the stored row, without the rule that fills one (InvoiceSetDueDate)
+        const wasDisabled = ec.artifactExecution.disableEntityEca()
+        try {
+            const stored = one("mantle.account.invoice.Invoice", {invoiceId})
+            stored.set("dueDate", null)
+            stored.set("accountingDate", day(-3))
+            stored.update()
+        } finally {
+            if (!wasDisabled) ec.artifactExecution.enableEntityEca()
+        }
+        for (const row of rows("mantle.account.invoice.InvoiceDueSchedule", {invoiceId}))
+            svc("delete#mantle.account.invoice.InvoiceDueSchedule", {invoiceId, dueScheduleSeqId: row.dueScheduleSeqId})
+        svc("update#mantle.party.Party", {partyId: fifth, privateOwnerUserId: f.users.ap})
+        login(f.users.ar)
+        return {fifth, work: collections("find#CollectionWork", {organizationPartyId: f.org, customerPartyId: fifth}).workRows}
+    },
+    then({fifth, work}) {
+        work.length == 1
+        work[0].customerName == fifth
+        work[0].overdueTotal.eq(45)
+        work[0].daysOverdue == 3
     }
 })
 
@@ -433,7 +472,9 @@ feature("a notice left sending is settled by AR as failed or sent with a note; a
         // the instalment's notice, its email's outcome unknown (as after an exception during the email call)
         const fourth = prefix + "_FOURTH"
         const notice = noticeRows({customerPartyId: fourth})[0]
-        const key = {dunningRunId: notice.dunningRunId, noticeSeqId: notice.noticeSeqId}
+        // the row is keyed by dunningNoticeSeqId; resolve#DunningNotice keeps its noticeSeqId parameter
+        const key = {dunningRunId: notice.dunningRunId, dunningNoticeSeqId: notice.dunningNoticeSeqId}
+        const params = {dunningRunId: key.dunningRunId, noticeSeqId: key.dunningNoticeSeqId}
         const resolve = "mantle.account.CollectionServices.resolve#DunningNotice"
         const sending = () => {
             login("john.doe")
@@ -442,15 +483,15 @@ feature("a notice left sending is settled by AR as failed or sent with a note; a
         }
         sending()
         login(f.users.read)
-        const reader = refused(resolve, Object.assign({statusId: "DntSent", note: "Customer confirmed"}, key))
+        const reader = refused(resolve, Object.assign({statusId: "DntSent", note: "Customer confirmed"}, params))
         login(f.users.ar)
-        const noNote = refused(resolve, Object.assign({statusId: "DntSent", note: " "}, key))
-        const failed = collections("resolve#DunningNotice", Object.assign({statusId: "DntFailed", note: "Bounced"}, key))
+        const noNote = refused(resolve, Object.assign({statusId: "DntSent", note: " "}, params))
+        const failed = collections("resolve#DunningNotice", Object.assign({statusId: "DntFailed", note: "Bounced"}, params))
         const failedNotice = one("mantle.account.invoice.DunningNotice", key)
         const partial = one("mantle.account.invoice.DunningRun", {dunningRunId: key.dunningRunId}).statusId
-        const notSending = refused(resolve, Object.assign({statusId: "DntSent", note: "Again"}, key))
+        const notSending = refused(resolve, Object.assign({statusId: "DntSent", note: "Again"}, params))
         sending()
-        collections("resolve#DunningNotice", Object.assign({statusId: "DntSent", note: "Customer confirmed"}, key))
+        collections("resolve#DunningNotice", Object.assign({statusId: "DntSent", note: "Customer confirmed"}, params))
         return {
             reader,
             noNote,

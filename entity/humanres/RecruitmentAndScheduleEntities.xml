@@ -57,9 +57,9 @@ along with this software (see the LICENSE.md file). If not, see
         <index name="JOB_OPEN_TAG"><index-field name="intakePlusTag"/></index>
         <seed-data>
             <moqui.basic.StatusType description="Job Opening" statusTypeId="JobOpening"/>
-            <moqui.basic.StatusItem statusId="JoDraft" statusTypeId="JobOpening" sequenceNum="1" description="Draft"/>
-            <moqui.basic.StatusItem statusId="JoOpen" statusTypeId="JobOpening" sequenceNum="2" description="Open"/>
-            <moqui.basic.StatusItem statusId="JoClosed" statusTypeId="JobOpening" sequenceNum="3" description="Closed"/>
+            <moqui.basic.StatusItem statusId="JoDraft" statusTypeId="JobOpening" sequenceNum="1" description="Draft" statusColor="warning"/>
+            <moqui.basic.StatusItem statusId="JoOpen" statusTypeId="JobOpening" sequenceNum="2" description="Open" statusColor="positive"/>
+            <moqui.basic.StatusItem statusId="JoClosed" statusTypeId="JobOpening" sequenceNum="3" description="Closed" statusColor="grey-7"/>
             <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="JoDraft" toStatusId="JoOpen" transitionName="Open"/>
             <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="JoOpen" toStatusId="JoClosed" transitionName="Close"/>
             <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="JoClosed" toStatusId="JoOpen" transitionName="Reopen"/>
@@ -165,14 +165,14 @@ along with this software (see the LICENSE.md file). If not, see
         <index name="EMPL_OFFER_ORG"><index-field name="organizationPartyId"/><index-field name="statusId"/></index>
         <seed-data>
             <moqui.basic.StatusType description="Employment Offer" statusTypeId="EmploymentOffer"/>
-            <moqui.basic.StatusItem statusId="OfrDraft" statusTypeId="EmploymentOffer" sequenceNum="1" description="Draft"/>
-            <moqui.basic.StatusItem statusId="OfrSubmitted" statusTypeId="EmploymentOffer" sequenceNum="2" description="Waiting for approval"/>
-            <moqui.basic.StatusItem statusId="OfrApproved" statusTypeId="EmploymentOffer" sequenceNum="3" description="Approved"/>
-            <moqui.basic.StatusItem statusId="OfrIssued" statusTypeId="EmploymentOffer" sequenceNum="4" description="Issued"/>
-            <moqui.basic.StatusItem statusId="OfrAccepted" statusTypeId="EmploymentOffer" sequenceNum="5" description="Accepted"/>
-            <moqui.basic.StatusItem statusId="OfrDeclined" statusTypeId="EmploymentOffer" sequenceNum="6" description="Declined"/>
-            <moqui.basic.StatusItem statusId="OfrHired" statusTypeId="EmploymentOffer" sequenceNum="7" description="Hired"/>
-            <moqui.basic.StatusItem statusId="OfrWithdrawn" statusTypeId="EmploymentOffer" sequenceNum="9" description="Withdrawn"/>
+            <moqui.basic.StatusItem statusId="OfrDraft" statusTypeId="EmploymentOffer" sequenceNum="1" description="Draft" statusColor="grey-7"/>
+            <moqui.basic.StatusItem statusId="OfrSubmitted" statusTypeId="EmploymentOffer" sequenceNum="2" description="Waiting for approval" statusColor="warning"/>
+            <moqui.basic.StatusItem statusId="OfrApproved" statusTypeId="EmploymentOffer" sequenceNum="3" description="Approved" statusColor="info"/>
+            <moqui.basic.StatusItem statusId="OfrIssued" statusTypeId="EmploymentOffer" sequenceNum="4" description="Issued" statusColor="primary"/>
+            <moqui.basic.StatusItem statusId="OfrAccepted" statusTypeId="EmploymentOffer" sequenceNum="5" description="Accepted" statusColor="positive"/>
+            <moqui.basic.StatusItem statusId="OfrDeclined" statusTypeId="EmploymentOffer" sequenceNum="6" description="Declined" statusColor="negative"/>
+            <moqui.basic.StatusItem statusId="OfrHired" statusTypeId="EmploymentOffer" sequenceNum="7" description="Hired" statusColor="positive"/>
+            <moqui.basic.StatusItem statusId="OfrWithdrawn" statusTypeId="EmploymentOffer" sequenceNum="9" description="Withdrawn" statusColor="grey-7"/>
             <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="OfrDraft" toStatusId="OfrSubmitted" transitionName="Submit"/>
             <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="OfrSubmitted" toStatusId="OfrApproved" transitionName="Approve"/>
             <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="OfrSubmitted" toStatusId="OfrDraft" transitionName="Back to draft"/>
@@ -315,7 +315,7 @@ along with this software (see the LICENSE.md file). If not, see
 
     <entity entity-name="ShiftAssignment" package="mantle.humanres.schedule" cache="never">
         <description>A dated shift of an employment (impl-people P14, design-people §6 ShiftRoster): its start and end instants, the
-            time zone its local times are of and the day it counts on (shiftDate, the local day of its start in that zone), its unpaid
+            time zone its local times are of and the day it counts on (shiftDay, the local day of its start in that zone), its unpaid
             break and its work location. A draft is the roster's (its manager's or HR's) until published; a published shift is the
             worker's, notified to them, read by capacity in place of their schedule's hours that day
             (mantle.work.ResourceServices.get#PartyCapacity through Schedules.js scheduledDays) and by the My shifts projected calendar;
@@ -326,7 +326,7 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="partyId" type="id"/>
         <field name="organizationPartyId" type="id"/>
         <field name="statusEnumId" type="id" enable-audit-log="update"><description>ShiftAssignmentStatus</description></field>
-        <field name="shiftDate" type="date"><description>The local day of the start in timeZone, the day it counts on</description></field>
+        <field name="shiftDay" type="date"><description>The local day of the start in timeZone, the day it counts on</description></field>
         <field name="startDate" type="date-time" enable-audit-log="update"/>
         <field name="endDate" type="date-time" enable-audit-log="update"/>
         <field name="timeZone" type="text-short"><description>An IANA time zone name: the working schedule's, else the roster's
@@ -342,7 +342,7 @@ along with this software (see the LICENSE.md file). If not, see
             <key-map field-name="statusEnumId" related="enumId"/></relationship>
         <relationship type="one-nofk" related="mantle.facility.Facility" short-alias="facility"/>
         <index name="SHIFT_PARTY"><index-field name="partyId"/><index-field name="startDate"/></index>
-        <index name="SHIFT_ORG"><index-field name="organizationPartyId"/><index-field name="shiftDate"/></index>
+        <index name="SHIFT_ORG"><index-field name="organizationPartyId"/><index-field name="shiftDay"/></index>
         <index name="SHIFT_EMPL"><index-field name="partyRelationshipId"/></index>
         <seed-data>
             <moqui.basic.EnumerationType description="Shift Assignment Status" enumTypeId="ShiftAssignmentStatus"/>

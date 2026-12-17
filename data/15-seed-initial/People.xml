@@ -118,7 +118,7 @@
         permission PEOPLE_IMPORT with PEOPLE_HR_VIEW and PEOPLE_HR_EDIT, which the services check again with the employer; no ADMIN_*
         permission; its runs are read with PEOPLE_HR_VIEW and People's scope, which find#ImportRuns checks again. Nothing is staged or applied through the registration, and it adds no
         right. Its owner place is People's TimeImport (the app maps ownerRoute). -->
-    <moqui.server.TransferTarget targetId="timeAndAttendance" direction="import" targetMode="wizard" title="Time and attendance"
+    <moqui.server.TransferTarget transferTargetId="timeAndAttendance" direction="import" targetMode="wizard" title="Time and attendance"
             description="Clock events of a device or time system (worker, time, in or out), previewed and recorded in People's Time import"
             effectsNote="Each new event becomes a raw attendance punch of the worker's employment; events already recorded are skipped. Nothing is approved and no timesheet changes."
             ownerApp="People" targetVersion="1" scopeLabel="Employer"
@@ -203,7 +203,7 @@
         (mantle.work.CalendarDavServices: collectionId projected-PeopleTeamAbsence, read only), answered by
         LeaveServices.get#AbsenceProjection: the approved leave of the people the user's People scope shows (their own and their
         colleagues', a manager's reports, an HR reader's employers'), each as "Out" with its days, never its type or reason -->
-    <mantle.work.calendar.CalendarProjection projectionId="PeopleTeamAbsence" title="Team absence"
+    <mantle.work.calendar.CalendarProjection calendarProjectionId="PeopleTeamAbsence" title="Team absence"
             description="Who is out: approved leave of you and the people you see in People" sequenceNum="10"
             ownerServiceName="mantle.humanres.LeaveServices.get#AbsenceProjection"/>
 
@@ -211,13 +211,13 @@
         and user accounts; an application's stages, the flow mantle.humanres.RecruitingServices.change#ApplicationStage follows
         (Hired is never a stage change: P17 hires from an accepted offer; Offer needs its offer, P17) -->
     <mantle.party.RoleType roleTypeId="Applicant" description="Applicant"/>
-    <moqui.basic.StatusItem statusId="EaReceived" statusTypeId="EmploymentApplication" sequenceNum="1" description="Received"/>
-    <moqui.basic.StatusItem statusId="EaScreening" statusTypeId="EmploymentApplication" sequenceNum="2" description="Screening"/>
-    <moqui.basic.StatusItem statusId="EaInterview" statusTypeId="EmploymentApplication" sequenceNum="3" description="Interview"/>
-    <moqui.basic.StatusItem statusId="EaOffer" statusTypeId="EmploymentApplication" sequenceNum="4" description="Offer"/>
-    <moqui.basic.StatusItem statusId="EaHired" statusTypeId="EmploymentApplication" sequenceNum="5" description="Hired"/>
-    <moqui.basic.StatusItem statusId="EaRefused" statusTypeId="EmploymentApplication" sequenceNum="8" description="Refused"/>
-    <moqui.basic.StatusItem statusId="EaWithdrawn" statusTypeId="EmploymentApplication" sequenceNum="9" description="Withdrawn"/>
+    <moqui.basic.StatusItem statusId="EaReceived" statusTypeId="EmploymentApplication" sequenceNum="1" description="Received" statusColor="info"/>
+    <moqui.basic.StatusItem statusId="EaScreening" statusTypeId="EmploymentApplication" sequenceNum="2" description="Screening" statusColor="info"/>
+    <moqui.basic.StatusItem statusId="EaInterview" statusTypeId="EmploymentApplication" sequenceNum="3" description="Interview" statusColor="primary"/>
+    <moqui.basic.StatusItem statusId="EaOffer" statusTypeId="EmploymentApplication" sequenceNum="4" description="Offer" statusColor="warning"/>
+    <moqui.basic.StatusItem statusId="EaHired" statusTypeId="EmploymentApplication" sequenceNum="5" description="Hired" statusColor="positive"/>
+    <moqui.basic.StatusItem statusId="EaRefused" statusTypeId="EmploymentApplication" sequenceNum="8" description="Refused" statusColor="negative"/>
+    <moqui.basic.StatusItem statusId="EaWithdrawn" statusTypeId="EmploymentApplication" sequenceNum="9" description="Withdrawn" statusColor="grey-7"/>
     <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="EaReceived" toStatusId="EaScreening" transitionName="Screen"/>
     <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="EaReceived" toStatusId="EaInterview" transitionName="Interview"/>
     <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="EaScreening" toStatusId="EaReceived" transitionName="Back to received"/>
@@ -274,7 +274,7 @@
     <!-- impl-people P16 (CX-SYNC, PE-24): My interviews, a projected CalDAV collection (projected-PeopleMyInterviews, read only)
         on the kind P12 built, answered by RecruitingServices.get#InterviewProjection: the interviews the user is on the panel of,
         each its time and "Interview · {opening}", never the candidate's other applications or the scorecards -->
-    <mantle.work.calendar.CalendarProjection projectionId="PeopleMyInterviews" title="My interviews"
+    <mantle.work.calendar.CalendarProjection calendarProjectionId="PeopleMyInterviews" title="My interviews"
             description="The interviews you are on the panel of" sequenceNum="30"
             ownerServiceName="mantle.humanres.RecruitingServices.get#InterviewProjection"/>
 
@@ -340,7 +340,7 @@
     <!-- impl-people P14 (CX-SYNC, PE-24): My shifts, a projected CalDAV collection (mantle.work.CalendarDavServices: collectionId
         projected-PeopleMyShifts, read only) on the kind P12 built, answered by ScheduleServices.get#ShiftProjection: the user's own
         published shifts, on their phone's calendar -->
-    <mantle.work.calendar.CalendarProjection projectionId="PeopleMyShifts" title="My shifts"
+    <mantle.work.calendar.CalendarProjection calendarProjectionId="PeopleMyShifts" title="My shifts"
             description="Your published shifts" sequenceNum="20"
             ownerServiceName="mantle.humanres.ScheduleServices.get#ShiftProjection"/>
 </entity-facade-xml>

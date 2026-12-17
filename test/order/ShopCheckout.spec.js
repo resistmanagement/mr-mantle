@@ -23,6 +23,7 @@ const ids = {
     book: prefix + "_BOOK",
     mug: prefix + "_MUG",
     free: prefix + "_FREE",
+    pin: prefix + "_PIN",
     promotion: prefix + "_PROMO",
     code: prefix + "_ONCE"
 }
@@ -113,7 +114,7 @@ function returned(reference, key) {
 const checkoutRow = token => {
     const digest = ec.resource.script("component://mr-mantle/service/mantle/party/ExternalAccess.js").tokenDigest(token)
     const access = one("mantle.order.StoreCartAccess", {capabilityDigest: digest})
-    return access ? list("mantle.order.StoreCheckout", {cartAccessId: access.cartAccessId})[0] : null
+    return access ? list("mantle.order.StoreCheckout", {storeCartAccessId: access.storeCartAccessId})[0] : null
 }
 
 // The cart-making specs of one run share the requester's cart-creation throttle (30 in ten minutes, Shop P4): this window's
@@ -186,7 +187,7 @@ spec({
             make("mantle.public.PublicSite", {
                 siteId: ids.site,
                 name: "Checkout site",
-                state: "published",
+                statusId: "PsiPublished",
                 locale: "en",
                 generation: 1
             })
@@ -194,7 +195,7 @@ spec({
             make("mantle.public.PublicSiteApp", {
                 siteId: ids.site,
                 appMountId: "shop",
-                app: "shop",
+                appCode: "shop",
                 pathPrefix: "/shop",
                 enabled: "Y",
                 targetId: ids.store
@@ -240,7 +241,8 @@ spec({
             for (const [productId, amount, type] of [
                 [ids.book, "12.00", "PtDigital"],
                 [ids.mug, "8.50", "PtAsset"],
-                [ids.free, "0.00", "PtDigital"]
+                [ids.free, "0.00", "PtDigital"],
+                [ids.pin, "0.125", "PtDigital"]
             ]) {
                 make("mantle.product.Product", {
                     productId,
@@ -339,8 +341,8 @@ feature("a guest checks out a physical item through the hosted page; the return'
             confirmedAgain,
             byOrderToken,
             order,
-            after: one("mantle.order.StoreCheckout", {checkoutId: row.checkoutId}),
-            access: one("mantle.order.StoreCartAccess", {cartAccessId: row.cartAccessId}),
+            after: one("mantle.order.StoreCheckout", {storeCheckoutId: row.storeCheckoutId}),
+            access: one("mantle.order.StoreCartAccess", {storeCartAccessId: row.storeCartAccessId}),
             paymentsAfter: list("mantle.account.payment.Payment", {orderId: row.orderId}),
             authorizations: list("mantle.account.method.PaymentGatewayResponse", {paymentId: row.paymentId}).filter(r =>
                 ["PgoAuthorize", "PgoAuthAndCapture"].includes(r.paymentOperationEnumId)
@@ -367,7 +369,7 @@ feature("a guest checks out a physical item through the hosted page; the return'
         r.payments[0].statusId == "PmntPromised"
         toDecimal(r.payments[0].amount).eq(22)
         r.attempt.purposeEnumId == "PapShopCheckout"
-        r.attempt.checkoutId == r.row.checkoutId
+        r.attempt.storeCheckoutId == r.row.storeCheckoutId
         r.attempt.snapshotHash == r.row.snapshotHash
         // the second submit and the replay answer the first attempt; the key is never replayed
         r.replayed.result.alreadyApplied == true
@@ -474,7 +476,7 @@ feature("an amount mismatch holds the placed order; a signed-in buyer's kept car
             attempt: one("mantle.account.payment.PortalPaymentAttempt", {paymentId: row.paymentId}),
             chose,
             ownPayment: one("mantle.account.payment.Payment", {paymentId: ownRow.paymentId}),
-            ownAfter: one("mantle.order.StoreCheckout", {checkoutId: ownRow.checkoutId})
+            ownAfter: one("mantle.order.StoreCheckout", {storeCheckoutId: ownRow.storeCheckoutId})
         }
     },
     then({result, holds, attempt, chose, ownPayment, ownAfter}) {
@@ -551,7 +553,7 @@ feature("an unknown provider outcome stays unknown across lookups; a resubmit ma
         // the provider's answer is lost: the store's gateway for this checkout answers unknown, and its lookup cannot tell
         system(() =>
             call("update#mantle.order.StoreCheckout", {
-                checkoutId: checkoutRow(token).checkoutId,
+                storeCheckoutId: checkoutRow(token).storeCheckoutId,
                 paymentGatewayConfigId: ids.unknown
             })
         )
@@ -607,7 +609,7 @@ feature("a placement that fails after the provider's success keeps the payment a
         const result = returned(submitted.result.checkout.reference, submitted.result.returnKey)
         const row = checkoutRow(token)
         const failed = {
-            checkout: one("mantle.order.StoreCheckout", {checkoutId: row.checkoutId}),
+            checkout: one("mantle.order.StoreCheckout", {storeCheckoutId: row.storeCheckoutId}),
             order: one("mantle.order.OrderHeader", {orderId: row.orderId}),
             payment: one("mantle.account.payment.Payment", {paymentId: row.paymentId}),
             attempt: one("mantle.account.payment.PortalPaymentAttempt", {paymentId: row.paymentId})
@@ -618,7 +620,7 @@ feature("a placement that fails after the provider's success keeps the payment a
             result,
             failed,
             job,
-            after: one("mantle.order.StoreCheckout", {checkoutId: row.checkoutId}),
+            after: one("mantle.order.StoreCheckout", {storeCheckoutId: row.storeCheckoutId}),
             order: one("mantle.order.OrderHeader", {orderId: row.orderId})
         }
     },
@@ -736,7 +738,7 @@ feature("the store's opt-ins are offered unchecked; a guest's choice waits until
             make("mantle.public.PublicSiteApp", {
                 siteId: ids.site,
                 appMountId: "account",
-                app: "account",
+                appCode: "account",
                 pathPrefix: "/account",
                 enabled: "Y"
             })
@@ -878,7 +880,7 @@ feature("only the cart's holder is given the payment form; the reference and key
         const {token, view} = readyCart(ids.book, 1)
         // SEC-PSS-84, SEC-PSF-82: the store's page takes a posted form token for this checkout
         system(() =>
-            call("update#mantle.order.StoreCheckout", {checkoutId: checkoutRow(token).checkoutId, paymentGatewayConfigId: ids.form})
+            call("update#mantle.order.StoreCheckout", {storeCheckoutId: checkoutRow(token).storeCheckoutId, paymentGatewayConfigId: ids.form})
         )
         const submitted = submit(token, view.checkout.revision)
         const reference = submitted.result.checkout.reference
@@ -939,7 +941,7 @@ feature("a signed-in buyer's own checkout gets its payment form by reference and
         asBuyer(CHECKOUT + "set#CheckoutContact", {token: own, name: "John Doe"})
         asBuyer(CHECKOUT + "select#Payment", {token: own, paymentOptionId: "PiCreditCard"})
         system(() =>
-            call("update#mantle.order.StoreCheckout", {checkoutId: checkoutRow(own).checkoutId, paymentGatewayConfigId: ids.form})
+            call("update#mantle.order.StoreCheckout", {storeCheckoutId: checkoutRow(own).storeCheckoutId, paymentGatewayConfigId: ids.form})
         )
         const ready = asBuyer(CHECKOUT + "get#Checkout", {token: own}).result
         const submitted = asBuyer(CHECKOUT + "submit#Checkout", {token: own, expectedRevision: ready.checkout.revision})
@@ -1002,5 +1004,23 @@ feature("a guest's once-per-customer code is counted by the checkout's email: us
         reviewed.checkout.review.some(change => change.kind == "promotionEmail" && change.text.includes("already used with this email address"))
         other.checkout.state == "ready"
         other.checkout.totals.total.amount == "11.00"
+    }
+})
+
+feature("a price of three decimals: what the checkout asks is the order's total, to the cent (Big-Reviews1 3.6)", {
+    when() {
+        // three at 0.125 is 0.375, a line of 0.38 in the order's part; the freeze and the payment ask the same
+        const {token, view} = readyCart(ids.pin, 3)
+        submit(token, view.checkout.revision)
+        const row = checkoutRow(token)
+        const order = system(() => one("mantle.order.OrderHeader", {orderId: row.orderId}))
+        const payment = system(() => one("mantle.account.payment.Payment", {paymentId: row.paymentId}))
+        return {view, row, order, payment}
+    },
+    then({view, row, order, payment}) {
+        view.checkout.totals.total.amount == "0.38"
+        dec(order.grandTotal).eq(dec("0.38"))
+        dec(row.dueAmount).eq(dec(order.grandTotal))
+        dec(payment.amount).eq(dec(order.grandTotal))
     }
 })

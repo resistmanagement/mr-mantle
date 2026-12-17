@@ -52,13 +52,8 @@ function call(name, parameters, withAuthz) {
     return out
 }
 
-function partyName(partyId) {
-    if (!partyId) return ""
-    const person = one("mantle.party.Person", {partyId})
-    if (person) return [person.firstName, person.lastName].filter(Boolean).join(" ")
-    const organization = one("mantle.party.Organization", {partyId})
-    return organization?.organizationName || partyId
-}
+// a party's name, another user's personal contact by its ID (EntityLib partyName)
+const partyName = partyId => lib.partyName(partyId)
 const emailOf = partyId =>
     partyId ? call("mantle.party.ContactServices.get#PrimaryEmailAddress", {partyId}).emailAddress || null : null
 
@@ -191,7 +186,7 @@ function sendLink(p) {
     if (!ec.user.userId) denied("PERMISSION_DENIED", "Sign in first")
     // two sends at once cannot both mail the link: the service's semaphore (by shareId) makes the second wait, then it
     // finds the first's mail. Not a lock of the share's row, which a transaction would hold through the SMTP session.
-    const share = find(SHARE).condition("shareId", text(p.shareId) || "").one()
+    const share = find(SHARE).condition("locationShareId", text(p.shareId) || "").one()
     if (!share || share.ownerUserId !== ec.user.userId || share.recordAdapterKey !== ADAPTER_KEY)
         denied("SHARE_NOT_FOUND", "Location share not found")
     const now = ms(ec.user.nowTimestamp)
@@ -203,9 +198,9 @@ function sendLink(p) {
         recordKey = null
     }
     const record = workOrderFor(recordKey?.workEffortId)
-    const link = find(AUDIENCE).condition({shareId: share.shareId, audienceTypeEnumId: "LsaLink"}).condition("revokedDate", null).one()
+    const link = find(AUDIENCE).condition({locationShareId: share.locationShareId, audienceTypeEnumId: "LsaLink"}).condition("revokedDate", null).one()
     const secret = text(p.linkSecret) || ""
-    if (!link || !LINK_PART.test(secret) || ec.user.singleUseCodeHash(link.tokenSelector + "." + secret) !== link.tokenDigest)
+    if (!link || !LINK_PART.test(secret) || ec.user.singleUseCodeHash(link.tokenSelector + "." + secret) !== link.tokenHash)
         denied("LINK_MISMATCH", "That is not this share's link")
     if (mailsOf(link.tokenSelector).length) denied("ALREADY_SENT", "The link went to the customer already")
     const root = siteRoot()
@@ -225,7 +220,7 @@ function sendLink(p) {
     const recordText = L("work order") + " " + (record.root.workEffortName || record.root.workEffortId)
     const subject = L("Where your technician is now") + " · " + organizationName
     const body =
-        "<p>" + encode(L("Hello") + " " + partyName(record.customerPartyId) + ",") + "</p>" +
+        "<p>" + encode(L("Hello") + " " + lib.partyName(record.customerPartyId, {own: true}) + ",") + "</p>" +
         "<p>" + encode(sharer + " " + L("of") + " " + organizationName + " " + L("is on the way for") + " " + recordText + ". " +
             L("This link shows where they are until") + " " + untilText + ".") + "</p>" +
         (share.purposeText ? "<p>" + encode(share.purposeText) + "</p>" : "") +
@@ -286,7 +281,7 @@ function blankMail(p) {
     let blanked = 0
     try {
         // the share's links, or the one link revoked (audienceSeqId)
-        let links = find(AUDIENCE).condition({shareId: text(p.shareId) || "", audienceTypeEnumId: "LsaLink"})
+        let links = find(AUDIENCE).condition({locationShareId: text(p.shareId) || "", audienceTypeEnumId: "LsaLink"})
         if (text(p.audienceSeqId)) links = links.condition("audienceSeqId", text(p.audienceSeqId))
         links = Array.from(links.list())
         for (const link of links) {

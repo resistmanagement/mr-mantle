@@ -19,7 +19,7 @@ const definitions = [
     ["conversions", "Invalid quantity conversions"],
     ["categoryCycles", "Category cycles"],
     ["estimates", "Incomplete estimates"],
-    ["legacyPacks", "Legacy pack content"],
+    ["legacyPacks", "Pack quantities outside a pack product"],
     ["kitCycles", "Kit component cycles"],
     ["caseUnits", "Case units on prices"]
 ]
@@ -182,7 +182,8 @@ function validate(p) {
                     add(product, "requiredFields", "error", "Required field is empty: " + field, "Fill " + field)
         })
         run(product, "identifiers", () => {
-            for (const n of ["mantle.product.ProductIdentification", "mantle.product.ProductOtherIdentification"])
+            // its own identifiers and its other ones, one entity (K2)
+            for (const n of ["mantle.product.ProductIdentification"])
                 for (const r of rows(n, {productId: product.productId})) {
                     const result = call("mantle.product.ProductServices.validate#ProductIdentifier", {
                         productId: product.productId,
@@ -343,14 +344,14 @@ function validate(p) {
                     add(product, "estimates", "warning", "An estimate needs completion or approval", "Review standard costs")
         })
         run(product, "legacyPacks", () => {
-            for (const r of rows("mantle.product.ProductDimension", {productId: product.productId}))
-                if (["QuantityIncluded", "PiecesIncluded"].includes(r.dimensionTypeId))
+            for (const r of rows("mantle.product.ProductUomDimension", {productId: product.productId}))
+                if (["QuantityIncluded", "PiecesIncluded"].includes(r.uomDimensionTypeId))
                     add(
                         product,
                         "legacyPacks",
                         "warning",
-                        "Legacy " + r.dimensionTypeId + " = " + String(r.value),
-                        "Review a dated pack product; this value is not a conversion"
+                        "Pack quantity as a dimension: " + r.uomDimensionTypeId + " = " + String(r.value),
+                        "Review a dated pack product; a dimension is not a unit conversion"
                     )
             if (priceRead())
                 for (const r of prices())

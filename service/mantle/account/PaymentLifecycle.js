@@ -53,7 +53,7 @@ function projectResult(result) {
         for (const field of ["acctgTransIds", "originalAcctgTransIds", "reversalAcctgTransIds", "replacementAcctgTransIds"])
             delete result[field]
     if (
-        !(workflow.broadRead() && (lib.has("PAYMENT_EDIT") || lib.has("ACCOUNTING_ADMIN") || lib.access.systemAdmin())) &&
+        !(workflow.broadRead() && (lib.has("PAYMENT_EDIT") || lib.has("ACCOUNTING_ADMIN"))) &&
         result.outputRows
     )
         result.outputRows = result.outputRows.filter(row => row.outputType !== "check")
@@ -654,8 +654,8 @@ function projectPreview(review, payload, scope, result = null) {
         previewKind: review.previewKind,
         inputFingerprint: review.inputFingerprint,
         operationKey: review.operationKey || null,
-        expiresAt: review.expiresDate,
-        expiresDate: review.expiresDate,
+        expiresAt: review.expireDate,
+        expireDate: review.expireDate,
         status: review.status,
         canApply: review.canConfirm && scope.broad && lib.has("PAYMENT_EDIT")
     })

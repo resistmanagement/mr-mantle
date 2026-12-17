@@ -282,7 +282,7 @@ feature("a revaluation is refused with the flag off; on, it sets the forward cos
         const off = asUser(f.users.gl, () => rejected(BOOK + "preview#Revaluation", args))
         call("mantle.ledger.LedgerServices.store#OrganizationSwitches", {organizationPartyId: f.org, settings: {inventoryRevaluationEnabled: "Y"}, changeReason: "Spec switch"})
         // a key longer than the operationKey column (40) is refused before anything is written, not failed on the write
-        // (plans/Data-Model-Review.md, fault B6)
+        // (plans/archive/Data-Model-Review.md, fault B6)
         const longKey = asUser(f.users.gl, () => {
             const p = call(BOOK + "preview#Revaluation", args)
             return rejected(BOOK + "post#Revaluation", {
@@ -689,5 +689,48 @@ feature("today's valuation reads the assets holding stock; an earlier day those 
         today.summary.stockValue == 0 && today.summary.agrees == true && today.complete == true
         earlier.valuationRows[0].quantity == 5 && earlier.valuationRows[0].value == 10
         earlier.summary.agrees == true
+    }
+})
+
+feature("a day before a revaluation is valued at that day's cost, today at the new one (Big-Reviews1 3.3)", {
+    when() {
+        product("P13_PAST", null)
+        const yesterday = new Date(Number(ec.user.nowTimestamp) - 86400000)
+        receive("P13_PAST", 4, 10, {receivedDate: yesterday})
+        call("create#mantle.product.cost.ProductStandardCost", {
+            productStandardCostId: "P13_PAST_STD",
+            productId: "P13_PAST",
+            organizationPartyId: f.org,
+            state: "approved",
+            fromDate: "2000-01-01T00:00:00Z",
+            quantity: 1,
+            quantityUomId: "OTH_ea",
+            priceUomId: "USD",
+            unitCost: 12,
+            totalCost: 12,
+            complete: "Y"
+        })
+        asUser(f.users.gl, () => {
+            const p = call(BOOK + "preview#Revaluation", {
+                productStandardCostId: "P13_PAST_STD",
+                organizationPartyId: f.org,
+                changeReason: "Supplier price rise"
+            })
+            return call(BOOK + "post#Revaluation", {
+                previewId: p.previewId,
+                inputFingerprint: p.inputFingerprint,
+                operationKey: "P13-REVAL-PAST"
+            })
+        })
+        const report = day =>
+            asUser(f.users.read, () =>
+                call(REPORT + "run#InventoryValuation", {organizationPartyId: f.org, productId: "P13_PAST", asOfDate: day})
+            )
+        return {today: report(null), earlier: report(ec.l10n.format(yesterday, "yyyy-MM-dd"))}
+    },
+    then({today, earlier}) {
+        today.valuationRows[0].value == 48 && today.valuationRows[0].difference == 0
+        earlier.valuationRows[0].value == 40 && earlier.valuationRows[0].difference == 0
+        earlier.valuationRows[0].unitCostText == "10"
     }
 })

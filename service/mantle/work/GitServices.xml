@@ -1038,6 +1038,8 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="newLine" type="Integer"/>
             <parameter name="lineText"/>
             <parameter name="parentCommEventId"/>
+            <parameter name="operationKey"><description>The form's key, for a merge request with a conversation: the same comment
+                sent again is answered by the first post (post#ReviewComment), not posted twice</description></parameter>
         </in-parameters>
         <out-parameters>
             <parameter name="communicationEventId"/>
@@ -1057,7 +1059,7 @@ along with this software (see the LICENSE.md file). If not, see
             // it, through the post gate, with its anchor, so Projects' Code and Smithy show the same threads
             const posted = ec.service.sync().name('mantle.smithy.SmithyReviewServices.post#ReviewComment').parameters({mergeRequestId, body: text,
                 path: path || null, oldLine: oldLine ?? null, newLine: newLine ?? null, lineText: lineText || null,
-                parentCommEventId: parentCommEventId || null}).disableAuthz().call()
+                parentCommEventId: parentCommEventId || null, operationKey: operationKey || null}).disableAuthz().call()
             if (ec.message.hasError()) return
             if (posted?.handled) {
                 communicationEventId = posted.communicationEventId
@@ -1201,7 +1203,10 @@ along with this software (see the LICENSE.md file). If not, see
             // are given here: a held one is its author's and the moderators' on Smithy's page.
             const entry = (event, bodyFormat) => ({communicationEventId: event.communicationEventId, parentCommEventId: event.parentCommEventId || null,
                 fromPartyId: event.fromPartyId, authorName: nameOf(event.fromPartyId), entryDate: event.entryDate, body: event.body || '', bodyFormat})
-            const approved = (id) => ec.entity.find('mantle.forum.ForumPostState').condition('communicationEventId', id).disableAuthz().one()?.visibility === 'approved'
+            // shown and no staff post (its record's Owners' alone; Data-Model-Review #32)
+            const forumCore = ec.resource.script('component://mr-mantle/service/mantle/forum/ForumCore.js')
+            const approved = (id) => forumCore.postVisibility(ec.entity.find('mantle.forum.ForumPostState').condition('communicationEventId', id).disableAuthz().one(),
+                ec.entity.find('mantle.party.communication.CommunicationEvent').condition('communicationEventId', id).disableAuthz().one()) === 'approved'
             for (const anchor of Array.from(find.orderBy('path').orderBy('newLine').orderBy('oldLine').list())) {
                 const root = ec.entity.find('mantle.party.communication.CommunicationEvent').condition('communicationEventId', anchor.communicationEventId).disableAuthz().one()
                 if (root == null) continue

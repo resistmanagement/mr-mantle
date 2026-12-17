@@ -73,9 +73,9 @@ const timeText = (value, zone) =>
 // The request's door tablet: its credential row and route group, or null outside a device's request.
 function currentDevice() {
     const current = UserSecurityChecks.currentDevice()
-    const device = current?.deviceId ? one(DEVICE, {deviceId: current.deviceId}) : null
+    const device = current?.deviceId ? one(DEVICE, {deviceCredentialId: current.deviceId}) : null
     if (!device) return null
-    return {device, routeGroup: one(ROUTE_GROUP, {routeGroupId: device.routeGroupId})}
+    return {device, routeGroup: one(ROUTE_GROUP, {deviceRouteGroupId: device.deviceRouteGroupId})}
 }
 // The organizations a display account serves: those of its party.
 function displayOrganizations() {
@@ -112,7 +112,7 @@ function doorOf(eventRegistrationOfferId) {
 }
 // A lookup or check-in counted against the door's limit (the device's, or the staff user's); past it refused, looking nothing up.
 function throttle(door) {
-    const key = "mkt-checkin:" + (door.device ? "d:" + door.device.deviceId : "u:" + ec.user.userId)
+    const key = "mkt-checkin:" + (door.device ? "d:" + door.device.deviceCredentialId : "u:" + ec.user.userId)
     const allowed = !!ec.service
         .sync()
         .throwOnError(true)
@@ -124,17 +124,27 @@ function throttle(door) {
 }
 
 // ===== the decision =====
-function personName(partyId) {
-    const person = partyId ? one("mantle.party.Person", {partyId}) : null
+// A place's attendee names: the name typed at registration (the organization's record of the place), else the person's, none
+// for another user's personal contact (EntityLib namedParty).
+function personName(row) {
+    const typed = text(row.attendeeName)
+    if (typed) {
+        const words = typed.split(/\s+/)
+        return {
+            first: words.length > 1 ? words.slice(0, -1).join(" ") : words[0],
+            last: words.length > 1 ? words[words.length - 1] : ""
+        }
+    }
+    const person = lib.namedParty(row.attendeePartyId)
     return person ? {first: text(person.firstName) || "", last: text(person.lastName) || ""} : {first: "", last: ""}
 }
 // The attendee as the door shows them: staff the name, the tablet a first name and initial.
-function attendeeText(door, partyId) {
-    const name = personName(partyId)
+function attendeeText(door, row) {
+    const name = personName(row)
     if (door.staff) return [name.first, name.last].filter(Boolean).join(" ") || L("Attendee")
     return [name.first, name.last ? name.last.slice(0, 1) + "." : ""].filter(Boolean).join(" ") || L("Attendee")
 }
-const ticketText = ticketTypeId => (ticketTypeId ? one(TICKET, {ticketTypeId})?.ticketName || "" : "")
+const ticketText = eventTicketTypeId => (eventTicketTypeId ? one(TICKET, {eventTicketTypeId})?.ticketName || "" : "")
 const userText = userId => (userId ? one("moqui.security.UserAccount", {userId})?.userFullName || L("Staff") : "")
 const methodTexts = {EamCode: "by entry code", EamLookup: "found by name", EamOverride: "by a manager's override"}
 // An attendance as the door shows it: when and how; by whom and why to staff only.
@@ -147,7 +157,7 @@ function attendanceView(door, attendance, zone) {
     }
     if (door.staff)
         Object.assign(view, {
-            byText: attendance.deviceId ? L("the door tablet") : userText(attendance.checkInByUserId),
+            byText: attendance.deviceCredentialId ? L("the door tablet") : userText(attendance.checkInByUserId),
             reason: attendance.reason || ""
         })
     return view
@@ -183,11 +193,11 @@ function decisionOf(door, row) {
     if (!row) return {eligible: false, overridable: false, reasonCode: "CODE_UNKNOWN", decisionText: L(reasonTexts.CODE_UNKNOWN)}
     if (row.eventRegistrationOfferId !== offer.eventRegistrationOfferId)
         return {eligible: false, overridable: false, reasonCode: "WRONG_EVENT", decisionText: L(reasonTexts.WRONG_EVENT)}
-    const attendance = one(ATTENDANCE, {registrationId: row.registrationId})
+    const attendance = one(ATTENDANCE, {eventRegistrationId: row.eventRegistrationId})
     const facts = {
-        registrationId: row.registrationId,
-        attendeeText: attendeeText(door, row.attendeePartyId),
-        ticketText: ticketText(row.ticketTypeId),
+        registrationId: row.eventRegistrationId,
+        attendeeText: attendeeText(door, row),
+        ticketText: ticketText(row.eventTicketTypeId),
         attendance: attendanceView(door, attendance, zone),
         expectedRevision: revisionOf(row)
     }
@@ -216,7 +226,7 @@ function registrationAsked(door, p) {
     if (!blank(p.entryCode)) return {row: places().registrationOfCode(codeOf(p.entryCode)), byCode: true}
     if (!blank(p.registrationId)) {
         if (!door.staff) denied("PERMISSION_DENIED", "The door tablet checks in by entry code only")
-        const row = one(REGISTRATION, {registrationId: text(p.registrationId)})
+        const row = one(REGISTRATION, {eventRegistrationId: text(p.registrationId)})
         if (!row || row.eventRegistrationOfferId !== door.offer.eventRegistrationOfferId)
             denied("RECORD_UNAVAILABLE", "Registration " + p.registrationId + " is not available")
         return {row, byCode: false}
@@ -243,19 +253,29 @@ function deskOf(door) {
         )
     return desk
 }
-// Staff's lookup: the offer's places whose attendee's name or address, or whose id, matches the term, at most twenty.
+// Staff's lookup: the offer's places whose name typed at registration, attendee's name or address, or whose id, matches the term,
+// at most twenty. A person's own names match only where they show (not another user's personal contact), so a term never
+// confirms a hidden name.
 function candidatesOf(door, term) {
     const words = String(term).slice(0, limits.term)
     const like = "%" + words.replace(/[\\%_]/g, character => "\\" + character) + "%"
     const factory = ec.entity.conditionFactory
+    const visible = factory.makeCondition(
+        [
+            factory.makeCondition("privateOwnerUserId", "is-null", null),
+            factory.makeCondition("privateOwnerUserId", "equals", ec.user.userId || "_NA_")
+        ],
+        "or"
+    )
     const people = Array.from(
-        find("mantle.party.Person")
+        find("mantle.party.PartyDetail")
             .condition(
                 factory.makeCondition(
                     ["firstName", "lastName"].map(field => factory.makeCondition(field, "like", like).ignoreCase()),
                     "or"
                 )
             )
+            .condition(visible)
             .selectField("partyId")
             .limit(500)
             .list()
@@ -269,12 +289,15 @@ function candidatesOf(door, term) {
             .list()
     ).map(row => row.partyId)
     const partyIds = [...new Set([...people, ...byAddress])]
-    const conditions = [factory.makeCondition("registrationId", "equals", words)]
+    const conditions = [
+        factory.makeCondition("eventRegistrationId", "equals", words),
+        factory.makeCondition("attendeeName", "like", like).ignoreCase()
+    ]
     if (partyIds.length) conditions.push(factory.makeCondition("attendeePartyId", "in", partyIds))
     return Array.from(
         find(REGISTRATION, {eventRegistrationOfferId: door.offer.eventRegistrationOfferId})
             .condition(factory.makeCondition(conditions, "or"))
-            .orderBy("registrationId")
+            .orderBy("eventRegistrationId")
             .limit(limits.candidates)
             .list()
     ).map(row => decisionOf(door, row))
@@ -326,14 +349,14 @@ function checkInRegistration(p) {
     if (!asked) denied("RECORD_REQUIRED", "Scan or type an entry code, or choose the attendee")
     if (!asked.row) denied("CODE_UNKNOWN", L(reasonTexts.CODE_UNKNOWN))
     // the place under its row lock, so two scans at once check it in once
-    const row = find(REGISTRATION, {registrationId: asked.row.registrationId}).forUpdate(true).one()
+    const row = find(REGISTRATION, {eventRegistrationId: asked.row.eventRegistrationId}).forUpdate(true).one()
     const reason = text(p.reason) ? String(p.reason).trim().slice(0, limits.reason) : null
     if (!asked.byCode && !reason) denied("REASON_REQUIRED", "Say why the attendee is checked in without their entry code")
     if (!blank(p.expectedRevision) && String(p.expectedRevision) !== revisionOf(row))
         denied("REVISION_CHANGED", "The registration changed since you looked it up: look it up again")
     const decision = decisionOf(door, row)
     if (decision.reasonCode === "ALREADY_CHECKED_IN")
-        return {registrationId: row.registrationId, checkedIn: true, repeated: true, decision}
+        return {registrationId: row.eventRegistrationId, checkedIn: true, repeated: true, decision}
     const override = yes(p.override)
     let methodEnumId = asked.byCode ? "EamCode" : "EamLookup"
     if (!decision.eligible) {
@@ -343,23 +366,23 @@ function checkInRegistration(p) {
     }
     const operationKey = text(p.operationKey) ? String(p.operationKey).trim().slice(0, 60) : null
     call("create#" + ATTENDANCE, {
-        registrationId: row.registrationId,
+        eventRegistrationId: row.eventRegistrationId,
         eventRegistrationOfferId: row.eventRegistrationOfferId,
         workEffortId: door.offer.workEffortId,
         organizationPartyId: door.offer.organizationPartyId,
         attendeePartyId: row.attendeePartyId,
-        ticketTypeId: row.ticketTypeId,
+        eventTicketTypeId: row.eventTicketTypeId,
         methodEnumId,
         statusIdAtCheckIn: row.statusId,
         credentialRevision: asked.byCode ? (row.credentialRevision ?? null) : null,
         reason,
-        deviceId: door.device?.deviceId || null,
+        deviceCredentialId: door.device?.deviceCredentialId || null,
         checkInByUserId: ec.user.userId || null,
         checkInDate: ec.user.nowTimestamp,
         operationKey
     })
     call("create#" + ACTION, {
-        registrationId: row.registrationId,
+        eventRegistrationId: row.eventRegistrationId,
         actionEnumId: "EraCheckedIn",
         fromStatusId: row.statusId,
         toStatusId: row.statusId,
@@ -369,18 +392,18 @@ function checkInRegistration(p) {
         actorUserId: ec.user.userId || null,
         actionDate: ec.user.nowTimestamp
     })
-    return {registrationId: row.registrationId, checkedIn: true, repeated: false, decision: decisionOf(door, row)}
+    return {registrationId: row.eventRegistrationId, checkedIn: true, repeated: false, decision: decisionOf(door, row)}
 }
 // get#Attendance: one registration's attendance for an events manager of its organization (RegistrationDetail's Attendance).
 function getAttendance(p) {
     const userScope = marketingAccess.scope()
     marketingAccess.requireCapability(userScope, "eventManage")
-    const row = blank(p.registrationId) ? null : one(REGISTRATION, {registrationId: text(p.registrationId)})
+    const row = blank(p.registrationId) ? null : one(REGISTRATION, {eventRegistrationId: text(p.registrationId)})
     const offer = row ? one(OFFER, {eventRegistrationOfferId: row.eventRegistrationOfferId}) : null
     if (!row || !offer || !marketingAccess.covers(userScope, offer.organizationPartyId))
         denied("RECORD_UNAVAILABLE", "Registration " + (p.registrationId || "") + " is not available")
     const door = {offer, staff: true}
-    const attendance = one(ATTENDANCE, {registrationId: row.registrationId})
+    const attendance = one(ATTENDANCE, {eventRegistrationId: row.eventRegistrationId})
     return {
         attended: !!attendance,
         attendance: attendance

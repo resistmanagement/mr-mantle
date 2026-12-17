@@ -1,4 +1,4 @@
-// The one approval engine (mantle/approval/Approvals.js; plans/Data-Model-Review.md M5, R14, §9 row 6): a changed rule on an
+// The one approval engine (mantle/approval/Approvals.js; plans/archive/Data-Model-Review.md M5, R14, §9 row 6): a changed rule on an
 // unchanged record asks only the new step and keeps the valid decision, and an approval no longer holds at the action when a
 // rule is added; an expired vote counts neither toward its quorum nor at the action; the alternate, then the organization's
 // fallback, while fewer may decide than the votes a step needs; separation across steps and a quorum of distinct parties; a
@@ -684,6 +684,387 @@ feature("a request of a kind with no rule in effect and no default step is refus
     },
     then({code}) {
         code == "POLICY_REQUIRED"
+    }
+})
+
+feature("a system's request has no requester, and a decision may stand for a time the domain sets", {
+    when() {
+        const org = organization("SYSTEM")
+        call("create#mantle.party.PartyRelationship", {
+            relationshipTypeEnumId: "PrtAgent",
+            fromPartyId: state.A.partyId,
+            toPartyId: org,
+            toRoleTypeId: "OrgInternal",
+            fromDate: since
+        })
+        rule(org, {sequenceNum: 1, approverRoleEnumId: "AprParty", approverPartyId: state.A.partyId, expiryDays: 30})
+        const recordId = record()
+        // A asks as the record (a hold the system placed) and decides it at once: not their own request
+        const until = new Date(Date.now() + 86400000)
+        const released = as(state.A.userId, e => {
+            const asked = e.request({approvalKindEnumId: kindId, recordId, organizationPartyId: org, systemRequest: true})
+            return Object.assign(e.decide({approvalId: asked.approvalId, decision: "approve", expireDate: until}), {
+                requester: find("mantle.approval.Approval", {approvalId: asked.approvalId}).one().requestedByUserId
+            })
+        })
+        const decided = find(DECISION, {approvalId: released.approvalId}).one()
+        const before = as("john.doe", e => e.holds(kindId, recordId, org).holds)
+        call("update#" + DECISION, {approvalDecisionId: decided.approvalDecisionId, expireDate: new Date(Date.now() - 60000)})
+        const after = as("john.doe", e => e.holds(kindId, recordId, org))
+        return {
+            released: [released.error || "", released.statusId, released.requester || null],
+            // the decision carries its approval's organization (its organization filter)
+            decisionOrg: decided.organizationPartyId === org,
+            // the domain's day, not the rule's thirty
+            expireDays: Math.round((lib().ms(decided.expireDate) - lib().ms(decided.decisionDate)) / 86400000),
+            holds: [before, after.holds, after.reason]
+        }
+    },
+    then({released, decisionOrg, expireDays, holds}) {
+        released == ["", "ApvApproved", null]
+        decisionOrg == true
+        expireDays == 1
+        holds == [true, false, "REQUIREMENT_UNMET"]
+    }
+})
+
+feature("a recorded decision (a policy's, or a person's where none was required) holds on its own until it expires", {
+    when() {
+        const org = organization("RECORDED")
+        const recordId = record()
+        // no rule and no default step: nothing is required, and a person's approval is recorded as self-approved
+        const required = as("john.doe", e => e.requirementsFor({approvalKindEnumId: kindId, recordId, organizationPartyId: org}))
+        const byPayer = as(state.REQ.userId, e =>
+            e.record({approvalKindEnumId: kindId, recordId, organizationPartyId: org, selfApproved: true, operationKey: "rec-1"})
+        )
+        const again = as(state.REQ.userId, e =>
+            e.record({approvalKindEnumId: kindId, recordId, organizationPartyId: org, selfApproved: true, operationKey: "rec-1"})
+        )
+        const payerDecision = find(DECISION, {approvalId: byPayer.approvalId}).one()
+        const held = as("john.doe", e => e.holds(kindId, recordId, org).holds)
+        const shown = summaryOf(byPayer.approvalId)
+        // a policy's decision has no decider: the caller is who recorded it; past its date it no longer holds
+        const other = record()
+        const byPolicy = as(state.REQ.userId, e =>
+            e.record({
+                approvalKindEnumId: kindId,
+                recordId: other,
+                organizationPartyId: org,
+                decisionSourceEnumId: "AdsPolicy",
+                expireDate: new Date(Date.now() - 60000)
+            })
+        )
+        const policyDecision = find(DECISION, {approvalId: byPolicy.approvalId}).one()
+        const lapsed = as("john.doe", e => e.holds(kindId, other, org))
+        const refusedNoReason = code(
+            as(state.REQ.userId, e => e.record({approvalKindEnumId: kindId, recordId: other, organizationPartyId: org, decision: "refuse"}))
+        )
+        // a recorded decision is always an organization's
+        const noOrganization = code(as(state.REQ.userId, e => e.record({approvalKindEnumId: kindId, recordId: other})))
+        return {
+            noOrganization,
+            required: [required.required, required.basis],
+            byPayer: [byPayer.error || "", byPayer.statusId, payerDecision.isSelfApproved, payerDecision.decisionSourceEnumId],
+            again: [again.repeated, again.approvalId === byPayer.approvalId],
+            held,
+            shown: [shown.statusId, shown.recorded, shown.steps.length],
+            byPolicy: [
+                byPolicy.error || "",
+                policyDecision.decidedByUserId || null,
+                policyDecision.recordedByUserId,
+                policyDecision.decisionSourceEnumId
+            ],
+            lapsed: [lapsed.holds, lapsed.reason],
+            refusedNoReason
+        }
+    },
+    then({noOrganization, required, byPayer, again, held, shown, byPolicy, lapsed, refusedNoReason}) {
+        noOrganization == "ORGANIZATION_REQUIRED"
+        required == [false, "none"]
+        byPayer == ["", "ApvApproved", "Y", "AdsPerson"]
+        again == [true, true]
+        held == true
+        shown == ["ApvApproved", true, 0]
+        byPolicy == ["", null, state.REQ.userId, "AdsPolicy"]
+        lapsed == [false, "EXPIRED"]
+        refusedNoReason == "REASON_REQUIRED"
+    }
+})
+
+feature("a refused approval asked again keeps the other rule's approval at its revision and asks the refused rule anew", {
+    when() {
+        const org = organization("REASK")
+        for (const name of ["P1", "P2"])
+            call("create#mantle.party.PartyRelationship", {
+                relationshipTypeEnumId: "PrtAgent",
+                fromPartyId: state[name].partyId,
+                toPartyId: org,
+                toRoleTypeId: "OrgInternal",
+                fromDate: since
+            })
+        rule(org, {sequenceNum: 1, approverRoleEnumId: "AprParty", approverPartyId: state.P1.partyId})
+        rule(org, {sequenceNum: 1, approverRoleEnumId: "AprParty", approverPartyId: state.P2.partyId})
+        const recordId = record()
+        const asked = ask(org, recordId)
+        const notRefused = code(as(state.REQ.userId, e => e.reask(kindId, recordId, org)))
+        decide(state.P1.userId, asked.approvalId)
+        const refused = decide(state.P2.userId, asked.approvalId, {decision: "refuse", reason: "Not this one"})
+        const again = as(state.REQ.userId, e => e.reask(kindId, recordId, org))
+        const last = decide(state.P2.userId, asked.approvalId)
+        return {
+            notRefused,
+            refused: refused.statusId,
+            again: [again.error || "", again.statusId, waitingSteps(again).map(names), again.steps.map(step => step.votes)],
+            steps: find("mantle.approval.ApprovalStep", {approvalId: asked.approvalId}).count(),
+            last: [last.error || "", last.statusId]
+        }
+    },
+    then({notRefused, refused, again, steps, last}) {
+        notRefused == "NOT_REFUSED"
+        refused == "ApvRefused"
+        again == ["", "ApvPending", ["Eng P2"], [1, 0]]
+        steps == 3
+        last == ["", "ApvApproved"]
+    }
+})
+
+// a kind whose hook finds its deciders itself (service/mantle/approval/ApprovalTestServices.xml: approvers are the members of
+// APR_ENG_LISTED, mayDecide admits a member of APR_ENG_ADMITTED, holdsPermission is ProductAccess.heldBy)
+feature("a hook's deciders: the listed and the admitted, each with the step's own permission, never self, a disabled administrator, a project client or across separation", {
+    when() {
+        const hookKind = prefix + "_HOOK"
+        const stepPermission = prefix + "_STEP"
+        call("create#moqui.security.UserPermission", {userPermissionId: stepPermission, description: "A spec step's permission"})
+        call("create#moqui.basic.Enumeration", {enumId: hookKind, enumTypeId: "ApprovalKind", description: "Engine spec hook kind"})
+        call("create#mantle.approval.ApprovalKind", {
+            approvalKindEnumId: hookKind,
+            recordEntityName: "mantle.party.Party",
+            hookServiceName: "mantle.approval.ApprovalTestServices.answer#TestKind",
+            decidePermissionId: permission,
+            selfApprovalAllowed: "N",
+            separateApprover: "N"
+        })
+        for (const userGroupId of ["APR_ENG_LISTED", "APR_ENG_ADMITTED"])
+            call("create#moqui.security.UserGroup", {userGroupId, description: "Engine spec " + userGroupId})
+        const grant = (name, userPermissionId) =>
+            call("create#moqui.security.UserGroupPermission", {userGroupId: state[name].userId, userPermissionId, fromDate: since})
+        const join = (name, userGroupId) =>
+            call("create#moqui.security.UserGroupMember", {userId: state[name].userId, userGroupId, fromDate: since})
+        // none of them is on the organization's staff
+        for (const name of ["H_NOSTEP", "H_LISTED", "H_ADMITTED", "H_DISABLED", "H_CLIENT"]) person(name, [])
+        join("H_NOSTEP", "APR_ENG_LISTED")
+        join("H_LISTED", "APR_ENG_LISTED")
+        // an administrator listed with a disabled account: not a candidate
+        join("H_DISABLED", "APR_ENG_LISTED")
+        grant("H_LISTED", stepPermission)
+        for (const name of ["H_ADMITTED", "H_DISABLED", "H_CLIENT", "REQ"]) join(name, "APR_ENG_ADMITTED")
+        for (const name of ["H_ADMITTED", "H_CLIENT", "H_DISABLED", "REQ"]) grant(name, stepPermission)
+        // an administrator holds every permission, but not with a disabled account; a project client holds none
+        join("H_DISABLED", "ADMIN")
+        call("update#moqui.security.UserAccount", {userId: state.H_DISABLED.userId, disabled: "Y"})
+        grant("H_CLIENT", "PROJECT_CLIENT")
+        const org = organization("HOOK")
+        const rule = values =>
+            call("create#" + POLICY, Object.assign({organizationPartyId: org, approvalKindEnumId: hookKind, fromDate: since}, values))
+        rule({sequenceNum: 1, approverRoleEnumId: "AprPermission", approverPermissionId: stepPermission})
+        rule({sequenceNum: 2, approverRoleEnumId: "AprPermission", approverPermissionId: stepPermission, separateApprover: "Y"})
+        const recordId = record()
+        const asked = as(state.REQ.userId, e => e.request({approvalKindEnumId: hookKind, recordId, organizationPartyId: org}))
+        const listed = waitingSteps(summaryOf(asked.approvalId)).map(names)
+        const by = name => decide(state[name].userId, asked.approvalId)
+        const self = code(by("REQ"))
+        const client = code(by("H_CLIENT"))
+        const noStep = code(by("H_NOSTEP"))
+        const admitted = by("H_ADMITTED")
+        const via = find(DECISION, {approvalId: asked.approvalId, decidedByUserId: state.H_ADMITTED.userId}).one().approverViaEnumId
+        // separation: the admitted approver of step 1 does not take step 2 (their first decision is answered again)
+        const again = by("H_ADMITTED")
+        const stillWaiting = waitingSteps(summaryOf(asked.approvalId)).map(names)
+        const last = by("H_LISTED")
+        return {
+            listed,
+            self,
+            client,
+            noStep,
+            admitted: [admitted.error || "", admitted.statusId],
+            via,
+            again: [again.error || "", again.repeated, again.statusId],
+            stillWaiting,
+            last: [last.error || "", last.statusId]
+        }
+    },
+    then({listed, self, client, noStep, admitted, via, again, stillWaiting, last}) {
+        listed == ["Eng H_LISTED"]
+        self == "SELF_APPROVAL"
+        client == "NOT_APPROVER"
+        noStep == "NOT_APPROVER"
+        admitted == ["", "ApvPending"]
+        via == "AviAuthority"
+        again == ["", true, "ApvPending"]
+        stillWaiting == ["Eng H_LISTED"]
+        last == ["", "ApvApproved"]
+    }
+})
+
+feature("asked again after a refusal, the new step keeps separation from the deciders of the other steps", {
+    when() {
+        const org = organization("REASKSEP")
+        for (const name of ["P1", "A", "B"])
+            call("create#mantle.party.PartyRelationship", {
+                relationshipTypeEnumId: "PrtAgent",
+                fromPartyId: state[name].partyId,
+                toPartyId: org,
+                toRoleTypeId: "OrgInternal",
+                fromDate: since
+            })
+        rule(org, {sequenceNum: 1, approverRoleEnumId: "AprParty", approverPartyId: state.P1.partyId})
+        rule(org, {sequenceNum: 2, approverRoleEnumId: "AprPermission", separateApprover: "Y"})
+        const recordId = record()
+        const asked = ask(org, recordId)
+        decide(state.P1.userId, asked.approvalId)
+        decide(state.A.userId, asked.approvalId, {decision: "refuse", reason: "Not yet"})
+        const again = as(state.REQ.userId, e => e.reask(kindId, recordId, org))
+        const byP1 = decide(state.P1.userId, asked.approvalId)
+        const last = decide(state.B.userId, asked.approvalId)
+        return {
+            again: [again.error || "", again.statusId, waitingSteps(again).map(names).join()],
+            byP1: [byP1.error || "", byP1.repeated, byP1.statusId],
+            last: [last.error || "", last.statusId]
+        }
+    },
+    then({again, byP1, last}) {
+        again[0] == "" && again[1] == "ApvPending"
+        !again[2].includes("Eng P1") && again[2].includes("Eng A") && again[2].includes("Eng B")
+        byP1 == ["", true, "ApvPending"]
+        last == ["", "ApvApproved"]
+    }
+})
+
+// the forms of work and production (plans/archive/data-model-review/Work.md 3, R40): a requester the domain names is the requester and
+// self; a requester with no party is self by their user; a hook's default steps are asked in order, each decided by a holder
+// of its permission; a decision recorded for the party a step names counts as that party's, the recorder kept beside it
+feature("a named requester and one with no party are self; a hook's default steps in order; a decision recorded for a named party", {
+    when() {
+        const org = organization("NAMED")
+        for (const name of ["REQ", "A", "B", "C", "D"])
+            call("create#mantle.party.PartyRelationship", {
+                relationshipTypeEnumId: "PrtAgent",
+                fromPartyId: state[name].partyId,
+                toPartyId: org,
+                toRoleTypeId: "OrgInternal",
+                fromDate: since
+            })
+        // the requester named by the caller (A names B): B is refused as self, A decides it
+        rule(org, {sequenceNum: 1, approverRoleEnumId: "AprPermission"})
+        const namedRecord = record()
+        const unknown = as(state.A.userId, e =>
+            e.request({approvalKindEnumId: kindId, recordId: namedRecord, organizationPartyId: org, requestedByUserId: "NO_SUCH_USER"})
+        )
+        const named = as(state.A.userId, e =>
+            e.request({approvalKindEnumId: kindId, recordId: namedRecord, organizationPartyId: org, requestedByUserId: state.B.userId})
+        )
+        const namedRow = find("mantle.approval.Approval", {approvalId: named.approvalId}).one()
+        const byNamed = code(decide(state.B.userId, named.approvalId))
+        const byCaller = decide(state.A.userId, named.approvalId)
+        // a requester with no party, whom a rule names by user: self by their user
+        const loneId = prefix + "_U_LONE"
+        call("create#moqui.security.UserGroup", {userGroupId: loneId, description: "Approval engine lone"})
+        call("create#moqui.security.UserGroupPermission", {userGroupId: loneId, userPermissionId: permission, fromDate: since})
+        call("create#moqui.security.UserAccount", {
+            userId: loneId,
+            username: loneId,
+            currentPassword: "16ac58bbfa332c1c55bd98b53e60720bfa90d394",
+            passwordHashType: "SHA",
+            timeZone: ec.user.userAccount?.timeZone || "America/Chicago"
+        })
+        call("create#moqui.security.UserGroupMember", {userGroupMemberId: loneId, userId: loneId, userGroupId: loneId, fromDate: since})
+        const loneOrg = organization("LONE")
+        call("create#" + POLICY, {
+            organizationPartyId: loneOrg,
+            approvalKindEnumId: kindId,
+            fromDate: since,
+            sequenceNum: 1,
+            approverRoleEnumId: "AprUser",
+            approverUserId: loneId
+        })
+        const loneAsked = as(loneId, e => e.request({approvalKindEnumId: kindId, recordId: record(), organizationPartyId: loneOrg}))
+        const byLone = code(decide(loneId, loneAsked.approvalId))
+        // a hook's default steps: a holder of the first step's permission, then of the second's
+        const stepsKind = prefix + "_STEPS_KIND"
+        for (const userPermissionId of ["APR_ENG_SA", "APR_ENG_SB"])
+            call("create#moqui.security.UserPermission", {userPermissionId, description: "A spec default step's permission"})
+        call("create#moqui.security.UserGroupPermission", {userGroupId: state.A.userId, userPermissionId: "APR_ENG_SA", fromDate: since})
+        call("create#moqui.security.UserGroupPermission", {userGroupId: state.B.userId, userPermissionId: "APR_ENG_SB", fromDate: since})
+        call("create#moqui.basic.Enumeration", {enumId: stepsKind, enumTypeId: "ApprovalKind", description: "Engine spec steps"})
+        call("create#mantle.approval.ApprovalKind", {
+            approvalKindEnumId: stepsKind,
+            recordEntityName: "mantle.party.Party",
+            hookServiceName: "mantle.approvaltest.ApprovalTestServices.answer#ApprovalKind",
+            decidePermissionId: permission,
+            defaultRoleEnumId: "AprPermission",
+            selfApprovalAllowed: "N",
+            separateApprover: "N"
+        })
+        const stepsRecord = prefix + "_REC_STEPS"
+        call("create#mantle.party.Party", {partyId: stepsRecord, partyTypeEnumId: "PtyOrganization"})
+        const stepsAsked = as(state.REQ.userId, e =>
+            e.request({approvalKindEnumId: stepsKind, recordId: stepsRecord, organizationPartyId: org})
+        )
+        const firstWaiting = waitingSteps(stepsAsked).map(step => step.roleText + ": " + names(step))
+        const secondFirst = code(decide(state.B.userId, stepsAsked.approvalId))
+        const first = decide(state.A.userId, stepsAsked.approvalId)
+        const second = decide(state.B.userId, stepsAsked.approvalId)
+        // a decision recorded for the party a rule names (D records C's answer): C's, with D as its recorder
+        const forOrg = organization("RECFOR")
+        for (const name of ["REQ", "B", "C"])
+            call("create#mantle.party.PartyRelationship", {
+                relationshipTypeEnumId: "PrtAgent",
+                fromPartyId: state[name].partyId,
+                toPartyId: forOrg,
+                toRoleTypeId: "OrgInternal",
+                fromDate: since
+            })
+        rule(forOrg, {sequenceNum: 1, approverRoleEnumId: "AprParty", approverPartyId: state.C.partyId})
+        const forAsked = ask(forOrg, record())
+        const recordFor = (partyId, approvalId) =>
+            as(state.D.userId, e => e.decide({approvalId, decision: "approve", decidedForPartyId: partyId}, {recordFor: true}))
+        const notNamed = code(recordFor(state.B.partyId, forAsked.approvalId))
+        // the requester does not record the answer to their own request
+        const byRequester = code(
+            as(state.REQ.userId, e =>
+                e.decide({approvalId: forAsked.approvalId, decision: "approve", decidedForPartyId: state.C.partyId}, {recordFor: true})
+            )
+        )
+        const recorded = recordFor(state.C.partyId, forAsked.approvalId)
+        const row = find(DECISION, {approvalId: forAsked.approvalId}).one()
+        return {
+            unknown: code(unknown),
+            namedRequester: [namedRow.requestedByUserId, namedRow.requestedByPartyId],
+            byNamed,
+            byCaller: [code(byCaller), byCaller.statusId],
+            byLone,
+            firstWaiting,
+            secondFirst,
+            steps: [first.statusId, second.statusId],
+            notNamed,
+            byRequester,
+            recorded: [code(recorded), recorded.statusId],
+            row: [row.decidedByPartyId, row.decidedByUserId || null, row.recordedByUserId]
+        }
+    },
+    then(out) {
+        out.unknown == "REQUESTER_INVALID"
+        out.namedRequester == [state.B.userId, state.B.partyId]
+        out.byNamed == "SELF_APPROVAL"
+        out.byCaller == ["", "ApvApproved"]
+        out.byLone == "SELF_APPROVAL"
+        out.firstWaiting.length == 1 && out.firstWaiting[0].startsWith("First reviewer") && out.firstWaiting[0].includes("Eng A")
+        out.secondFirst == "NOT_APPROVER"
+        out.steps == ["ApvPending", "ApvApproved"]
+        out.notNamed == "NOT_APPROVER"
+        out.byRequester == "SELF_APPROVAL"
+        out.recorded == ["", "ApvApproved"]
+        out.row == [state.C.partyId, null, state.D.userId]
     }
 })
 

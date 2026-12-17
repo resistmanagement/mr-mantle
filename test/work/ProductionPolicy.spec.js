@@ -4,6 +4,8 @@
 // the policy as of its release; the issue guard admits an issue within the over-consumption tolerance of the policy the
 // run was released under and refuses one beyond it, and with no policy keeps refusing anything past the line's
 // remainder; reason codes are dated, changed and deactivated, never deleted. The users are in spec-local groups.
+// a method is released by another METHOD_APPROVE holder than who wrote its draft (WakBomRelease, WakRoutingRelease)
+const methods = () => ec.resource.script("component://mr-mantle/test/work/MethodReleaseLib.js")
 const P = "mantle.work.ProductionServices.",
     B = "mantle.product.BomServices.",
     R = "mantle.work.RoutingServices."
@@ -180,7 +182,7 @@ spec({
                 changeReason: "Spec operation"
             }).operationWorkEffortId
             const routing = call(R + "get#RoutingDetail", {workEffortId: routeId})
-            call(R + "release#RoutingDraft", {
+            methods().release(R + "release#RoutingDraft", {
                 workEffortId: routeId,
                 expectedRevision: routing.expectedRevision,
                 changeReason: "Spec"
@@ -200,7 +202,7 @@ spec({
                 changeReason: "Spec line"
             })
             const detail = call(B + "get#BomDetail", {productBomId})
-            call(B + "release#BomDraft", {productBomId, expectedRevision: detail.expectedRevision, changeReason: "Spec release"})
+            methods().release(B + "release#BomDraft", {productBomId, expectedRevision: detail.expectedRevision, changeReason: "Spec release"})
         })
         login("john.doe")
         ec.artifactExecution.disableAuthz()
@@ -540,5 +542,52 @@ feature("correct a scheduled classification and inherit it in a later partial ed
         after.history.length == 4
         after.history[0].equipmentFault == "N"
         after.history[0].productionReasonId != upcoming.productionReasonId
+    }
+})
+
+feature("a run on a routing without the BOM line's consuming operation is refused, naming the line", {
+    when() {
+        // a second released routing of the plant, with an operation of its own: not the one the BOM line is consumed at
+        const otherRoutingId = as("ppl_method", () => {
+            const route = call(R + "store#Routing", {
+                organizationPartyId: org,
+                workEffortName: "Other routing",
+                changeReason: "Spec"
+            })
+            const routeId = route.routing.workEffortId
+            call(R + "store#RoutingOperation", {
+                workEffortId: routeId,
+                workEffortName: "Pack",
+                sequenceNum: 10,
+                estimatedWorkTime: 2,
+                timeUomId: "TF_min",
+                methodBatchQuantity: 1,
+                methodQuantityUomId: "OTH_ea",
+                methodWorkCenterId: plant,
+                changeReason: "Spec operation"
+            })
+            const routing = call(R + "get#RoutingDetail", {workEffortId: routeId})
+            methods().release(R + "release#RoutingDraft", {
+                workEffortId: routeId,
+                expectedRevision: routing.expectedRevision,
+                changeReason: "Spec"
+            })
+            return routeId
+        })
+        const created = run("ppl_planner", P + "create#ProductionOrder", {
+            operationKey: key(),
+            organizationPartyId: org,
+            productId: "PPL_FIN",
+            quantity: 1,
+            facilityId: plant,
+            routingWorkEffortId: otherRoutingId
+        })
+        const bomLine = rows("mantle.product.bom.ProductBomItem", {productId: "PPL_RM"}).find(row => row.operationWorkEffortId)
+        return {created, bomLine, otherRoutingId}
+    },
+    then({created, bomLine, otherRoutingId}) {
+        created.error.includes("METHOD_INVALID")
+        // the explosion row's line id (K3: the line is a ProductBomItem, its row still answers bomItemId)
+        created.error.includes("BOM line " + bomLine.productBomItemId + "'s operation is not in routing " + otherRoutingId)
     }
 })

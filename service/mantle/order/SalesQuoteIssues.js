@@ -52,7 +52,8 @@ const textLocations = {
 const printLocation = "component://mr-mantle/template/order/SalesQuote.print.html.fancy"
 const emailLocation = "component://mr-mantle/template/order/SalesQuoteEmail.html.fancy"
 const draftStatuses = ["OrderOpen", "OrderBeingChanged"]
-const taxTypes = ["ItemSalesTax", "ItemVatTax"]
+// the tax line types (OrderItemKinds.js, the one list)
+const taxTypes = ec.resource.script("component://mr-mantle/service/mantle/order/OrderItemKinds.js").taxTypes
 const contactRelationships = ["PrtContact", "PrtEmployee", "PrtRepresentative"]
 const addressPurposes = ["PostalShippingDest", "PostalBilling", "PostalPrimary"]
 const responseTypes = {accept: "SqrAccept", decline: "SqrDecline"}
@@ -69,6 +70,16 @@ const partyName = partyId => (partyId ? lib.partyNames([partyId])[partyId] || pa
 const dayText = value => (value == null || value === "" ? "" : ec.l10n.format(new Date(ms(value)), "d MMM yyyy"))
 const moneyText = (value, currencyUomId) =>
     value == null ? "" : ec.l10n.formatCurrency(ec.l10n.roundCurrency(toDecimal(value), currencyUomId), currencyUomId)
+// The order's totals by kind (get#OrderTotals: each line rounded to the currency, as the order's grandTotal); a quote's
+// products take their discounts (Big-Reviews1 3.6)
+function totalsOf(orderId) {
+    const out = call("mantle.order.OrderServices.get#OrderTotals", {orderId})
+    return {
+        products: toDecimal(out.productTotal).add(toDecimal(out.discountTotal)),
+        shipping: toDecimal(out.shippingTotal ?? 0),
+        tax: toDecimal(out.taxTotal ?? 0)
+    }
+}
 const quantityText = value => (value == null ? "" : ec.l10n.format(toDecimal(value), "#,##0.###"))
 // a quote's and its order's status in Sales' words (StatusLabels.js)
 const statusLabels = () => ec.resource.script("component://mr-mantle/service/mantle/other/StatusLabels.js")
@@ -123,10 +134,10 @@ function contactOf(order) {
 
 // ===== issues =====
 const issuesOf = orderId => rows(ISSUE, {orderId}).sort((a, b) => (ms(b.issuedDate) ?? 0) - (ms(a.issuedDate) ?? 0))
-const responseOf = issueId => rows(RESPONSE, {issueId})[0] || null
+const responseOf = issueId => rows(RESPONSE, {salesQuoteIssueId: issueId})[0] || null
 // Whether an issue stands now: not ended, no response, the order Proposed at its revision, its validity not passed.
 function stands(issue, order, at = nowMs()) {
-    if (!issue || issue.endedDate || responseOf(issue.issueId)) return false
+    if (!issue || issue.endedDate || responseOf(issue.salesQuoteIssueId)) return false
     if (order.statusId !== "OrderProposed" || Number(issue.orderRevision) !== revisionOf(order)) return false
     const thru = ms(issue.validThruDate)
     return thru == null || thru > at
@@ -136,7 +147,7 @@ function standingIssue(order) {
 }
 // An issue's state in words: accepted or declined (its response), ended (why), superseded (a later revision), expired, current.
 function issueState(issue, order) {
-    const response = responseOf(issue.issueId)
+    const response = responseOf(issue.salesQuoteIssueId)
     if (response) return response.responseTypeEnumId === responseTypes.accept ? "accepted" : "declined"
     if (issue.endedDate) return issue.endReasonEnumId === ends.withdrawn ? "withdrawn" : "ended"
     if (Number(issue.orderRevision) !== revisionOf(order)) return "superseded"
@@ -158,7 +169,7 @@ function endIssues(order, reasonEnumId, note) {
     let ended = 0
     for (const issue of rows(ISSUE, {orderId: order.orderId}).filter(row => !row.endedDate)) {
         call("update#" + ISSUE, {
-            issueId: issue.issueId,
+            salesQuoteIssueId: issue.salesQuoteIssueId,
             endedDate: ec.user.nowTimestamp,
             endReasonEnumId: Number(issue.orderRevision) === revisionOf(order) ? reasonEnumId : ends.superseded,
             endedByUserId: ec.user.userId,
@@ -170,26 +181,9 @@ function endIssues(order, reasonEnumId, note) {
 }
 
 // ===== recipients =====
-// The current email of a party: its primary email, else any current email.
+// The current email of a party: its primary email, else any current email (get#PrimaryEmailAddress; Big-Reviews1 3.7).
 function emailOf(partyId) {
-    const mechRows = rows("mantle.party.contact.PartyContactMech", {partyId}).filter(row => lib.active(row))
-    if (!mechRows.length) return null
-    const mechs = Object.fromEntries(
-        Array.from(
-            find("mantle.party.contact.ContactMech")
-                .condition(
-                    "contactMechId",
-                    "in",
-                    mechRows.map(row => row.contactMechId)
-                )
-                .condition("contactMechTypeEnumId", "CmtEmailAddress")
-                .list()
-        ).map(mech => [mech.contactMechId, mech])
-    )
-    const ordered = mechRows
-        .filter(row => mechs[row.contactMechId])
-        .sort((a, b) => (b.contactMechPurposeId === "EmailPrimary" ? 1 : 0) - (a.contactMechPurposeId === "EmailPrimary" ? 1 : 0))
-    return text(mechs[ordered[0]?.contactMechId]?.infoString)
+    return text(call("mantle.party.ContactServices.get#PrimaryEmailAddress", {partyId, anyPurpose: true}).emailAddress)
 }
 // Who a quote may go to: the customer and its current contacts, employees and representatives, each with its current email.
 function recipientOptions(customerPartyId) {
@@ -303,7 +297,7 @@ function quoteLink(issue) {
     } catch (error) {
         ec.message.clearErrors()
         ec.logger.error(
-            "No PASS link for quote " + issue.orderId + " issue " + issue.issueId + ": " + String(error.message).split("\n")[0]
+            "No PASS link for quote " + issue.orderId + " issue " + issue.salesQuoteIssueId + ": " + String(error.message).split("\n")[0]
         )
         return null
     }
@@ -329,17 +323,11 @@ function offerOf(order) {
     const items = rows(ITEM, {orderId: order.orderId}).sort((a, b) =>
         String(a.orderItemSeqId).localeCompare(String(b.orderItemSeqId))
     )
-    const totals = {products: toDecimal(0), shipping: toDecimal(0), tax: toDecimal(0)}
+    const totals = totalsOf(order.orderId)
     const lines = []
     for (const item of items) {
         const amount = toDecimal(item.quantity ?? 1).multiply(toDecimal(item.unitAmount ?? 0))
-        if (taxTypes.includes(item.itemTypeEnumId)) {
-            totals.tax = totals.tax.add(amount)
-            continue
-        }
-        if (item.itemTypeEnumId === "ItemShipping") totals.shipping = totals.shipping.add(amount)
-        else totals.products = totals.products.add(amount)
-        if (item.parentItemSeqId) continue
+        if (taxTypes.includes(item.itemTypeEnumId) || item.parentItemSeqId) continue
         const product = item.productId ? one("mantle.product.Product", {productId: item.productId}) : null
         lines.push({
             seq: item.orderItemSeqId,
@@ -406,7 +394,7 @@ function quotePrint(p) {
 function issueDocument(p) {
     const userScope = salesAccess.scope()
     const quote = salesAccess.requireQuote(userScope, text(p.orderId))
-    const issue = one(ISSUE, {issueId: text(p.issueId) || "-"})
+    const issue = one(ISSUE, {salesQuoteIssueId: text(p.issueId) || "-"})
     if (!issue || issue.orderId !== quote.order.orderId || !issue.contentLocation)
         denied("RECORD_UNAVAILABLE", "That issue of quote " + quote.order.orderId + " is not available")
     return {
@@ -515,7 +503,7 @@ function issueOf(quote, operationKey) {
     const location = "dbresource://mantle/content/sales-quote/" + order.orderId + "/" + key + "/" + printed.fileName
     ec.resource.getLocationReference(location).putBytes(pdf)
     // the exact bytes every send of this issue attaches (#53), kept apart from the working file at the location
-    const kept = ec.resource.protectContent(pdf, issueUse(order.orderId))
+    const kept = ec.resource.script("component://mr-mantle/service/mantle/record/Evidence.js").protect(pdf, issueUse(order.orderId), quote.organizationPartyId)
     const orderContentId = call("create#" + CONTENT, {
         orderId: order.orderId,
         orderContentTypeEnumId: contentType,
@@ -542,7 +530,7 @@ function issueOf(quote, operationKey) {
         contentHash: kept.contentHash,
         operationKey: text(operationKey)
     })
-    return {issue: one(ISSUE, {issueId: created.issueId}), created: true}
+    return {issue: one(ISSUE, {salesQuoteIssueId: created.salesQuoteIssueId}), created: true}
 }
 // The protected use of a quote's issued PDF: the order it was issued for, sent to the customer.
 const issueUse = orderId => ({recordEntityName: ORDER, recordId: orderId, purpose: "quote-pdf", audience: "external"})
@@ -593,7 +581,8 @@ const ledgerStates = {
     MdsSent: "sent",
     MdsFailed: "failed",
     MdsUncertain: "uncertain",
-    MdsSuppressed: "suppressed"
+    MdsSuppressed: "suppressed",
+    MdsSending: "sending"
 }
 // One recipient by the rep's own account: a mail client draft with the PDF attached, sent through send#EmailDraft and filed on the
 // order, recorded as an OrderEmailMessage of the issue's PDF.
@@ -636,7 +625,7 @@ function sendOwn(quote, issue, recipient, account, subject, note) {
 // queued again; the attempt runs once this transaction commits (attempt#QuoteDeliveries).
 function sendLedger(quote, issue, recipient, emailTemplateId, subject, note) {
     const queued = call("mantle.party.MessageServices.queue#Delivery", {
-        eventKey: eventOf("quote", issue.issueId),
+        eventKey: eventOf("quote", issue.salesQuoteIssueId),
         sourceEnumId: sources.quote,
         recipientPartyId: recipient.partyId,
         templateKey: emailTemplateId,
@@ -708,7 +697,7 @@ function sendQuote(p) {
     const standing = standingIssue(order)
     const sentTo = new Map()
     if (standing) {
-        for (const row of deliveriesOf(standing.issueId).filter(row => row.eventKey === eventOf("quote", standing.issueId)))
+        for (const row of deliveriesOf(standing.salesQuoteIssueId).filter(row => row.eventKey === eventOf("quote", standing.salesQuoteIssueId)))
             sentTo.set(row.recipientPartyId, ledgerStates[row.stateEnumId] || "queued")
         for (const row of ownSendsOf(standing)) if (sentTo.get(row.partyId) !== "sent") sentTo.set(row.partyId, row.state)
     }
@@ -716,7 +705,7 @@ function sendQuote(p) {
         return {
             orderId: order.orderId,
             orderRevision: revisionOf(order),
-            issueId: standing?.issueId || null,
+            issueId: standing?.salesQuoteIssueId || null,
             newIssue: !standing,
             sendMode,
             ownAllowed,
@@ -752,18 +741,18 @@ function sendQuote(p) {
         ec.service
             .special()
             .name("mantle.order.SalesQuoteIssueServices.attempt#QuoteDeliveries")
-            .parameters({issueId: made.issue.issueId})
+            .parameters({issueId: made.issue.salesQuoteIssueId})
             .registerOnCommit()
     const result = {
         orderId: order.orderId,
         orderRevision: revisionOf(one(ORDER, {orderId: order.orderId})),
-        issueId: made.issue.issueId,
+        issueId: made.issue.salesQuoteIssueId,
         newIssue: made.created,
         sendMode,
         recipients: results,
         failedCount: results.filter(row => row.state === "failed").length
     }
-    lib.complete(operation, ISSUE, made.issue.issueId, result)
+    lib.complete(operation, ISSUE, made.issue.salesQuoteIssueId, result)
     return Object.assign(result, {alreadyApplied: false})
 }
 // attempt#QuoteDeliveries (after the send commits): each queued delivery of the issue's send and reminder, each in its own
@@ -776,14 +765,14 @@ function attemptDeliveries(p) {
             ec.service
                 .sync()
                 .name("mantle.party.MessageServices.attempt#Delivery")
-                .parameters({deliveryId: delivery.deliveryId})
+                .parameters({deliveryId: delivery.messageDeliveryId})
                 .disableAuthz()
                 .requireNewTransaction(true)
                 .call()
             attempted++
         } catch (error) {
             ec.logger.error(
-                "Quote delivery " + delivery.deliveryId + " was not attempted: " + String(error.message).split("\n")[0]
+                "Quote delivery " + delivery.messageDeliveryId + " was not attempted: " + String(error.message).split("\n")[0]
             )
         } finally {
             ec.message.clearErrors()
@@ -806,14 +795,14 @@ function senderOf(issue) {
 // answered, expired); else the recipient's current email, the subject and sender, the organization's text (locked) and the PDF.
 function buildMessage(p, kind) {
     const issueId = String(p.eventKey || "").replace(/^SalesQuote(Issue|Reminder):/, "")
-    const issue = one(ISSUE, {issueId})
+    const issue = one(ISSUE, {salesQuoteIssueId: issueId})
     if (!issue) return {suppress: "The quote's issue is gone"}
     const order = one(ORDER, {orderId: issue.orderId})
     const part = order ? one(PART, {orderId: issue.orderId, orderPartSeqId: issue.orderPartSeqId}) : null
     if (!order || !part) return {suppress: "The quote is gone"}
     if (!stands(issue, order))
         return {suppress: "The quote's issue no longer stands (" + L(stateTexts[issueState(issue, order)]) + ")"}
-    const delivery = one(DELIVERY, {deliveryId: p.deliveryId})
+    const delivery = one(DELIVERY, {messageDeliveryId: p.deliveryId})
     const queued = lib.json(delivery?.parametersJson, {}) || {}
     const sender = senderOf(issue)
     // P13: this recipient's own bearer link, made for this attempt
@@ -858,7 +847,7 @@ function sendReminders(p) {
     // each issue in a transaction of its own (Sales P10 review): a failing one rolls back only its own queueing
     const queueReminders = issue => {
         let count = 0
-        ec.transaction.runRequireNew(null, "Reminder of quote issue " + issue.issueId + " failed", () => {
+        ec.transaction.runRequireNew(null, "Reminder of quote issue " + issue.salesQuoteIssueId + " failed", () => {
             count = remindIssue(issue)
         })
         return count
@@ -868,13 +857,13 @@ function sendReminders(p) {
         const order = one(ORDER, {orderId: issue.orderId})
         if (!order || !stands(issue, order, now)) return -1
         const recipients = new Set(
-            rows(DELIVERY, {eventKey: eventOf("quote", issue.issueId), stateEnumId: "MdsSent"}).map(row => row.recipientPartyId)
+            rows(DELIVERY, {eventKey: eventOf("quote", issue.salesQuoteIssueId), stateEnumId: "MdsSent"}).map(row => row.recipientPartyId)
         )
         for (const row of ownSendsOf(issue)) if (row.state === "sent" && row.partyId) recipients.add(row.partyId)
         const emailTemplateId = text(policyOf(issue.organizationPartyId).reminderEmailTemplateId) || templates.reminder
         for (const recipientPartyId of recipients) {
             const out = call("mantle.party.MessageServices.queue#Delivery", {
-                eventKey: eventOf("reminder", issue.issueId),
+                eventKey: eventOf("reminder", issue.salesQuoteIssueId),
                 sourceEnumId: sources.reminder,
                 recipientPartyId,
                 templateKey: emailTemplateId,
@@ -894,10 +883,10 @@ function sendReminders(p) {
             const count = queueReminders(issue)
             if (count < 0) continue
             queued += count
-            issueIds.push(issue.issueId)
+            issueIds.push(issue.salesQuoteIssueId)
         } catch (error) {
             ec.message.clearErrors()
-            ec.logger.error("Reminder of quote issue " + issue.issueId + " failed: " + String(error.message).split("\n")[0])
+            ec.logger.error("Reminder of quote issue " + issue.salesQuoteIssueId + " failed: " + String(error.message).split("\n")[0])
         }
     }
     for (const issueId of issueIds) attemptDeliveries({issueId})
@@ -941,21 +930,21 @@ function respondTo(quote, p, actor) {
     const operation = lib.operation({operationKey: actor.operationKey}, actor.operationType, quote.organizationPartyId, request)
     if (operation.old) return lib.previous(operation)
     const order = quote.order
-    const issue = request.issueId ? one(ISSUE, {issueId: request.issueId}) : issuesOf(order.orderId)[0] || null
+    const issue = request.issueId ? one(ISSUE, {salesQuoteIssueId: request.issueId}) : issuesOf(order.orderId)[0] || null
     if (!issue || issue.orderId !== order.orderId) denied("ISSUE_UNAVAILABLE", "Quote " + order.orderId + " has no such issue")
-    const earlier = responseOf(issue.issueId)
+    const earlier = responseOf(issue.salesQuoteIssueId)
     if (earlier) {
         if (earlier.responseTypeEnumId === responseTypes[action] && action === "accept") {
             const result = resultOf(earlier, order)
-            lib.complete(operation, RESPONSE, earlier.responseId, result)
+            lib.complete(operation, RESPONSE, earlier.salesQuoteResponseId, result)
             return Object.assign(result, {alreadyApplied: true})
         }
         denied(
             "RESPONSE_EXISTS",
-            "Issue " + issue.issueId + " was " + enumText(earlier.responseTypeEnumId).toLowerCase() + " already"
+            "Issue " + issue.salesQuoteIssueId + " was " + enumText(earlier.responseTypeEnumId).toLowerCase() + " already"
         )
     }
-    if (issue.endedDate) denied("ISSUE_ENDED", "Issue " + issue.issueId + " was " + enumText(issue.endReasonEnumId).toLowerCase())
+    if (issue.endedDate) denied("ISSUE_ENDED", "Issue " + issue.salesQuoteIssueId + " was " + enumText(issue.endReasonEnumId).toLowerCase())
     if (order.statusId !== "OrderProposed")
         denied(
             "QUOTE_NOT_PROPOSED",
@@ -971,7 +960,7 @@ function respondTo(quote, p, actor) {
         denied("DATE_INVALID", "The response is between the issue and now")
     const thru = ms(issue.validThruDate)
     if (thru != null && respondedMs > thru)
-        denied("ISSUE_EXPIRED", "Issue " + issue.issueId + " expired " + dayText(issue.validThruDate))
+        denied("ISSUE_EXPIRED", "Issue " + issue.salesQuoteIssueId + " expired " + dayText(issue.validThruDate))
     if (
         actor.staff &&
         request.contactPartyId &&
@@ -994,7 +983,7 @@ function respondTo(quote, p, actor) {
                 : "Give your purchase order number to accept"
         )
     const created = call("create#" + RESPONSE, {
-        issueId: issue.issueId,
+        salesQuoteIssueId: issue.salesQuoteIssueId,
         orderId: order.orderId,
         responseTypeEnumId: responseTypes[action],
         responseSourceEnumId: actor.staff ? "SqsStaff" : "SqsPortal",
@@ -1007,7 +996,7 @@ function respondTo(quote, p, actor) {
         evidenceOrderContentId,
         reasonText: request.reason,
         operationKey: text(actor.operationKey),
-        capabilityId: actor.staff ? null : actor.capabilityId || null,
+        externalAccessCapabilityId: actor.staff ? null : actor.capabilityId || null,
         acceptorName: request.acceptorName || null,
         acceptorTitle: request.acceptorTitle || null
     })
@@ -1030,9 +1019,9 @@ function respondTo(quote, p, actor) {
         endIssues(order, ends.declined, request.reason)
     }
     const after = one(ORDER, {orderId: order.orderId})
-    call("update#" + RESPONSE, {responseId: created.responseId, resultStatusId: after.statusId})
-    const result = resultOf(one(RESPONSE, {responseId: created.responseId}), after)
-    lib.complete(operation, RESPONSE, created.responseId, result)
+    call("update#" + RESPONSE, {salesQuoteResponseId: created.salesQuoteResponseId, resultStatusId: after.statusId})
+    const result = resultOf(one(RESPONSE, {salesQuoteResponseId: created.salesQuoteResponseId}), after)
+    lib.complete(operation, RESPONSE, created.salesQuoteResponseId, result)
     return Object.assign(result, {alreadyApplied: false})
 }
 // A response's result: placed, approved or held (an acceptance; held while the order or a part is on hold), or declined.
@@ -1051,8 +1040,8 @@ function resultOf(response, order) {
                 : "placed"
     return {
         orderId: order.orderId,
-        issueId: response.issueId,
-        responseId: response.responseId,
+        issueId: response.salesQuoteIssueId,
+        responseId: response.salesQuoteResponseId,
         statusId: order.statusId,
         outcome
     }
@@ -1221,8 +1210,8 @@ function getIssues(p) {
     const nameOf = partyId => (partyId ? (names[partyId] = names[partyId] || partyName(partyId)) : "")
     const issues = issuesOf(order.orderId).map(issue => {
         const state = issueState(issue, order)
-        const response = responseOf(issue.issueId)
-        const recipients = deliveriesOf(issue.issueId)
+        const response = responseOf(issue.salesQuoteIssueId)
+        const recipients = deliveriesOf(issue.salesQuoteIssueId)
             .map(row => ({
                 partyId: row.recipientPartyId,
                 name: nameOf(row.recipientPartyId),
@@ -1242,7 +1231,7 @@ function getIssues(p) {
                 }))
             )
         return {
-            issueId: issue.issueId,
+            issueId: issue.salesQuoteIssueId,
             orderRevision: Number(issue.orderRevision),
             issuedText: lib.dateText(issue.issuedDate),
             issuedByName: userName(issue.issuedByUserId),
@@ -1258,7 +1247,7 @@ function getIssues(p) {
             failedCount: recipients.filter(row => row.state === "failed").length,
             response: response
                 ? {
-                      responseId: response.responseId,
+                      responseId: response.salesQuoteResponseId,
                       typeText: L(enumText(response.responseTypeEnumId)),
                       accepted: response.responseTypeEnumId === responseTypes.accept,
                       respondedText: lib.dateText(response.respondedDate),
@@ -1299,7 +1288,7 @@ function getIssues(p) {
         orderRevision: revisionOf(order),
         statusId: order.statusId,
         issues,
-        standingIssueId: standing?.issueId || null,
+        standingIssueId: standing?.salesQuoteIssueId || null,
         commercialRevisionOn: revisionOn,
         canPropose: canEdit && draftStatuses.includes(order.statusId),
         canSend: canEdit && !!userScope.capabilities.quoteSend && proposed && revisionOn && thru != null && thru > nowMs(),

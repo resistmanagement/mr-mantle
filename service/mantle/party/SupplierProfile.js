@@ -10,7 +10,7 @@ const facilityScope = ec.resource.script("component://mr-mantle/service/mantle/f
 const {find, one, rows, call, denied, access, ms} = lib
 
 const PROFILE = "mantle.party.supplier.SupplierProfile"
-const financeFields = ["settlementTermId", "selfBillingIndicator"]
+const financeFields = ["settlementTermId", "isSelfBilling"]
 const buyingFields = [
     "currencyUomId",
     "incotermEnumId",
@@ -44,7 +44,7 @@ function buyingSupplier(partyId, organizationPartyId) {
 function validate(values) {
     if (values.settlementTermId && !one("mantle.account.invoice.SettlementTerm", {settlementTermId: values.settlementTermId}))
         denied("TERM_INVALID", "Choose an existing payment term")
-    if (values.selfBillingIndicator && !["Y", "N"].includes(values.selfBillingIndicator))
+    if (values.isSelfBilling && !["Y", "N"].includes(values.isSelfBilling))
         denied("SELF_BILLING_INVALID", "Self-billing is Y or N")
     if (values.currencyUomId && one("moqui.basic.Uom", {uomId: values.currencyUomId})?.uomTypeEnumId !== "UT_CURRENCY_MEASURE")
         denied("PROFILE_INVALID", "Choose a currency")
@@ -115,17 +115,17 @@ function store(p, decided = false) {
         denied("PERMISSION_DENIED", "PURCHASE_APPROVE authority is required")
     const values = {}
     for (const field of financeFields.concat(buyingFields)) values[field] = currentRow ? (currentRow[field] ?? null) : null
-    if (!currentRow) values.selfBillingIndicator = selfBillingDefault
+    if (!currentRow) values.isSelfBilling = selfBillingDefault
     for (const field of financeGiven.concat(buyingGiven)) values[field] = blank(p[field]) ? null : p[field]
-    values.selfBillingIndicator = values.selfBillingIndicator || "N"
+    values.isSelfBilling = values.isSelfBilling || "N"
     for (const field of dateFields) if (values[field] != null) values[field] = iso(ms(values[field]))
     if (values.purchaseBlockFromDate == null && values.purchaseBlockThruDate == null) values.purchaseBlockReason = null
     validate(values)
     const differs = financeFields
         .concat(buyingFields)
         .some(field =>
-            field === "selfBillingIndicator"
-                ? (currentRow?.selfBillingIndicator || "N") !== values.selfBillingIndicator
+            field === "isSelfBilling"
+                ? (currentRow?.isSelfBilling || "N") !== values.isSelfBilling
                 : !same(field, currentRow?.[field], values[field])
         )
     if (currentRow && !differs) return {supplierProfileId: currentRow.supplierProfileId, changed: false}
@@ -314,23 +314,11 @@ function supplierFind(owners, roleTypeIds = ["Supplier"]) {
     if (owners) query = query.condition("ownerPartyId", "in", ["_NA_"].concat(owners))
     return query
 }
-function partyName(partyId) {
-    const organization = one("mantle.party.Organization", {partyId})
-    if (organization?.organizationName) return organization.organizationName
-    const person = one("mantle.party.Person", {partyId})
-    return (person ? [person.firstName, person.lastName].filter(Boolean).join(" ") : "") || partyId
-}
-// the party's primary email, else its first
+// a party's name, another user's personal contact by its ID (EntityLib partyName)
+const partyName = partyId => lib.partyName(partyId)
+// the party's primary email, else its newest current one (get#PrimaryEmailAddress; Big-Reviews1 3.7)
 function emailOf(partyId) {
-    const at = ms(ec.user.nowTimestamp)
-    const mechs = rows("mantle.party.contact.PartyContactMech", {partyId})
-        .filter(row => current(row, at))
-        .sort((a, b) => (b.contactMechPurposeId === "EmailPrimary") - (a.contactMechPurposeId === "EmailPrimary"))
-    for (const row of mechs) {
-        const mech = one("mantle.party.contact.ContactMech", {contactMechId: row.contactMechId})
-        if (mech?.contactMechTypeEnumId === "CmtEmailAddress") return mech.infoString || ""
-    }
-    return ""
+    return call("mantle.party.ContactServices.get#PrimaryEmailAddress", {partyId, anyPurpose: true}).emailAddress || ""
 }
 // The parties a new one may duplicate: suppliers (find#SupplierDuplicates, SUPPLIER_PROFILE_EDIT), or with customers set
 // customers and sales accounts (find#CustomerDuplicates, SALES_ACCOUNT_EDIT), by the same matches and scope.

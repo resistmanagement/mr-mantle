@@ -56,14 +56,14 @@ function publicSite(siteId, org, hostname) {
     c("create#mantle.public.PublicSite", {
         siteId,
         name: siteId,
-        state: "published",
-        registrationMode: "invitation",
+        statusId: "PsiPublished",
+        registrationModeEnumId: "PrmInvitation",
         locale: "en",
         timeZone: "UTC",
         policyRevision: 1,
         generation: 1
     })
-    c("create#mantle.public.PublicSiteParty", {siteId, partyId: ec.user.userAccount.partyId, state: "active", role: "owner", revision: 1})
+    c("create#mantle.public.PublicSiteParty", {siteId, partyId: ec.user.userAccount.partyId, statusId: "PspActive", roleEnumId: "PsroOwner", revision: 1})
     c("mantle.public.SiteServices.store#Mounts", {
         input: {
             siteId,
@@ -118,7 +118,7 @@ feature("AR issues an invoice's capability in its organization; AP, another orga
         login(other.users.ar)
         const otherRefused = rejected("create#AccessCapability", {recordType: "Invoice", recordId: invoiceId, scopes: "InvoicePay"})
         login("john.doe")
-        const row = one("mantle.party.ExternalAccessCapability", {capabilityId: issued.capabilityId})
+        const row = one("mantle.party.ExternalAccessCapability", {externalAccessCapabilityId: issued.capabilityId})
         return {issued, row, draftRefused, scopeRefused, apRefused, otherRefused, check: access("check#AccessToken", {token: issued.token})}
     },
     then({issued, row, draftRefused, scopeRefused, apRefused, otherRefused, check}) {
@@ -168,6 +168,68 @@ feature("AP issues a purchase order's bill link for its supplier, listed and rev
     }
 })
 
+// Big-Reviews1 6.10: with no record, find#AccessCapabilities lists the links in effect the user may end: their own, or with all
+// every one whose issuing permission they hold in its organization (revoke's rule), another user's too; another organization's
+// link and a kind they may not issue are left out, and a revoked link is not listed
+feature("the links a user may end: their own, and with all every one of the kinds and organizations they may issue; a revoked one is gone", {
+    when() {
+        const c = settlement().call
+        c("create#mantle.order.OrderHeader", {orderId: "ACCT_PORTAL_PO2", statusId: "OrderApproved", currencyUomId: "USD"})
+        c("create#mantle.order.OrderPart", {
+            orderId: "ACCT_PORTAL_PO2",
+            orderPartSeqId: "01",
+            vendorPartyId: "ACCT_PORTAL_SUPPLIER",
+            customerPartyId: f.org
+        })
+        login(f.users.ap)
+        const bill = access("create#AccessCapability", {recordType: "Order", recordId: "ACCT_PORTAL_PO2", scopes: "BillUpload"})
+        login(f.users.ar)
+        const pay = access("create#AccessCapability", {recordType: "Invoice", recordId: invoice("30"), scopes: "InvoicePay"})
+        // another organization's pay link, made by its own receivables clerk
+        login(other.users.ar)
+        const foreign = access("create#AccessCapability", {
+            recordType: "Invoice",
+            recordId: settlement().invoice(other, "20"),
+            scopes: "InvoicePay"
+        })
+        login(f.users.ap)
+        const apOwn = access("find#AccessCapabilities", {}).capabilityList
+        const apAll = access("find#AccessCapabilities", {all: true}).capabilityList
+        const halfNamed = rejected("find#AccessCapabilities", {recordType: "Order"})
+        // a receivables editor of the organization who made none of them
+        login(f.users.edit)
+        const editOwn = access("find#AccessCapabilities", {}).capabilityList
+        const editAll = access("find#AccessCapabilities", {all: true})
+        login(f.users.ar)
+        const arOwn = access("find#AccessCapabilities", {}).capabilityList
+        access("revoke#AccessCapability", {capabilityId: pay.capabilityId})
+        const arAfter = access("find#AccessCapabilities", {}).capabilityList
+        login(f.users.edit)
+        const editAfter = access("find#AccessCapabilities", {all: true}).capabilityList
+        const ids = list => list.map(row => row.capabilityId)
+        return {bill, pay, foreign, apOwn, apAll, halfNamed, editOwn, editAll, arOwn, arAfter, editAfter, ids}
+    },
+    then({bill, pay, foreign, apOwn, apAll, halfNamed, editOwn, editAll, arOwn, arAfter, editAfter, ids}) {
+        ids(apOwn).includes(bill.capabilityId)
+        apOwn.every(row => row.createdByUserId === f.users.ap && row.token === undefined && row.active)
+        apOwn.find(row => row.capabilityId === bill.capabilityId).recordId == "ACCT_PORTAL_PO2"
+        apOwn.find(row => row.capabilityId === bill.capabilityId).scopes == "BillUpload"
+        ids(apAll).includes(bill.capabilityId)
+        !ids(apAll).includes(pay.capabilityId)
+        halfNamed.includes("RECORD_REQUIRED")
+        editOwn.length == 0
+        ids(editAll.capabilityList).includes(pay.capabilityId)
+        editAll.capabilityList.find(row => row.capabilityId === pay.capabilityId).createdByUserId == f.users.ar
+        !ids(editAll.capabilityList).includes(foreign.capabilityId)
+        !ids(editAll.capabilityList).includes(bill.capabilityId)
+        editAll.truncated == false
+        ids(arOwn).includes(pay.capabilityId)
+        !ids(arOwn).includes(bill.capabilityId)
+        !ids(arAfter).includes(pay.capabilityId)
+        !ids(editAfter).includes(pay.capabilityId)
+    }
+})
+
 feature("a pay link shows only its invoice's public fields; another invoice, another organization's site, a revoked or an expired token say unavailable", {
     when() {
         const invoiceId = invoice("80"),
@@ -183,7 +245,7 @@ feature("a pay link shows only its invoice's public fields; another invoice, ano
         const forged = portal("get#Invoice", {siteId: site, token: "x".repeat(48)})
         login("john.doe")
         ec.artifactExecution.disableAuthz()
-        settlement().call("update#mantle.party.ExternalAccessCapability", {capabilityId: expiring.capabilityId, thruDate: new Date(Date.now() - 1000)})
+        settlement().call("update#mantle.party.ExternalAccessCapability", {externalAccessCapabilityId: expiring.capabilityId, thruDate: new Date(Date.now() - 1000)})
         login(f.users.ar)
         access("revoke#AccessCapability", {capabilityId: issued.capabilityId})
         logout()
@@ -315,7 +377,7 @@ feature("an invited contact redeems into a contact of the customer, with no user
         c("create#moqui.security.public.VerifiedAddress", {
             userId: "ACCT_PORTAL_PAYER",
             emailAddress: "payer@customer.example",
-            verifiedAt: ec.user.nowTimestamp
+            verifiedDate: ec.user.nowTimestamp
         })
         login("acct.portal.payer")
         const before = portal("find#Invoices", {siteId: site})
@@ -362,6 +424,8 @@ feature("send#Invoice carries the pay link of the organization's Billing site", 
             toAddresses: "payer@customer.example",
             lastUpdatedStamp: draft.lastUpdatedStamp
         })
+        // the invoice mail is attempted after the commit, in the worker pool (as AccountingDelivery's drained())
+        assert(ec.factory.waitWorkerPoolEmpty(50), "Invoice mail worker pool did not drain")
         login("john.doe")
         ec.artifactExecution.disableAuthz()
         const links = settlement().lib.rows("mantle.party.ExternalAccessCapability", {recordId: draft.invoiceId})
@@ -394,7 +458,7 @@ feature("Billing and Supplier mounts take an internal organization from an opera
         c("mantle.public.SiteServices.store#Mounts", {
             input: {siteId: site, expectedRevision: revision(), mounts: [{app: "forum", pathPrefix: "/forum"}, {app: "account", pathPrefix: "/account"}]}
         })
-        const kept = settlement().lib.rows("mantle.public.PublicSiteApp", {siteId: site}).map(row => row.app + ":" + (row.targetId || ""))
+        const kept = settlement().lib.rows("mantle.public.PublicSiteApp", {siteId: site}).map(row => row.appCode + ":" + (row.targetId || ""))
         payThrough("ACCT_PORTAL_HOSTED")
         const ready = c("mantle.public.SiteServices.check#Readiness", {input: {siteId: site}}).result.checks
         payThrough(null)
@@ -647,7 +711,7 @@ feature("a new pay link ends the invoice's earlier ones, an expiry is capped at 
         const revoked = access("revoke#AccessCapability", {capabilityId: far.capabilityId})
         login("john.doe")
         ec.artifactExecution.disableAuthz()
-        const row = id => one("mantle.party.ExternalAccessCapability", {capabilityId: id})
+        const row = id => one("mantle.party.ExternalAccessCapability", {externalAccessCapabilityId: id})
         return {first: row(first.capabilityId), second: row(second.capabilityId), far: row(far.capabilityId), revoked}
     },
     then({first, second, far, revoked}) {
@@ -741,7 +805,7 @@ feature("a contact's shared pay link never ends the organization's emailed link;
         const revoked = id => {
             login("john.doe")
             ec.artifactExecution.disableAuthz()
-            return one("mantle.party.ExternalAccessCapability", {capabilityId: id}).revokedDate != null
+            return one("mantle.party.ExternalAccessCapability", {externalAccessCapabilityId: id}).revokedDate != null
         }
         const emailedAfterShares = revoked(emailed.capabilityId)
         login(f.users.ar)

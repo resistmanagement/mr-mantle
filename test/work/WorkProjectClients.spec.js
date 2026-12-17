@@ -358,13 +358,13 @@ feature("the estimate sent for approval is emailed to the client approver with t
         return { sent, toOrg, emails }
     },
     then({ sent, toOrg, emails }) {
-        sent.workEffortApprovalId != null
+        sent.approvalId != null
         sent.emailedAddressList == ["cl.cleo@example.com"]
         emails.length == 1
         emails[0].to == "cl.cleo@example.com"
         emails[0].subject.includes("Estimate of Client project CLP1")
         emails[0].body.includes("Our estimate, for your approval")
-        toOrg.workEffortApprovalId != null
+        toOrg.approvalId != null
         toOrg.emailedAddressList == []
     },
 })
@@ -402,5 +402,23 @@ feature("review threads: a client who views a shared repository reads no review 
         comments == 1
         status == "CeSent"
         path == "a.txt"
+    },
+})
+
+feature("a forum post is never a client's record, though its event is RecPublic and addressed to the client (Data-Model-Review #32)", {
+    when() {
+        // a forum post's event is RecPublic, read as the forum's access allows; beside it the same message with no ForumPostState
+        const forumPost = message("EX_JOHN_DOE", parties.Cleo, "Message", "A forum post to Cleo", [WORK, "CLP1-1"], "RecPublic")
+        call("create#mantle.forum.ForumTopic", { rootCommEventId: forumPost, kindCode: "category", revision: 1, nextOrdinal: 2 })
+        call("create#mantle.forum.ForumPostState", { communicationEventId: forumPost, rootCommEventId: forumPost, ordinal: 1, revision: 1,
+            statusId: "FpsApproved" })
+        const plain = message("EX_JOHN_DOE", parties.Cleo, "Message", "A message to Cleo", [WORK, "CLP1-1"], "RecPublic")
+        const visible = as("cl.cleo", () => call(`${COMM}.get#ClientRecordVisibility`, { communicationEventIds: [forumPost, plain] }))
+            .visibleCommunicationEventIds
+        return { forumPost: visible.includes(forumPost), plain: visible.includes(plain) }
+    },
+    then({ forumPost, plain }) {
+        forumPost == false
+        plain == true
     },
 })

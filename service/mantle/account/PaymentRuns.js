@@ -25,6 +25,8 @@ const obligationKinds = ids =>
         ? ec.resource.script("component://mr-mantle/service/mantle/humanres/PayrollObligations.js").obligationKinds(ids)
         : {}
 const payrollOrigin = () => ec.resource.script("component://mr-mantle/service/mantle/account/PayrollOrigin.js")
+// the run's approval on the one approval model (AakPaymentRun): its decision, its approved total and its void
+const approvals = () => ec.resource.script("component://mr-mantle/service/mantle/account/InvoiceApprovals.js")
 
 // ---- Scope and values
 
@@ -33,7 +35,7 @@ const dayText = value => (value == null || value === "" ? null : lib.policy.cale
 const startOf = (day, organizationPartyId) => lib.policy.dayStartOf(day, organizationPartyId)
 const today = organizationPartyId => lib.policy.todayOf(organizationPartyId)
 function readable() {
-    if (!["PAYABLE_VIEW", "PAYMENT_VIEW", "ACCOUNTING_VIEW", "ACCOUNTING_ADMIN"].some(has) && !lib.access.systemAdmin())
+    if (!["PAYABLE_VIEW", "PAYMENT_VIEW", "ACCOUNTING_VIEW", "ACCOUNTING_ADMIN"].some(has))
         denied("PERMISSION_DENIED", "Payables or payment view authority is required")
 }
 // A run of an organization the user works in, with the permission given (none: a read); locked when asked. The
@@ -87,7 +89,7 @@ function currentBank(item) {
 }
 const items = (paymentRunId, conditions = {}) =>
     Array.from(find(RI, Object.assign({paymentRunId}, conditions)).orderBy("paymentRunItemSeqId").list())
-const selectedItems = paymentRunId => items(paymentRunId, {selectedIndicator: "Y"})
+const selectedItems = paymentRunId => items(paymentRunId, {isSelected: "Y"})
 // What approval freezes: the bank, pay date and instrument, and each selected bill's amounts and supplier account.
 function version(run) {
     return lib.hash({
@@ -105,16 +107,11 @@ function version(run) {
     })
 }
 const total = list => list.reduce((sum, row) => sum.add(row.paymentAmount || 0), toDecimal(0))
-// An approved run whose selection changes goes back to proposed, its approval voided with the reason.
+// An approved run whose selection changes goes back to proposed, its approval voided with the reason (ApvVoided).
 function voidApproval(run, reason) {
     if (run.statusId !== "PrunApproved") return false
-    call("update#" + R, {
-        paymentRunId: run.paymentRunId,
-        statusId: "PrunDraft",
-        approvalVoidedDate: ec.user.nowTimestamp,
-        approvalVoidReason: reason,
-        statusId_changeReason: reason
-    })
+    call("update#" + R, {paymentRunId: run.paymentRunId, statusId: "PrunDraft", statusId_changeReason: reason})
+    approvals().runChanged(run, reason)
     return true
 }
 function editable(run) {
@@ -147,21 +144,14 @@ function create(p) {
         createdByUserId: ec.user.userId,
         createdDate: ec.user.nowTimestamp
     })
+    approvals().contribute(R, made.paymentRunId, {creator: true})
     return Object.assign({paymentRunId: made.paymentRunId}, select({paymentRunId: made.paymentRunId}))
 }
 // The organization's approved bills open in the run's currency that are due through its date, or whose discount is open
 // on the pay date; each is selected or left out with its reason. A bill the user left out stays left out.
-// A user who changed the run's selection (changedByUserIds): none of them approves it (SEC-BOS-126).
-const changersOf = run =>
-    String(run.changedByUserIds || "")
-        .split(",")
-        .map(id => id.trim())
-        .filter(Boolean)
+// A user who changed the run's selection is its contributor (ApprovalContributor): none of them approves it (SEC-BOS-126).
 function recordChange(run) {
-    const userId = ec.user.userId
-    const changers = changersOf(run)
-    if (userId && !changers.includes(userId))
-        call("update#" + R, {paymentRunId: run.paymentRunId, changedByUserIds: changers.concat([userId]).join(",")})
+    approvals().contribute(R, run.paymentRunId)
 }
 function select(p) {
     const run = runScope(p, "PAYABLE_EDIT", true)
@@ -272,7 +262,7 @@ function select(p) {
             unpaidAmount: unpaid,
             discountAmount: discount,
             paymentAmount,
-            selectedIndicator: excludeReasonEnumId ? "N" : "Y",
+            isSelected: excludeReasonEnumId ? "N" : "Y",
             excludeReasonEnumId,
             excludeComment
         })
@@ -287,7 +277,7 @@ function otherRunHolds(paymentRunId, ids, paymentsOnly = false) {
     if (!ids.length) return holds
     if (!paymentsOnly)
         for (const row of Array.from(
-            find(RI, {selectedIndicator: "Y"})
+            find(RI, {isSelected: "Y"})
                 .condition("invoiceId", "in", ids)
                 .condition("paymentRunId", "not-equals", paymentRunId)
                 .condition("paymentId", "is-null", null)
@@ -314,7 +304,7 @@ function storeItem(p) {
     editable(run)
     const item = one(RI, {paymentRunId: run.paymentRunId, paymentRunItemSeqId: p.paymentRunItemSeqId})
     if (!item) denied("RUN_ITEM_UNAVAILABLE", "The bill is not in this run")
-    const include = p.selectedIndicator === "Y"
+    const include = p.isSelected === "Y"
     if (include) {
         if (["PrxHeld", "PrxInOtherRun", "PrxNoBankAccount"].includes(item.excludeReasonEnumId))
             denied("RUN_ITEM_EXCLUDED", "This bill cannot be paid in the run: refresh the selection")
@@ -323,16 +313,16 @@ function storeItem(p) {
         const held = otherRunHolds(run.paymentRunId, [item.invoiceId])[item.invoiceId]
         if (held) denied("RUN_ITEM_IN_OTHER_RUN", "Bill " + item.invoiceId + " is held by another run: " + held)
     }
-    if ((item.selectedIndicator === "Y") === include) return {changed: false}
+    if ((item.isSelected === "Y") === include) return {changed: false}
     voidApproval(run, "The selection changed")
     recordChange(one(R, {paymentRunId: run.paymentRunId}))
     call("update#" + RI, {
         paymentRunId: item.paymentRunId,
         paymentRunItemSeqId: item.paymentRunItemSeqId,
-        selectedIndicator: include ? "Y" : "N",
+        isSelected: include ? "Y" : "N",
         excludeReasonEnumId: include ? null : "PrxUser",
         excludeComment: include ? null : p.excludeComment || null,
-        selectedIndicator_changeReason: p.excludeComment || null
+        isSelected_changeReason: p.excludeComment || null
     })
     return {changed: true}
 }
@@ -367,8 +357,9 @@ function approve(p) {
     const selected = selectedItems(run.paymentRunId)
     if (!selected.length) denied("RUN_EMPTY", "Select at least one bill")
     for (const item of selected) lib.requireNotHeld(item.invoiceId)
-    const changed = changersOf(run).includes(ec.user.userId)
-    const selfApproved = run.createdByUserId === ec.user.userId || changed
+    const contribution = approvals().contributionOf(R, run.paymentRunId)
+    const changed = contribution === "changer"
+    const selfApproved = run.createdByUserId === ec.user.userId || !!contribution
     if (selfApproved && lib.policy.preference(run.organizationPartyId).allowAccountingSelfApproval !== "Y")
         denied(
             "SELF_APPROVAL_DENIED",
@@ -377,17 +368,11 @@ function approve(p) {
                 : "Another finance approver must approve this payment run"
         )
     const approvedTotal = total(selected)
-    call("update#" + R, {
-        paymentRunId: run.paymentRunId,
-        statusId: "PrunApproved",
-        approvedByUserId: ec.user.userId,
-        approvedDate: ec.user.nowTimestamp,
-        approvedTotal,
-        approvedVersion: version(run),
-        isSelfApproved: selfApproved ? "Y" : "N",
-        approvalVoidedDate: null,
-        approvalVoidReason: null
-    })
+    // the user's decision of the run at its selection's version (the engine's revision of it), with its total; the run is
+    // approved once every step its organization's rules ask is (a quorum, a second step), and waits for them till then
+    const decided = approvals().approveRun(run, approvedTotal)
+    if (!decided.complete) return {statusId: run.statusId, approvedTotal, isSelfApproved: selfApproved ? "Y" : "N", waiting: true}
+    call("update#" + R, {paymentRunId: run.paymentRunId, statusId: "PrunApproved"})
     ec.resource.script("component://mr-mantle/service/mantle/account/Payables.js").execute("clearNotices", {
         topic: "PaymentRunApproval",
         recordEntityName: R,
@@ -529,12 +514,12 @@ function claim(p) {
     if (run.executeOperationKey === p.operationKey && run.statusId === "PrunApproved") return {}
     if (run.statusId !== "PrunApproved" || run.executeOperationKey) denied("RUN_NOT_APPROVED", "Only an approved run is executed")
     if (p.lastUpdatedStamp != null && p.lastUpdatedStamp !== "") lib.policy.revision(run, p.lastUpdatedStamp)
-    if (version(run) !== run.approvedVersion) denied("RUN_CHANGED", "The run changed after its approval; approve it again")
+    if (!approvals().runHolds(run)) denied("RUN_CHANGED", "The run changed after its approval; approve it again")
     call("update#" + R, {paymentRunId: run.paymentRunId, executeOperationKey: p.operationKey})
     return {}
 }
 function result(run) {
-    const list = items(run.paymentRunId, {selectedIndicator: "Y"})
+    const list = items(run.paymentRunId, {isSelected: "Y"})
     const count = enumId => list.filter(row => row.resultEnumId === enumId).length
     return {
         statusId: run.statusId,
@@ -808,7 +793,7 @@ function runFile(p) {
 // executed runs on the run's bank account, each at its entry's amount, are returned (one file may cover several runs); an
 // entry naming any other payment is skipped. The import runs as the user, with check#BankAccess; it needs bank
 // reconciliation or payment run approval authority (treasury's or payroll's).
-const returnImporter = () => has("BANK_RECONCILE") || has("PAYMENT_RUN_APPROVE") || lib.access.systemAdmin()
+const returnImporter = () => has("BANK_RECONCILE") || has("PAYMENT_RUN_APPROVE")
 function importReturn(p) {
     const run = runScope(p, "PAYMENT_EDIT")
     if (run.paymentInstrumentEnumId !== "PiAch" || !run.executeOperationKey)
@@ -921,8 +906,8 @@ function getRun(p) {
         ).map(row => [row.enumId, row.description])
     )
     const statusText = id => (id ? one("moqui.basic.StatusItem", {statusId: id})?.description || id : "")
-    const selected = all.filter(row => row.selectedIndicator === "Y")
-    const maskedSelected = folded.masked.filter(row => row.selectedIndicator === "Y")
+    const selected = all.filter(row => row.isSelected === "Y")
+    const maskedSelected = folded.masked.filter(row => row.isSelected === "Y")
     const fileRow =
         run.paymentMethodFileId && one("mantle.account.method.PaymentMethodFile", {paymentMethodFileId: run.paymentMethodFileId})
     const executing = !!run.executeOperationKey
@@ -936,8 +921,9 @@ function getRun(p) {
         canImportReturn: has("PAYMENT_EDIT") && returnImporter() && executing && run.paymentInstrumentEnumId === "PiAch",
         canCancel: has("PAYABLE_EDIT") && openRunStatuses.includes(run.statusId) && !executing
     }
+    const approval = approvals().runApproval(run)
     return {
-        run: Object.assign(lib.display(run), {
+        run: Object.assign(lib.display(Object.assign(lib.map(run), approval)), {
             statusText: statusText(run.statusId),
             instrumentText: enumText[run.paymentInstrumentEnumId] || run.paymentInstrumentEnumId,
             bankText: methods[run.paymentMethodId] || run.paymentMethodId,
@@ -958,8 +944,9 @@ function getRun(p) {
             executeOperationKey: capabilities.canResume ? run.executeOperationKey : null,
             fileTypeText: fileRow ? one("moqui.basic.Enumeration", {enumId: fileRow.fileTypeEnumId})?.description : null,
             fileEntryCount: fileRow?.entryCount ?? null,
-            approvedByName: run.approvedByUserId
-                ? one("moqui.security.UserAccount", {userId: run.approvedByUserId})?.userFullName || run.approvedByUserId
+            approvedByName: approval.approvedByUserId
+                ? one("moqui.security.UserAccount", {userId: approval.approvedByUserId})?.userFullName ||
+                  approval.approvedByUserId
                 : null,
             version: String(lib.ms(run.lastUpdatedStamp))
         }),
@@ -1021,4 +1008,112 @@ function run(op, parameters) {
     ec.context.putAll(out)
     return out
 }
-;({execute: run})
+// A person's change of a payment's methods (set#OrderBillingShippingInfo, update#Payment; mr-moqui plans/Big-Reviews1.md
+// 2.1): only while the payment is proposed, promised or authorized (PAYMENT_NOT_EDITABLE); the paying method and the
+// financial account of a payer (payers), the receiving method the payee's, and an outgoing payment's the payee's current
+// bank account (supplierBank), since a bank file credits it (NachaServices); else PAYMENT_METHOD_UNAVAILABLE. payment is the
+// payment changed (null for one to be made); changes holds the methods given.
+const methodStatuses = ["PmntProposed", "PmntPromised", "PmntAuthorized"]
+function requireMethods({payment, payers, payee, outgoing}, changes) {
+    const changed = name => changes[name] != null && String(changes[name]) !== String(payment?.[name] ?? "")
+    const names = ["paymentMethodId", "toPaymentMethodId", "finAccountId"].filter(changed)
+    if (!names.length) return
+    if (payment && !methodStatuses.includes(payment.statusId))
+        denied("PAYMENT_NOT_EDITABLE", "Payment " + payment.paymentId + " is " + payment.statusId + "; its methods stay")
+    const unavailable = (what, id) => denied("PAYMENT_METHOD_UNAVAILABLE", what + " " + id + " is not available for this payment")
+    const owner = (entity, key) => one(entity, key)?.ownerPartyId
+    const given = name => (changes[name] === "" ? null : String(changes[name]))
+    if (
+        changed("paymentMethodId") &&
+        given("paymentMethodId") &&
+        !payers.has(owner(M, {paymentMethodId: given("paymentMethodId")}))
+    )
+        unavailable("Payment method", given("paymentMethodId"))
+    if (
+        changed("finAccountId") &&
+        given("finAccountId") &&
+        !payers.has(owner("mantle.account.financial.FinancialAccount", {finAccountId: given("finAccountId")}))
+    )
+        unavailable("Financial account", given("finAccountId"))
+    if (changed("toPaymentMethodId") && given("toPaymentMethodId")) {
+        const id = given("toPaymentMethodId")
+        if (!payee || owner(M, {paymentMethodId: id}) !== payee) unavailable("Payment method", id)
+        if (outgoing && supplierBank(payee)?.paymentMethodId !== id) unavailable("Payment method", id)
+    }
+}
+// update#Payment's check for a person's call (Order Detail's and Edit Payment's Update, REST): the payment keeps its from
+// and to party (PAYMENT_PARTY_FIXED) and its status, which change#PaymentState changes (STATUS_FLOW); its amount changes
+// only while it is proposed or promised, as PaymentLifecycle edits it (PAYMENT_NOT_EDITABLE); its methods are checked
+// against its stored parties (requireMethods). A system administrator keeps the legacy update of its parties, status and
+// amount.
+function requirePersonUpdate(payment, p) {
+    if (!payment) return
+    const changed = name => p[name] != null && String(p[name]) !== String(payment[name] ?? "")
+    // a system administrator keeps Mantle's legacy update of a payment's parties, status and amount (the ported flows, REST);
+    // its methods are checked for anyone
+    const admin = ec.resource.script("component://mr-mantle/service/mantle/product/ProductAccess.js").systemAdmin()
+    for (const name of admin ? [] : ["fromPartyId", "toPartyId"])
+        if (changed(name))
+            denied("PAYMENT_PARTY_FIXED", "Payment " + payment.paymentId + "'s " + name + " is not changed by an update")
+    if (!admin && changed("statusId"))
+        denied("STATUS_FLOW", "Payment " + payment.paymentId + "'s status changes through change#PaymentState, not an update")
+    if (
+        !admin &&
+        p.amount != null &&
+        String(p.amount) !== "" &&
+        (payment.amount == null || !toDecimal(p.amount).eq(toDecimal(payment.amount))) &&
+        !["PmntProposed", "PmntPromised"].includes(payment.statusId)
+    )
+        denied("PAYMENT_NOT_EDITABLE", "Payment " + payment.paymentId + " is " + payment.statusId + "; its amount stays")
+    const internal = partyId => !!partyId && !!one("mantle.party.PartyRole", {partyId, roleTypeId: "OrgInternal"})
+    requireMethods(
+        {
+            payment,
+            payers: new Set([payment.fromPartyId].filter(Boolean)),
+            payee: payment.toPartyId,
+            outgoing: internal(payment.fromPartyId) && !internal(payment.toPartyId)
+        },
+        p
+    )
+}
+// The payment rule of a person's call that makes a payment (create#Payment, create#InvoicePayment, create#RefundPayment,
+// add#OrderPartPayment, create#TransPayment's methods; Marble's createPayment, recordPayment and createRefundPayment, REST):
+// - money that leaves one of the organizations (from an internal organization to another party, one of the organizations
+//   included) starts proposed or promised (STATUS_FLOW), and the user works for the paying organization
+//   (ORGANIZATION_DENIED); a payment received from a party that is not internal may be recorded at any status;
+// - the methods are checked as an update's against the payers (p.payers, else the from party) and the payee
+//   (requireMethods: the paying method and financial account of a payer, the receiving method of the payee, and a payment
+//   to a party that is not internal the payee's current bank account, so a person's refund names no card;
+//   PAYMENT_METHOD_UNAVAILABLE).
+// Such a payment moves on by the reviewed services, not by an update: a payment draft by change#PaymentState, a bill by a
+// payment run or preview#Settlement and apply#Settlement, a refund by preview#PaymentRefund and refund#ReviewedPayment.
+// A system administrator keeps the legacy status and any organization (ACCOUNTING_ALL_ORGANIZATIONS any organization);
+// the methods are checked for anyone. p: fromPartyId, toPartyId, statusId (none for the methods alone), the methods, and
+// received: a payment recorded on the payee's side (a deposit's bank line, create#TransPayment), whose payer's staff the
+// user need not be.
+function requirePersonPayment(p) {
+    const internal = partyId => !!partyId && !!one("mantle.party.PartyRole", {partyId, roleTypeId: "OrgInternal"})
+    const fromInternal = internal(p.fromPartyId)
+    const leaves = fromInternal && p.fromPartyId !== p.toPartyId
+    const admin = ec.resource.script("component://mr-mantle/service/mantle/product/ProductAccess.js").systemAdmin()
+    if (!admin && leaves && p.statusId && !["PmntProposed", "PmntPromised"].includes(p.statusId))
+        denied("STATUS_FLOW", "A payment from the organization starts proposed or promised, not " + p.statusId)
+    if (!admin && fromInternal && !p.received && !has("ACCOUNTING_ALL_ORGANIZATIONS")) {
+        const partyId = ec.user.userAccount?.partyId
+        const orgIds = partyId
+            ? Array.from(call("mantle.party.PartyServices.get#PartyOrganizationInfo", {partyId}).userOrgIds || [])
+            : []
+        if (!orgIds.includes(p.fromPartyId))
+            denied("ORGANIZATION_DENIED", "The payment is from an organization you do not work for")
+    }
+    requireMethods(
+        {
+            payment: null,
+            payers: new Set((p.payers || [p.fromPartyId]).filter(Boolean)),
+            payee: p.toPartyId,
+            outgoing: fromInternal && !internal(p.toPartyId)
+        },
+        p
+    )
+}
+;({execute: run, version, supplierBank, requireMethods, requirePersonUpdate, requirePersonPayment})

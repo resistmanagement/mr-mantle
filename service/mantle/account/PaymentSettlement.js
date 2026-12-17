@@ -491,12 +491,12 @@ function preview(p) {
     })
     // The key that confirms this preview once; a retry with it answers the first result.
     const operationKey = "settle-" + stored.previewId
-    call("update#mantle.account.payment.PaymentReview", {previewId: stored.previewId, operationKey})
+    call("update#mantle.account.payment.PaymentReview", {paymentReviewId: stored.previewId, operationKey})
     return Object.assign({}, n.payload, {
         previewId: stored.previewId,
         inputFingerprint,
         operationKey,
-        expiresDate: stored.expiresDate,
+        expireDate: stored.expireDate,
         status: "review"
     })
 }
@@ -617,12 +617,16 @@ function createAdjustment(row, plan, request) {
         promptDiscount: !!row.promptDiscount
     })
     if (!row.promptDiscount) {
-        // made by an approver of invoices, the write-off is approved by them; made under the tolerance, by no one, so the
-        // tolerance counts it (SEC-BOS-127)
+        // made by an approver of invoices, the write-off is approved by them, who made it (self-approved): SEC-BOS-127 makes the
+        // maker's approval the decision (the settlement checked INVOICE_APPROVE), so it is recorded whatever the organization's
+        // rules would route (a settlement applies its write-off in the same confirm, and waits for no one); made under the
+        // tolerance, by no one, so the tolerance counts it
         const organizations = ec.resource.script("component://mr-mantle/service/mantle/account/InvoiceOrganizations.js")
         const key = {invoiceId: made.invoiceId, organizationPartyId: request.organizationPartyId, direction: request.direction}
         if (lib.has("INVOICE_APPROVE"))
-            organizations.set({...key, approvedByUserId: ec.user.userId || null, approvedDate: ec.user.nowTimestamp})
+            ec.resource
+                .script("component://mr-mantle/service/mantle/account/InvoiceApprovals.js")
+                .approveBook(key, true, "AdsPerson", true)
         if (receivable)
             call("update#" + I, {invoiceId: made.invoiceId, statusId: "InvoiceFinalized", statusId_changeReason: row.reason})
         else for (const statusId of ["InvoiceReceived", "InvoiceApproved"])

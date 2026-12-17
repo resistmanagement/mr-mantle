@@ -43,7 +43,8 @@ const states = {
     cancelled: ["OrderCancelled"],
     all: null
 }
-const taxTypes = ["ItemSalesTax", "ItemVatTax"]
+// the tax line types (OrderItemKinds.js, the one list)
+const taxTypes = ec.resource.script("component://mr-mantle/service/mantle/order/OrderItemKinds.js").taxTypes
 const kinds = {product: "ItemProduct", shipping: "ItemShipping"}
 const sourceTexts = {
     "product-price": "Price",
@@ -63,6 +64,16 @@ const L = value => ec.l10n.localize(value)
 const dayText = value => (value == null || value === "" ? "" : ec.l10n.format(new Date(ms(value)), "d MMM yyyy"))
 const moneyText = (value, currencyUomId) =>
     value == null ? "" : ec.l10n.formatCurrency(ec.l10n.roundCurrency(toDecimal(value), currencyUomId), currencyUomId)
+// The order's totals by kind (get#OrderTotals: each line rounded to the currency, as the order's grandTotal); a quote's
+// products take their discounts (Big-Reviews1 3.6)
+function totalsOf(orderId) {
+    const out = call("mantle.order.OrderServices.get#OrderTotals", {orderId})
+    return {
+        products: toDecimal(out.productTotal).add(toDecimal(out.discountTotal)),
+        shipping: toDecimal(out.shippingTotal ?? 0),
+        tax: toDecimal(out.taxTotal ?? 0)
+    }
+}
 const quantityText = value => (value == null ? "" : String(Number(String(value))))
 const likeText = value => "%" + String(value).replace(/[\\%_]/g, character => "\\" + character) + "%"
 const partyName = partyId => (partyId ? lib.partyNames([partyId])[partyId] || partyId : "")
@@ -498,8 +509,8 @@ function priceFields(userScope, quote, productId, price, p, current) {
         calculatedUnitAmount: price.priceAvailable ? price.price : null,
         unitListPrice: price.listPriceAvailable ? price.listPrice : null,
         productPriceId: price.productPriceId || null,
-        priceListId: price.priceListId || null,
-        priceRuleId: price.priceRuleId || null
+        productPriceListId: price.priceListId || null,
+        productPriceRuleId: price.priceRuleId || null
     }
     const free = flag(p.freeLine)
     const entered = !blank(p.unitAmount)
@@ -757,17 +768,11 @@ function getQuote(p) {
         const account = one("moqui.security.UserAccount", {userId})
         overrideUsers[userId] = account?.userFullName || account?.username || userId
     }
-    const totals = {products: toDecimal(0), shipping: toDecimal(0), tax: toDecimal(0)}
+    const totals = totalsOf(order.orderId)
     const lines = []
     for (const item of items) {
         const amount = toDecimal(item.quantity ?? 1).multiply(toDecimal(item.unitAmount ?? 0))
-        if (taxTypes.includes(item.itemTypeEnumId)) {
-            totals.tax = totals.tax.add(amount)
-            continue
-        }
-        if (item.itemTypeEnumId === kinds.shipping) totals.shipping = totals.shipping.add(amount)
-        else totals.products = totals.products.add(amount)
-        if (item.parentItemSeqId) continue
+        if (taxTypes.includes(item.itemTypeEnumId) || item.parentItemSeqId) continue
         const product = item.productId ? products[item.productId] : null
         const tax = taxOf(item.orderItemSeqId)
         const overridden = ["manual", "free"].includes(item.priceSource) && !!item.productId
@@ -886,7 +891,9 @@ function explainLine(p) {
         denied("ITEM_UNAVAILABLE", "Line " + (p.orderItemSeqId || "") + " is not a product line of the quote")
     const currencyUomId = quote.order.currencyUomId
     const current = resolvedPrice(quote, item.productId, item.quantity ?? 1, item.quantityUomId)
-    const list = item.priceListId ? one("mantle.product.ProductPriceList", {priceListId: item.priceListId}) : null
+    const list = item.productPriceListId
+        ? one("mantle.product.ProductPriceList", {productPriceListId: item.productPriceListId})
+        : null
     const product = one("mantle.product.Product", {productId: item.productId})
     // P15: a price row of a customer agreement (the seller's authority applies one only while the agreement is active and dated)
     const priceRow = item.productPriceId ? one("mantle.product.ProductPrice", {productPriceId: item.productPriceId}) : null
@@ -906,7 +913,7 @@ function explainLine(p) {
             calculatedText:
                 item.calculatedUnitAmount == null ? L("No price set") : moneyText(item.calculatedUnitAmount, currencyUomId),
             listText: item.unitListPrice == null ? "" : moneyText(item.unitListPrice, currencyUomId),
-            priceListName: list ? list.priceListName || list.priceListId : "",
+            priceListName: list ? list.priceListName || list.productPriceListId : "",
             customerPrice: !!priceRow?.customerPartyId,
             agreementId: agreement?.agreementId || null,
             agreementItemSeqId: agreement ? priceRow.agreementItemSeqId || null : null,

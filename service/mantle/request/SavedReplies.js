@@ -26,6 +26,8 @@ const blank = value => value == null || String(value).trim() === ""
 const text = value => (blank(value) ? null : String(value).trim())
 const enumText = enumId => (enumId ? one("moqui.basic.Enumeration", {enumId})?.description || enumId : "")
 const partyName = partyId => (partyId ? lib.partyNames([partyId])[partyId] || partyId : "")
+// a name in a reply mailed to the customer: the case's own customer and contact, a personal contact too (EntityLib, own)
+const ownName = partyId => lib.partyName(partyId, {own: true, middle: true})
 const escapeHtml = value =>
     String(value ?? "")
         .replace(/&/g, "&amp;")
@@ -47,9 +49,9 @@ const textOf = html =>
 const variablePattern = /\{\{\s*([^{}\s]*)\s*\}\}/g
 // the variables a saved reply may use, each with its value on a case
 const variables = {
-    customerName: c => partyName(c.customerPartyId),
-    contactName: c => partyName(c.contactPartyId),
-    contactFirstName: c => (c.contactPartyId ? one("mantle.party.Person", {partyId: c.contactPartyId})?.firstName || null : null),
+    customerName: c => ownName(c.customerPartyId),
+    contactName: c => ownName(c.contactPartyId),
+    contactFirstName: c => lib.namedParty(c.contactPartyId, {own: true})?.firstName || null,
     caseId: c => c.requestId,
     caseSubject: c => c.request.requestName,
     queueName: c =>
@@ -114,26 +116,11 @@ function caseFor(requestId, lock) {
     theCase.contactPartyId = reporter && !isStaff(reporter) ? reporter : theCase.customerPartyId
     return theCase
 }
-// The email of a party: its primary one, else any current one.
+// The email of a party: its primary one, else any current one (get#PrimaryEmailAddress; Big-Reviews1 3.7).
 function emailOf(partyId) {
-    if (!partyId) return null
-    const mechs = rows("mantle.party.contact.PartyContactMech", {partyId}).filter(row => lib.active(row))
-    if (!mechs.length) return null
-    const addresses = Array.from(
-        find("mantle.party.contact.ContactMech")
-            .condition(
-                "contactMechId",
-                "in",
-                mechs.map(row => row.contactMechId)
-            )
-            .condition("contactMechTypeEnumId", "CmtEmailAddress")
-            .list()
-    )
-    const primary = mechs.find(
-        row => row.contactMechPurposeId === "EmailPrimary" && addresses.some(mech => mech.contactMechId === row.contactMechId)
-    )
-    const chosen = primary ? addresses.find(mech => mech.contactMechId === primary.contactMechId) : addresses[0]
-    return text(chosen?.infoString)
+    return partyId
+        ? text(call("mantle.party.ContactServices.get#PrimaryEmailAddress", {partyId, anyPurpose: true}).emailAddress)
+        : null
 }
 // Who the reply goes to: the case's contact, else its customer, by email (one recipient: no address list of other parties).
 function recipientsOf(theCase) {

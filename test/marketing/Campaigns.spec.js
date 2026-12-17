@@ -1,6 +1,6 @@
 // Marketing's campaigns (impl-marketing P2; design-marketing §3 Campaigns and CampaignDetail, §12, §14.1, §14.3;
 // mantle.marketing.CampaignServices over MarketingCampaigns.js, MarketingCosts.js and MarketingPolicies.js): a campaign is made in an
-// organization of the author's scope, its MarketingOrganization row mirrored to organizationPartyId, and another organization's
+// organization of the author's scope, organizationPartyId alone (no MarketingOrganization row, 12 #48), and another organization's
 // author finds none of it; the native flow (start only with the approval of the current revision, completion refused with its
 // pending work, cancellation); every write at the revision read; the organization's successor mirrored, refused once it has costs;
 // a link to another organization's record refused; a cost manual or one Accounting line, never both, a line counted once and within
@@ -88,7 +88,7 @@ spec({
 })
 
 feature(
-    "a campaign is made in the author's organization, mirrored to its organization row; another organization's author finds none of it",
+    "a campaign is made in the author's organization, the field alone with no organization row; another organization's author finds none of it",
     {
         when() {
             const id = campaign(users.author, orgA, {campaignName: "Spring launch"})
@@ -128,7 +128,7 @@ feature(
         }) {
             made.organizationPartyId == orgA && made.statusId == "MKTG_CAMP_PLANNED" && made.campaignRevision == 1
             made.createdByUserId == users.author
-            organizationRows.length == 1 && organizationRows[0].partyId == orgA
+            organizationRows.length == 0
             managerRows.length == 1 && managerRows[0].partyId == users.author
             otherOrganization.refusal.includes("ORGANIZATION_DENIED")
             readerCreate.refusal.includes("PERMISSION_DENIED")
@@ -333,11 +333,8 @@ feature("the organization's successor is mirrored to organizationPartyId; a link
     },
     then({moved, after, organizationRows, linked, foreign, mailbox, event, back}) {
         moved.refusal == "" && after.organizationPartyId == orgB && after.campaignRevision == 2
-        organizationRows.length == 2
-        organizationRows
-            .filter(found => !found.thruDate)
-            .map(found => found.partyId)
-            .join() == orgB
+        // the organization is the field alone (12 #48): no party row is written for it
+        organizationRows.length == 0
         linked.refusal == "" && !!linked.campaignAssociationId
         foreign.refusal.includes("RECORD_UNAVAILABLE")
         mailbox.refusal.includes("RECORD_UNAVAILABLE")
@@ -363,6 +360,8 @@ feature(
             const forbidden = cost(users.author, Object.assign({amount: "100"}, ledger))
             const linked = cost(users.finance, Object.assign({amount: "250", operationKey: prefix + "-K1"}, ledger))
             const retry = cost(users.finance, Object.assign({amount: "250", operationKey: prefix + "-K1"}, ledger))
+            // M6: the key for another request (another amount) is refused
+            const changed = cost(users.finance, Object.assign({amount: "240", operationKey: prefix + "-K1"}, ledger))
             const twice = cost(users.finance, Object.assign({amount: "10"}, ledger))
             const exceeds = cost(users.finance, Object.assign({amount: "60"}, ledger), other)
             const rest = cost(users.finance, Object.assign({amount: "50"}, ledger), other)
@@ -380,6 +379,7 @@ feature(
                 forbidden,
                 linked,
                 retry,
+                changed,
                 twice,
                 exceeds,
                 rest,
@@ -400,6 +400,7 @@ feature(
             forbidden,
             linked,
             retry,
+            changed,
             twice,
             exceeds,
             rest,
@@ -418,6 +419,7 @@ feature(
                 retry.refusal == "" &&
                 retry.alreadyApplied == true &&
                 retry.campaignCostId == linked.campaignCostId
+            changed.refusal.includes("OPERATION_KEY_CONFLICT")
             twice.refusal.includes("SOURCE_ALREADY_COUNTED")
             // 250 of the line's 300 is the first campaign's: 60 more passes it, 50 does not
             exceeds.refusal.includes("ALLOCATION_EXCEEDS")
@@ -652,6 +654,7 @@ feature("a returning contributor has a new ID, exact as-of boundaries and protec
         const first = system(() => make(entity, {...key, fromDate: begin, thruDate: begin + 10000})).marketingCampaignPartyId
         const second = system(() => make(entity, {...key, fromDate: begin + 20000})).marketingCampaignPartyId
         const overlap = as(users.author, "update#" + entity, {marketingCampaignPartyId: first, thruDate: begin + 20001})
+        // the organization role is retired (12 #48): a new row of it is refused
         const otherOrg = as(users.author, "create#" + entity, {
             marketingCampaignId, partyId: orgB, roleTypeId: "MarketingOrganization", fromDate: begin + 120000
         })
@@ -665,7 +668,7 @@ feature("a returning contributor has a new ID, exact as-of boundaries and protec
     },
     then({first, second, overlap, otherOrg, stale, before, gap, back}) {
         !!first && !!second && first != second
-        overlap.refusal.includes("DATED_OVERLAP") && otherOrg.refusal.includes("DATED_OVERLAP")
+        overlap.refusal.includes("DATED_OVERLAP") && otherOrg.refusal.includes("ROLE_RETIRED")
         stale.refusal.includes("RECORD_UNAVAILABLE")
         before == [first] && gap == [] && back == [second]
     }

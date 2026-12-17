@@ -78,36 +78,7 @@ feature("get PartyContactInfo, PartyContactInfoList, PrimaryEmailAddress and Par
     },
 })
 
-feature("a new shipment address changes only the requested side of its route segment", {
-    when() {
-        const shipmentId = "CONTACT_ADDRESS_TEST"
-        call("create#mantle.shipment.Shipment", {shipmentId, shipmentTypeEnumId: "ShpTpPurchase", statusId: "ShipInput"})
-        call("create#mantle.shipment.ShipmentRouteSegment", {shipmentId, shipmentRouteSegmentSeqId: "01",
-            destPostalContactMechId: postalId})
-        call("create#mantle.shipment.ShipmentRouteSegment", {shipmentId, shipmentRouteSegmentSeqId: "02",
-            originPostalContactMechId: postalId, destPostalContactMechId: postalId})
-        const read = seq => ec.entity.find("mantle.shipment.ShipmentRouteSegment")
-            .condition("shipmentId", shipmentId).condition("shipmentRouteSegmentSeqId", seq).one().getMap()
-        const address = {partyId, shipmentId, shipmentRouteSegmentSeqId: "01", city: "Orem",
-            stateProvinceGeoId: "USA_UT", postalCode: "84057", countryGeoId: "USA"}
-        const origin = call("mantle.party.ContactServices.create#PostalAddress", {
-            ...address, address1: "10 Origin Lane", shipmentSetOrigin: true
-        }).contactMechId
-        const afterOrigin = read("01")
-        const destination = call("mantle.party.ContactServices.create#PostalAddress", {
-            ...address, address1: "20 Destination Lane", shipmentSetDest: true
-        }).contactMechId
-        return {origin, destination, afterOrigin, afterDestination: read("01"), otherSegment: read("02")}
-    },
-    then({origin, destination, afterOrigin, afterDestination, otherSegment}) {
-        afterOrigin.originPostalContactMechId == origin
-        afterOrigin.destPostalContactMechId == postalId
-        afterDestination.originPostalContactMechId == origin
-        afterDestination.destPostalContactMechId == destination
-        otherSegment.originPostalContactMechId == postalId
-        otherSegment.destPostalContactMechId == postalId
-    },
-})
+// a shipment's address on the requested side of its route segments: test/party/OrderShipmentAddresses (set#ShipmentAddress)
 
 feature("update PartyPostalAddress, PartyTelecomNumber and PartyContactOther", {
     when() {
@@ -277,5 +248,50 @@ feature("a facility certification document is stored and its record updated", {
     then({ cert }) {
         cert.auditScore == "95"
         cert.documentLocation.includes("cert.txt")
+    },
+})
+
+// Big-Reviews1 3.7: which email a party gets, by purposes in order, the newest of a purpose, then any, never a disabled account's
+function emailOn(forParty, contactMechPurposeId, address, fromDate) {
+    const contactMechId = call("create#mantle.party.contact.ContactMech", { contactMechTypeEnumId: "CmtEmailAddress", infoString: address }).contactMechId
+    call("create#mantle.party.contact.PartyContactMech", { partyId: forParty, contactMechId, contactMechPurposeId, fromDate })
+    return contactMechId
+}
+feature("the primary email: by purpose, the newest primary, any purpose, and no disabled account's", {
+    when() {
+        const billed = call("mantle.party.PartyServices.create#Person", { firstName: "Billed", lastName: "Only" }).partyId
+        emailOn(billed, "EmailBilling", "billed@example.com", effectiveTime - 1000)
+        const twice = call("mantle.party.PartyServices.create#Person", { firstName: "Two", lastName: "Primaries" }).partyId
+        emailOn(twice, "EmailPrimary", "older@example.com", effectiveTime - 86400000)
+        const newer = emailOn(twice, "EmailPrimary", "newer@example.com", effectiveTime - 1000)
+        emailOn(twice, "EmailBilling", "twice-billing@example.com", effectiveTime - 500)
+        const disabled = call("mantle.party.PartyServices.create#Person", { firstName: "Disabled", lastName: "Account" }).partyId
+        call("create#moqui.security.UserAccount", { username: "disabled.account.56200", userFullName: "Disabled Account",
+                partyId: disabled, emailAddress: "disabled@example.com", disabled: "Y" })
+        // an account locked by failed sign-ins (disabled with a disabledDateTime) still gets its mail
+        const locked = call("mantle.party.PartyServices.create#Person", { firstName: "Locked", lastName: "Account" }).partyId
+        call("create#moqui.security.UserAccount", { username: "locked.account.56200", userFullName: "Locked Account",
+                partyId: locked, emailAddress: "locked@example.com", disabled: "Y", disabledDateTime: effectiveTime })
+        const get = (params) => call("mantle.party.ContactServices.get#PrimaryEmailAddress", params)
+        return {
+            billedPrimary: get({ partyId: billed }),
+            billedAny: get({ partyId: billed, anyPurpose: true }),
+            billedByPurpose: get({ partyId: billed, purposeIds: ["EmailOrder", "EmailBilling"] }),
+            twicePrimary: get({ partyId: twice }), newer,
+            twiceBillingFirst: get({ partyId: twice, purposeIds: ["EmailBilling", "EmailPrimary"] }),
+            disabledAccount: get({ partyId: disabled, anyPurpose: true }),
+            lockedAccount: get({ partyId: locked }),
+        }
+    },
+    then({ billedPrimary, billedAny, billedByPurpose, twicePrimary, newer, twiceBillingFirst, disabledAccount, lockedAccount }) {
+        billedPrimary.emailAddress == null
+        billedAny.emailAddress == "billed@example.com"
+        billedAny.contactMechPurposeId == "EmailBilling"
+        billedByPurpose.emailAddress == "billed@example.com"
+        twicePrimary.emailAddress == "newer@example.com"
+        twicePrimary.contactMechId == newer
+        twiceBillingFirst.emailAddress == "twice-billing@example.com"
+        disabledAccount.emailAddress == null
+        lockedAccount.emailAddress == "locked@example.com"
     },
 })

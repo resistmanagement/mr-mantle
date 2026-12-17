@@ -1,5 +1,8 @@
 const helper = () => ec.resource.script("component://mr-mantle/test/ledger/AccountingReceivablesFixtures.js")
 const native = (name, p) => helper().call("mantle.account.InvoiceServices." + name, p)
+// a book's row with its approval and contributors on the one approval model (AakInvoice)
+const withApproval = row =>
+    ec.resource.script("component://mr-mantle/service/mantle/account/InvoiceApprovals.js").bookWithApproval(row)
 let f, invoiceId, finalized, creditId, originalRevision
 spec({
     stepwise: true,
@@ -156,13 +159,13 @@ feature("another currency with no rate is refused at finalize; every invoice get
             toPartyId: legacyFixture.customer,
             currencyUomId: "USD"
         })
-        const primitive = helper().lib.one("mantle.account.invoice.InvoiceAndOrganization", {invoiceId: legacyPrimitive.invoiceId})
+        const primitive = withApproval(helper().lib.one("mantle.account.invoice.InvoiceAndOrganization", {invoiceId: legacyPrimitive.invoiceId}))
         const legacy = native("change#InvoiceState", {
             invoiceId: legacyInvoice.invoiceId,
             action: "finalize",
             lastUpdatedStamp: legacyInvoice.lastUpdatedStamp
         })
-        return {adopted, legacy, explicit: legacyInvoice, primitive}
+        return {adopted, legacy, explicit: withApproval(legacyInvoice), primitive}
     },
     then({adopted, legacy, explicit, primitive}) {
         adopted.includes("RATE_MISSING")
@@ -224,7 +227,8 @@ feature("legacy invoice date edits recompute the chosen book day and ignore call
             invoiceDate: new Date(Date.UTC(2026, 9, 29, 4, 30)),
             accountingDate: "2020-01-01",
             draftedByUserId: "john.doe",
-            approvedByUserId: "john.doe"
+            approvedByUserId: "john.doe",
+            approvedSourceVersion: "forged"
         })
         const detail = native("get#InvoiceFinanceDetail", {invoiceId: invoice.invoiceId})
         return {detail}
@@ -448,7 +452,7 @@ feature("self approval is refused by default and explicitly recorded when organi
             allowAccountingSelfApproval: "Y"
         })
         native("change#InvoiceState", parameters)
-        const saved = helper().lib.one("mantle.account.invoice.InvoiceAndOrganization", {invoiceId: invoice.invoiceId})
+        const saved = withApproval(helper().lib.one("mantle.account.invoice.InvoiceAndOrganization", {invoiceId: invoice.invoiceId}))
         helper().call("update#mantle.ledger.config.PartyAcctgPreference", {
             organizationPartyId: f.org,
             allowAccountingSelfApproval: "N"
@@ -458,7 +462,7 @@ feature("self approval is refused by default and explicitly recorded when organi
     then({refused, saved}) {
         refused.includes("SELF_APPROVAL_DENIED")
         saved.isSelfApproved == "Y"
-        !!saved.approvedSourceVersion
+        !!saved.approvalRevision
     }
 })
 // SEC-BOS-126: a user who changed a draft's lines does not approve it either, though another created it; an approver who
@@ -489,7 +493,7 @@ feature("the user who changed a draft's lines is refused its approval; another a
             changer,
             changerCapabilities,
             other,
-            saved: helper().lib.one("mantle.account.invoice.InvoiceAndOrganization", {invoiceId: invoice.invoiceId})
+            saved: withApproval(helper().lib.one("mantle.account.invoice.InvoiceAndOrganization", {invoiceId: invoice.invoiceId}))
         }
     },
     then({changer, changerCapabilities, other, saved}) {
@@ -499,7 +503,7 @@ feature("the user who changed a draft's lines is refused its approval; another a
         changerCapabilities.approveRefusal == "You changed this invoice; another finance approver must approve it"
         other.statusId == "InvoiceFinalized"
         saved.approvedByUserId == f.users.approve && saved.isSelfApproved == "N"
-        saved.draftChangedByUserIds.includes("NATIVE_AR_APPROVE_EDIT")
+        saved.contributorUserIds.includes("NATIVE_AR_APPROVE_EDIT")
     }
 })
 feature("negative customer drafts become positive credits using outgoing revenue and credit edits cannot exceed the original", {
@@ -679,8 +683,8 @@ feature("appending approved time preserves the original draft author", {
             invoiceId: target.invoiceId,
             operationKey: "native-approved-append"
         })
-        const stored = helper().lib.one("mantle.account.invoice.InvoiceAndOrganization", {invoiceId: target.invoiceId})
-        return {result, stored, creator: target.draftedByUserId}
+        const stored = withApproval(helper().lib.one("mantle.account.invoice.InvoiceAndOrganization", {invoiceId: target.invoiceId}))
+        return {result, stored, creator: withApproval(target).draftedByUserId}
     },
     then({result, stored, creator}) {
         result.invoiceItemCreatedCount == 1
@@ -734,6 +738,88 @@ feature("fully applied invoices with a retained sent status stay outside unpaid 
         all.records[0].unpaidTotal.eq(0)
         unpaid.recordsCount == 0
         overdue.recordsCount == 0
+    }
+})
+// Big-Reviews1 1.12: overdue from the day after the due day in the organization's zone (here UTC+14, at noon UTC, a day
+// after the server's in any zone west of it), by an instalment past due, and with no due date by its invoice day (R:C1-2)
+feature("an invoice due today is not yet overdue; one with an instalment past due is, and one with no due date by its day", {
+    when() {
+        login(f.users.ar)
+        const invoice = helper().draft(f, "14")
+        const invoiceId = invoice.invoiceId
+        native("change#InvoiceState", {invoiceId, action: "finalize", lastUpdatedStamp: invoice.lastUpdatedStamp})
+        const zone = {partyId: f.org, partySettingTypeId: "OrganizationTimeZone"}
+        const zoneBefore = helper().lib.one("mantle.party.PartySetting", zone).settingValue
+        const noon = Math.floor(Number(ec.user.nowTimestamp) / 86400000) * 86400000 + 12 * 3600000
+        const pin = () => ec.user.setEffectiveTime(noon)
+        helper().call("update#mantle.party.PartySetting", Object.assign({settingValue: "Pacific/Kiritimati"}, zone))
+        try {
+            pin()
+            const policy = helper().lib.policy
+            const today = policy.todayOf(f.org)
+            const shift = days => {
+                const [year, month, date] = today.split("-").map(Number)
+                const value = new Date(Date.UTC(year, month - 1, date + days))
+                return [value.getUTCFullYear(), value.getUTCMonth() + 1, value.getUTCDate()]
+                    .map(n => String(n).padStart(2, "0"))
+                    .join("-")
+            }
+            const overdue = () =>
+                native("find#Receivables", {organizationPartyId: f.org, invoiceId, queue: "overdue"}).recordsCount
+            const due = (day, portions, changes = {}) => {
+                login("john.doe")
+                pin()
+                if (day)
+                    helper().call("update#mantle.account.invoice.Invoice", {invoiceId, dueDate: policy.dayStartOf(day, f.org)})
+                else {
+                    // with no due date, as an imported invoice may be: the stored row, without the rule that fills one from
+                    // the term (InvoiceSetDueDate)
+                    const wasDisabled = ec.artifactExecution.disableEntityEca()
+                    try {
+                        const stored = helper().lib.one("mantle.account.invoice.Invoice", {invoiceId})
+                        stored.set("dueDate", null)
+                        for (const [field, value] of Object.entries(changes)) stored.set(field, value)
+                        stored.update()
+                    } finally {
+                        if (!wasDisabled) ec.artifactExecution.enableEntityEca()
+                    }
+                }
+                for (const row of helper().lib.rows("mantle.account.invoice.InvoiceDueSchedule", {invoiceId}))
+                    helper().call("delete#mantle.account.invoice.InvoiceDueSchedule", {
+                        invoiceId,
+                        dueScheduleSeqId: row.dueScheduleSeqId
+                    })
+                portions.forEach(([dueDate, amount], index) =>
+                    helper().call("create#mantle.account.invoice.InvoiceDueSchedule", {
+                        invoiceId,
+                        dueScheduleSeqId: "0" + (index + 1),
+                        dueDate,
+                        amount
+                    })
+                )
+                login(f.users.ar)
+                pin()
+                return overdue()
+            }
+            // due at the start of the organization's today; then due in twenty days, its first half due yesterday; then
+            // with no due date, its book day yesterday
+            return {
+                today: due(today, [[today, 14]]),
+                instalment: due(shift(20), [
+                    [shift(-1), 7],
+                    [shift(20), 7]
+                ]),
+                undated: due(null, [], {accountingDate: shift(-1)})
+            }
+        } finally {
+            ec.user.setEffectiveTime(null)
+            helper().call("update#mantle.party.PartySetting", Object.assign({settingValue: zoneBefore}, zone))
+        }
+    },
+    then({today, instalment, undated}) {
+        today == 0
+        instalment == 1
+        undated == 1
     }
 })
 feature("missing posting mappings roll back finalization instead of leaving an issued error-journal invoice", {

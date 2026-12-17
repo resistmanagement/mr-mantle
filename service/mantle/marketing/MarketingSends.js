@@ -208,20 +208,20 @@ function audienceFor(userScope, p, organizationPartyId) {
 // P6 review: a profile's purpose is checked against the delivery's); P22: of the send's channel when it is given (PROFILE_CHANNEL).
 function profileFor(sendingProfileId, organizationPartyId, channelEnumId = null) {
     if (blank(sendingProfileId)) return null
-    const row = one(PROFILE, {sendingProfileId: text(sendingProfileId)})
+    const row = one(PROFILE, {messageSendingProfileId: text(sendingProfileId)})
     if (!row || row.organizationPartyId !== organizationPartyId)
         denied("RECORD_UNAVAILABLE", "Sending profile " + text(sendingProfileId) + " is not available")
     if (row.thruDate != null && ms(row.thruDate) <= nowMs()) denied("PROFILE_ENDED", "That sending profile has ended")
     if (row.purposeEnumId === "MtpTransactional")
         denied(
             "PROFILE_PURPOSE",
-            "Sending profile " + (row.profileName || row.sendingProfileId) + " is for transactional messages"
+            "Sending profile " + (row.profileName || row.messageSendingProfileId) + " is for transactional messages"
         )
     if (channelEnumId && (row.channelEnumId || "MdcEmail") !== channelEnumId)
         denied(
             "PROFILE_CHANNEL",
             "Sending profile " +
-                (row.profileName || row.sendingProfileId) +
+                (row.profileName || row.messageSendingProfileId) +
                 " sends " +
                 (channelEnumId === "MdcSms" ? "email" : "text messages")
         )
@@ -338,6 +338,7 @@ function revise(row, values, reason) {
     }
     call("update#" + SEND, update)
     approvals.supersede("send", row.campaignSendId, newRevision)
+    approvals.contribute("send", row.campaignSendId)
     return newRevision
 }
 
@@ -350,7 +351,7 @@ function sendProblems(row) {
     else if (!Number(row.eligibleCount || 0)) problems.push("it has no eligible recipient")
     const campaign = one(CAMPAIGN, {marketingCampaignId: row.marketingCampaignId})
     if (!campaign || !approvedCampaignStatuses.includes(campaign.statusId)) problems.push("its campaign is not approved")
-    const profile = row.sendingProfileId ? one(PROFILE, {sendingProfileId: row.sendingProfileId}) : null
+    const profile = row.messageSendingProfileId ? one(PROFILE, {messageSendingProfileId: row.messageSendingProfileId}) : null
     if (!profile) problems.push("it needs a sending profile")
     else if (profile.purposeEnumId === "MtpTransactional") problems.push("its sending profile is for transactional messages")
     // P22: a text goes from an SMS profile, an email from an email one
@@ -405,7 +406,7 @@ const sendKind = {
 function sendRow(row, extra = {}) {
     const campaign = one(CAMPAIGN, {marketingCampaignId: row.marketingCampaignId})
     const topic = row.contactListId ? one(LIST, {contactListId: row.contactListId}) : null
-    const profile = row.sendingProfileId ? one(PROFILE, {sendingProfileId: row.sendingProfileId}) : null
+    const profile = row.messageSendingProfileId ? one(PROFILE, {messageSendingProfileId: row.messageSendingProfileId}) : null
     return Object.assign(
         {
             campaignSendId: row.campaignSendId,
@@ -418,8 +419,8 @@ function sendRow(row, extra = {}) {
             channelText: enumText(row.channelEnumId) || "Email",
             contactListId: row.contactListId,
             topicName: topic ? topic.contactListName || topic.contactListId : "",
-            sendingProfileId: row.sendingProfileId || null,
-            profileName: profile ? profile.profileName || profile.sendingProfileId : "",
+            sendingProfileId: row.messageSendingProfileId || null,
+            profileName: profile ? profile.profileName || profile.messageSendingProfileId : "",
             subject: row.subject || "",
             statusId: row.statusId,
             statusText: statusText(row.statusId),
@@ -506,7 +507,7 @@ function createSend(p) {
         purposeEnumId: eligibility.purposeOf(topic),
         audienceJson: JSON.stringify(audience),
         messageTemplateId: template?.row.messageTemplateId || null,
-        sendingProfileId: profile?.sendingProfileId || null,
+        messageSendingProfileId: profile?.messageSendingProfileId || null,
         localeId: template?.row.localeId || null,
         statusId: "CsDraft",
         sendRevision: 1,
@@ -515,6 +516,7 @@ function createSend(p) {
         createdDate: ec.user.nowTimestamp
     })
     const campaignSendId = made.campaignSendId
+    approvals.contribute("send", campaignSendId, true)
     // P22: a text message send takes a template's text alternative as its text
     if (template && channelEnumId === "MdcSms") {
         const smsText = templates.readText(template.content.bodyTextLocation)
@@ -562,7 +564,7 @@ function duplicateSend(p) {
         purposeEnumId: source.purposeEnumId,
         audienceJson: source.audienceJson,
         messageTemplateId: source.messageTemplateId,
-        sendingProfileId: source.sendingProfileId,
+        messageSendingProfileId: source.messageSendingProfileId,
         replyToAddress: source.replyToAddress,
         localeId: source.localeId,
         subject: source.subject,
@@ -575,6 +577,7 @@ function duplicateSend(p) {
         createdDate: ec.user.nowTimestamp,
         duplicatedFromSendId: source.campaignSendId
     })
+    approvals.contribute("send", made.campaignSendId, true)
     const files = writeFiles(
         made.campaignSendId,
         "draft",
@@ -623,8 +626,8 @@ function storeSend(p) {
             changed.push("audience")
         }
     }
-    if (p.sendingProfileId != null && text(p.sendingProfileId) !== (row.sendingProfileId || "")) {
-        values.sendingProfileId = profileFor(p.sendingProfileId, org, row.channelEnumId || "MdcEmail")?.sendingProfileId || null
+    if (p.sendingProfileId != null && text(p.sendingProfileId) !== (row.messageSendingProfileId || "")) {
+        values.messageSendingProfileId = profileFor(p.sendingProfileId, org, row.channelEnumId || "MdcEmail")?.messageSendingProfileId || null
         changed.push("sender")
     }
     if (p.replyToAddress != null && text(p.replyToAddress) !== (row.replyToAddress || "")) {
@@ -801,7 +804,7 @@ function previewSend(p) {
         for (const name of unknownRequired(content.variables))
             findings.push("${" + name + "} is required and is no recipient's value: give it a fallback or make it optional")
         for (const name of rendered.missing) findings.push("${" + name + "} is required and has no value or fallback here")
-        const profile = row.sendingProfileId ? one(PROFILE, {sendingProfileId: row.sendingProfileId}) : null
+        const profile = row.messageSendingProfileId ? one(PROFILE, {messageSendingProfileId: row.messageSendingProfileId}) : null
         return {
             renderedSubject: "",
             renderedPreheader: "",
@@ -857,8 +860,8 @@ function testSend(p) {
     const toAddress = suppressions.normalize(channelEnumId, text(p.toAddress))
     if (!toAddress || !testAddressesOf(row.organizationPartyId, channelEnumId).includes(toAddress))
         denied("TEST_ADDRESS_NOT_ALLOWED", "A test goes only to an address of the organization's test list (Campaign defaults)")
-    if (!row.sendingProfileId) denied("PROFILE_REQUIRED", "Choose the send's sending profile first")
-    profileFor(row.sendingProfileId, row.organizationPartyId)
+    if (!row.messageSendingProfileId) denied("PROFILE_REQUIRED", "Choose the send's sending profile first")
+    profileFor(row.messageSendingProfileId, row.organizationPartyId)
     // P10: a variant of the send's experiment tested as it is now (a test enters no result)
     const variant = blank(p.campaignExperimentVariantId) ? null : experiments().variantOf(row, p.campaignExperimentVariantId)
     const draft = variant ? experiments().variantContent(row, variant, false) : draftContent(row)
@@ -896,7 +899,7 @@ function testSend(p) {
         templateKey: testTemplateId,
         toAddress,
         organizationPartyId: row.organizationPartyId,
-        sendingProfileId: row.sendingProfileId,
+        sendingProfileId: row.messageSendingProfileId,
         transactional: false,
         bodyParameters: {
             campaignSendId: row.campaignSendId,
@@ -914,13 +917,14 @@ const deliveryStateTexts = {
     MdsSent: "Sent",
     MdsFailed: "Failed",
     MdsUncertain: "Uncertain",
-    MdsSuppressed: "Refused: the address is suppressed or the message could not be made"
+    MdsSuppressed: "Refused: the address is suppressed or the message could not be made",
+    MdsSending: "Sending"
 }
 const statusOfDelivery = stateEnumId => deliveryStateTexts[stateEnumId] || stateEnumId || "Queued"
 // build#TestDelivery (the ledger's MdsrcCampaignSendTest): the send's content as it is now with synthetic values, the subject
 // marked TEST and a TEST line on the body; suppressed when the send is gone or another organization's.
 function buildTest(p) {
-    const delivery = one("mantle.party.MessageDelivery", {deliveryId: text(p.deliveryId)})
+    const delivery = one("mantle.party.MessageDelivery", {messageDeliveryId: text(p.deliveryId)})
     if (!delivery) return {suppress: "The delivery is gone"}
     const parameters = lib.json(delivery.parametersJson, {}) || {}
     const row = parameters.campaignSendId ? one(SEND, {campaignSendId: parameters.campaignSendId}) : null
@@ -968,7 +972,7 @@ function testRows(campaignSendId) {
             .limit(10)
             .list()
     ).map(delivery => ({
-        deliveryId: delivery.deliveryId,
+        deliveryId: delivery.messageDeliveryId,
         toAddress: delivery.toAddress,
         createdDateText: lib.dateText(delivery.createdDate),
         stateText: statusOfDelivery(delivery.stateEnumId)
@@ -1210,7 +1214,7 @@ function stepSend(o) {
         purposeEnumId: automation.purposeEnumId,
         audienceJson: "{}",
         messageTemplateId: o.template.row.messageTemplateId,
-        sendingProfileId: automation.sendingProfileId || null,
+        messageSendingProfileId: automation.messageSendingProfileId || null,
         localeId: o.template.row.localeId || null,
         statusId: "CsAutomation",
         sendRevision: 1,
@@ -1219,6 +1223,7 @@ function stepSend(o) {
         createdDate: ec.user.nowTimestamp,
         marketingAutomationId: automation.marketingAutomationId
     }).campaignSendId
+    approvals.contribute("send", campaignSendId, true)
     const draft = writeFiles(campaignSendId, "draft", isSms ? "" : body, bodyText)
     const prepared = writeFiles(campaignSendId, "prepared-r1", isSms ? "" : body, bodyText)
     const policy = approvals.policyOf(automation.organizationPartyId)
@@ -1259,12 +1264,12 @@ function getSend(p) {
     const kind = approvals.targetKinds.send
     const revision = kind.revision(row)
     const pending = approvals.pendingRequest(kind, row.campaignSendId, revision)
-    const authors = kind.authors(row).concat(pending?.decidedByUserId ? [pending.decidedByUserId] : [])
+    const authors = approvals.authorsOf("send", row).concat(pending?.requestedByUserId ? [pending.requestedByUserId] : [])
     const policy = approvals.policyOf(row.organizationPartyId)
     const own = authors.includes(ec.user.userId)
     const problems = sendProblems(row)
     const editable = editableStatuses.includes(row.statusId) && !!caps.sendEdit
-    const profile = row.sendingProfileId ? one(PROFILE, {sendingProfileId: row.sendingProfileId}) : null
+    const profile = row.messageSendingProfileId ? one(PROFILE, {messageSendingProfileId: row.messageSendingProfileId}) : null
     const readiness = profile ? profiles.readinessOf(profile) : null
     const content = contentOf(row)
     const prepared = preparedCurrent(row)
@@ -1353,7 +1358,7 @@ function getSend(p) {
         capabilities: {
             canEdit: editable,
             canPrepare: editable && row.statusId === "CsDraft",
-            canTest: !!caps.sendEdit && !!row.sendingProfileId,
+            canTest: !!caps.sendEdit && !!row.messageSendingProfileId,
             canRequestApproval: editable && row.statusId === "CsDraft" && !pending && !problems.length,
             canDecide:
                 !!caps.approve && !!pending && (!own || approvals.selfApprovalAdmits(policy, "send", kind.recipientCount(row))),

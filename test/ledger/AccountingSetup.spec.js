@@ -17,7 +17,7 @@ const noticeRows = key =>
         Object.assign(helper().lib.map(notice), {
             invoiceIds: rows("mantle.account.invoice.DunningNoticeInvoice", {
                 dunningRunId: notice.dunningRunId,
-                noticeSeqId: notice.noticeSeqId
+                dunningNoticeSeqId: notice.dunningNoticeSeqId
             })
                 .map(row => row.invoiceId)
                 .sort()
@@ -199,7 +199,9 @@ feature("open items: a bad row is named and the rest kept; importing again makes
         const denied = refused("import#OpenItems", {organizationPartyId: org, csvText})
         items = Object.fromEntries(first.rowResults.filter(row => row.invoiceId).map(row => [row.documentNumber, row.invoiceId]))
         const invoice = one("mantle.account.invoice.Invoice", {invoiceId: items["OLD-INV-1"]})
-        const bill = one("mantle.account.invoice.InvoiceAndOrganization", {organizationPartyId: org, invoiceId: items["OLD-BILL-1"]})
+        // the opening bill with its approval, imported (AakPayable, AdsImport, self-approved)
+        const bill = ec.resource.script("component://mr-mantle/service/mantle/account/InvoiceApprovals.js").bookWithApproval(
+            one("mantle.account.invoice.InvoiceAndOrganization", {organizationPartyId: org, invoiceId: items["OLD-BILL-1"]}))
         const posting = helper()
             .lib.find("mantle.ledger.transaction.AcctgTrans", {invoiceId: items["OLD-INV-1"], organizationPartyId: org})
             .one()
@@ -412,7 +414,7 @@ feature("aging, dunning and a payment run work on the imported items", {
         payables.detailRows.some(row => row.invoiceId == items["OLD-BILL-1"])
         notices.some(row => row.customerPartyId == customer && String(row.invoiceIds).includes(items["OLD-INV-1"]))
         !notices.some(row => String(row.invoiceIds || "").includes(items["OLD-INV-2"]))
-        runItems.some(row => row.invoiceId == items["OLD-BILL-1"] && row.selectedIndicator == "Y")
+        runItems.some(row => row.invoiceId == items["OLD-BILL-1"] && row.isSelected == "Y")
     }
 })
 

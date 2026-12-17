@@ -161,34 +161,25 @@ function readable(row, c) {
     }
     return true
 }
+// The conversion in effect from one unit to another (BasicServices.get#UomConversionFactor): the direct row, else the inverse.
+const unitFactor = (uomId, toUomId, date) =>
+    call("org.moqui.impl.BasicServices.get#UomConversionFactor", {uomId, toUomId, effectiveDate: date ?? ec.user.nowTimestamp})
 function conversion(amount, from, to, date, c, kind = "currency-conversion") {
     if (!from || !to || from === to) return toDecimal(amount)
     const source = one("moqui.basic.Uom", {uomId: from}),
         target = one("moqui.basic.Uom", {uomId: to})
     if (!source || !target || source.uomTypeEnumId !== target.uomTypeEnumId)
         throw new Error("Missing compatible conversion from " + from + " to " + to)
-    let reverse = false,
-        rate = rows("moqui.basic.UomConversion", {uomId: from, toUomId: to})
-            .filter(r => active(r, date))
-            .sort(
-                (a, b) => ms(b.fromDate) - ms(a.fromDate) || String(b.uomConversionId).localeCompare(String(a.uomConversionId))
-            )[0]
-    if (!rate) {
-        reverse = true
-        rate = rows("moqui.basic.UomConversion", {uomId: to, toUomId: from})
-            .filter(r => active(r, date))
-            .sort(
-                (a, b) => ms(b.fromDate) - ms(a.fromDate) || String(b.uomConversionId).localeCompare(String(a.uomConversionId))
-            )[0]
-    }
+    const rate = unitFactor(from, to, date)
     if (
-        !rate ||
-        rate.conversionFactor == null ||
-        toDecimal(rate.conversionFactor).compare(0) <= 0 ||
-        (rate.conversionOffset != null && !toDecimal(rate.conversionOffset).isZero())
+        !rate.uomConversionId ||
+        rate.factor == null ||
+        toDecimal(rate.factor).compare(0) <= 0 ||
+        (rate.offset != null && !toDecimal(rate.offset).isZero())
     )
         throw new Error("Missing linear conversion from " + from + " to " + to)
-    const result = reverse ? toDecimal(amount).divide(rate.conversionFactor) : toDecimal(amount).multiply(rate.conversionFactor)
+    const reverse = rate.reverse
+    const result = reverse ? toDecimal(amount).divide(rate.factor) : toDecimal(amount).multiply(rate.factor)
     if (c)
         step(c, {
             kind,
@@ -197,7 +188,7 @@ function conversion(amount, from, to, date, c, kind = "currency-conversion") {
             eligible: true,
             validDate: date,
             beforeAmount: amount,
-            operand: rate.conversionFactor,
+            operand: rate.factor,
             operation: reverse ? "divide" : "multiply",
             afterAmount: result,
             reason: from + " to " + to + " at " + new Date(ms(date)).toISOString()
@@ -490,7 +481,7 @@ function listEligible(list, c) {
     )
         return false
     return policy()
-        .parties(list.priceListId)
+        .parties(list.productPriceListId)
         .every(
             r =>
                 r.partyId ===
@@ -532,16 +523,16 @@ function eligibleRule(rule, c) {
     )
 }
 function evaluate(list, c, path = []) {
-    if (path.includes(list.priceListId)) throw new Error("Price-list cycle at " + list.priceListId)
-    const rules = rows(P + "ProductPriceRule", {priceListId: list.priceListId}).sort(
-        (a, b) => Number(a.sequenceNum) - Number(b.sequenceNum) || String(a.priceRuleId).localeCompare(String(b.priceRuleId))
+    if (path.includes(list.productPriceListId)) throw new Error("Price-list cycle at " + list.productPriceListId)
+    const rules = rows(P + "ProductPriceRule", {productPriceListId: list.productPriceListId}).sort(
+        (a, b) => Number(a.sequenceNum) - Number(b.sequenceNum) || String(a.productPriceRuleId).localeCompare(String(b.productPriceRuleId))
     )
     for (const rule of rules) {
         const eligible = eligibleRule(rule, c)
         step(c, {
             kind: "rule-candidate",
             sourceEntity: P + "ProductPriceRule",
-            sourceId: rule.priceRuleId,
+            sourceId: rule.productPriceRuleId,
             eligible,
             reason: eligible ? "First eligible rule in sequence" : "Selector, tier, geography or effective date differs"
         })
@@ -553,13 +544,13 @@ function evaluate(list, c, path = []) {
                 Object.assign({}, c, {priceUomId: list.priceUomId}),
                 fallback(Object.assign({}, c, {priceUomId: list.priceUomId}), rule.basePriceTypeEnumId)
             )
-            if (!source) throw new Error("Missing " + rule.basePriceTypeEnumId + " base for rule " + rule.priceRuleId)
+            if (!source) throw new Error("Missing " + rule.basePriceTypeEnumId + " base for rule " + rule.productPriceRuleId)
             base = source.price
         } else if (rule.baseType === "list") {
             const nested = listOf(c, rule.basePriceListId)
             if (!listEligible(nested, c))
                 throw new Error("Base list " + rule.basePriceListId + " is not effective for this context")
-            source = evaluate(nested, Object.assign({}, c, {priceUomId: nested.priceUomId}), path.concat(list.priceListId))
+            source = evaluate(nested, Object.assign({}, c, {priceUomId: nested.priceUomId}), path.concat(list.productPriceListId))
             if (!source) throw new Error("No eligible rule in base list " + rule.basePriceListId)
             base = conversion(source.price, nested.priceUomId, list.priceUomId, c.validDate, c)
         } else if (rule.baseType === "standard") {
@@ -579,12 +570,12 @@ function evaluate(list, c, path = []) {
         let bounded = rounded
         if (rule.minimumPrice != null && bounded.compare(rule.minimumPrice) < 0) bounded = toDecimal(rule.minimumPrice)
         if (rule.maximumPrice != null && bounded.compare(rule.maximumPrice) > 0) bounded = toDecimal(rule.maximumPrice)
-        if (bounded.compare(0) < 0) throw new Error("Rule " + rule.priceRuleId + " produces a negative price")
+        if (bounded.compare(0) < 0) throw new Error("Rule " + rule.productPriceRuleId + " produces a negative price")
         if (!hideCost) {
             step(c, {
                 kind: "rule-base",
                 sourceEntity: P + "ProductPriceRule",
-                sourceId: rule.priceRuleId,
+                sourceId: rule.productPriceRuleId,
                 eligible: true,
                 priceUomId: list.priceUomId,
                 afterAmount: input,
@@ -608,8 +599,8 @@ function evaluate(list, c, path = []) {
         return {
             price: conversion(bounded.multiply(unitFactor), list.priceUomId, c.priceUomId, c.validDate, c),
             productPriceId: source?.productPriceId,
-            priceListId: list.priceListId,
-            priceRuleId: rule.priceRuleId,
+            priceListId: list.productPriceListId,
+            priceRuleId: rule.productPriceRuleId,
             taxInPrice: source?.taxInPrice,
             containsCostBase: !!sensitive
         }
@@ -620,7 +611,7 @@ function evaluate(list, c, path = []) {
 // listEligible then keeps to the selling organization's published lists (a rule's base list too).
 function listOf(c, id) {
     if (!c.sellerAuthority) return policy().getList(id)
-    const found = one(P + "ProductPriceList", {priceListId: id})
+    const found = one(P + "ProductPriceList", {productPriceListId: id})
     if (!found) throw new Error("Price list is not available")
     return found
 }
@@ -639,11 +630,11 @@ function applyList(p) {
         const defaults = c.organizationPartyId
             ? rowInEffect(rows(P + "ProductPricingSetting", {organizationPartyId: c.organizationPartyId}), c.validDate)
             : null
-        if (defaults?.defaultPriceListId && c.direction === "sales") {
-            const candidate = getList(defaults.defaultPriceListId)
+        if (defaults?.defaultProductPriceListId && c.direction === "sales") {
+            const candidate = getList(defaults.defaultProductPriceListId)
             if (
                 listEligible(candidate, c) &&
-                rows(P + "ProductPriceRule", {priceListId: candidate.priceListId}).some(r => eligibleRule(r, c))
+                rows(P + "ProductPriceRule", {productPriceListId: candidate.productPriceListId}).some(r => eligibleRule(r, c))
             )
                 selected = candidate
         }
@@ -651,16 +642,16 @@ function applyList(p) {
             for (const list of rows(P + "ProductPriceList").sort(
                 (a, b) =>
                     Number(a.priority || 0) - Number(b.priority || 0) ||
-                    String(a.priceListId).localeCompare(String(b.priceListId))
+                    String(a.productPriceListId).localeCompare(String(b.productPriceListId))
             )) {
                 try {
-                    getList(list.priceListId)
+                    getList(list.productPriceListId)
                 } catch (e) {
                     continue
                 }
                 if (
                     listEligible(list, c) &&
-                    rows(P + "ProductPriceRule", {priceListId: list.priceListId}).some(r => eligibleRule(r, c))
+                    rows(P + "ProductPriceRule", {productPriceListId: list.productPriceListId}).some(r => eligibleRule(r, c))
                 ) {
                     selected = list
                     break
@@ -669,11 +660,11 @@ function applyList(p) {
     }
     if (!selected) return {listModifierApplied: true}
     const result = evaluate(selected, c)
-    if (!result) throw new Error("No eligible rule in price list " + selected.priceListId)
+    if (!result) throw new Error("No eligible rule in price list " + selected.productPriceListId)
     step(c, {
         kind: "list-selected",
         sourceEntity: P + "ProductPriceList",
-        sourceId: selected.priceListId,
+        sourceId: selected.productPriceListId,
         eligible: true,
         afterAmount: result.price,
         priceUomId: c.priceUomId

@@ -132,7 +132,7 @@ function refusals(fromPartyId, toPartyId, options = {}) {
                     "Party " +
                         fromPartyId +
                         " has the event registration " +
-                        registration.registrationId +
+                        registration.eventRegistrationId +
                         " for an occurrence that has not ended; cancel it or wait for the event before merging"
                 )
         }
@@ -154,6 +154,9 @@ function refusals(fromPartyId, toPartyId, options = {}) {
             )
     }
     membershipPlans(fromPartyId, toPartyId)
+    // a campaign's organization is its organizationPartyId (12 #48); an imported MarketingOrganization row is its history
+    if (listOf("mantle.marketing.campaign.MarketingCampaign", {organizationPartyId: fromPartyId}).length)
+        refuse("DEPENDENCY_UNAVAILABLE", "Move the campaign organization before merging")
     for (const row of listOf(CAMPAIGN_PARTY, {partyId: fromPartyId})) {
         if (row.roleTypeId === "MarketingOrganization")
             refuse("DEPENDENCY_UNAVAILABLE", "Move the campaign organization before merging")

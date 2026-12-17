@@ -26,7 +26,7 @@ function validate(p) {
         cfg = importer().kind(p.kindId, s, true),
         allowed = new Set([...cfg.columns.map(c => c.name), ...Object.keys(cfg.fixedParameters)]),
         data = Object.fromEntries(Object.entries(p.rowParameters || {}).filter(([k]) => allowed.has(k))),
-        sources = {registry: map(one("mantle.product.ProductCatalogImportKind", {kindId: p.kindId}))},
+        sources = {registry: map(one("mantle.product.ProductCatalogImportKind", {catalogImportKindId: p.kindId}))},
         warnings = []
     let prepared,
         before = null,
@@ -100,10 +100,10 @@ function validate(p) {
         policy().product(data.productId, s, true)
         if (owner.ownerPartyId !== s.organizationPartyId && !(s.systemAdmin && owner.ownerPartyId === "_NA_"))
             throw new Error("Product is outside the selected import organization")
-        before = one("mantle.product.ProductIdentification", {
-            productId: data.productId,
-            productIdTypeEnumId: data.productIdTypeEnumId
-        })
+        // the product's own identifier of the type (K2: the other ones are rows of the same entity)
+        before = ec.resource
+            .script("component://mr-mantle/service/mantle/product/Identifiers.js")
+            .own(data.productId, data.productIdTypeEnumId)
         requireMode(before)
         const checked = ec.resource
             .script("component://mr-mantle/service/mantle/product/Identifiers.js")

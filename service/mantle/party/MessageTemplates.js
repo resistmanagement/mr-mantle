@@ -63,9 +63,9 @@ const nowMs = () => ms(ec.user.nowTimestamp)
 
 // ===== scope =====
 function scopeOf() {
-    const all = access.systemAdmin() || access.has("MARKETING_ALL_ORGANIZATIONS")
+    const all = access.has("MARKETING_ALL_ORGANIZATIONS")
     const edit = access.has("MESSAGE_TEMPLATE_EDIT")
-    const read = edit || access.has("MESSAGE_TEMPLATE_VIEW") || access.systemAdmin()
+    const read = edit || access.has("MESSAGE_TEMPLATE_VIEW")
     const organizationPartyIds = !read
         ? []
         : all
@@ -599,7 +599,7 @@ function endTemplate(p) {
 // delivery's queued values for its declared variables (nothing else reaches the renderer); suppressed when the template has ended,
 // is not the delivery's organization's, has no content in effect, or a required variable has neither a value nor a fallback.
 function buildDelivery(p) {
-    const delivery = one("mantle.party.MessageDelivery", {deliveryId: text(p.deliveryId)})
+    const delivery = one("mantle.party.MessageDelivery", {messageDeliveryId: text(p.deliveryId)})
     if (!delivery) return {suppress: "The delivery is gone"}
     const template = one(T, {emailTemplateId: delivery.templateKey})
     if (!template || ended(template)) return {suppress: "The template is not in use"}

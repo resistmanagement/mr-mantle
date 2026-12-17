@@ -6,7 +6,7 @@
 const lib = ec.resource.script("component://mr-mantle/service/mantle/account/InvoiceWorkflowLib.js")
 const {find, one, rows, call, denied} = lib
 const C = "mantle.party.ExternalAccessCapability"
-const issuedInvoice = ["InvoiceFinalized", "InvoiceSent", "InvoiceAcked", "InvoicePmtRecvd"]
+const issuedInvoice = ec.resource.script("component://mr-mantle/service/mantle/ledger/InvoiceBalances.js").issuedStatuses
 const closedOrder = ["OrderOpen", "OrderRequested", "OrderProposed", "OrderRejected", "OrderCancelled"]
 // a supplier's quote (Purchasing P11): a purchase order requested of the supplier or proposed by it (F32)
 const quoteStatuses = ["OrderRequested", "OrderProposed"]
@@ -138,7 +138,7 @@ const records = {
         scopePages: {MarketingSurvey: {app: "marketing", path: "/SubmitForm?token=", target: "organization"}},
         page: {app: "support", path: "/Feedback?token="},
         resolve(recordId) {
-            const invitation = one("mantle.party.FormInvitation", {invitationId: recordId})
+            const invitation = one("mantle.party.FormInvitation", {formInvitationId: recordId})
             if (!invitation || ["FinRevoked", "FinSuppressed", "FinFailed", "FinExpired"].includes(invitation.statusEnumId))
                 return null
             if (!internal(invitation.organizationPartyId) || !invitation.partyId || internal(invitation.partyId)) return null
@@ -159,7 +159,7 @@ const records = {
         page: {app: "marketing", path: "/Registration?token="},
         self: true,
         resolve(recordId) {
-            const reservation = recordId ? one("mantle.work.registration.EventReservation", {reservationId: recordId}) : null
+            const reservation = recordId ? one("mantle.work.registration.EventReservation", {eventReservationId: recordId}) : null
             const policy = reservation
                 ? one("mantle.work.registration.EventRegistrationOffer", {eventRegistrationOfferId: reservation.eventRegistrationOfferId})
                 : null
@@ -318,7 +318,7 @@ function create(p) {
     const target = page.target === "organization" || !kind.siteTarget ? record.organizationPartyId : kind.siteTarget(p.recordId)
     const siteId = apps.sitesFor(page.app, target)[0]
     const url = siteId ? apps.pageUrl(siteId, page.app, page.path + encodeURIComponent(token)) : null
-    return {capabilityId: out.capabilityId, token, url, thruDate, organizationPartyId: record.organizationPartyId}
+    return {capabilityId: out.externalAccessCapabilityId, token, url, thruDate, organizationPartyId: record.organizationPartyId}
 }
 // The capability a token names while it is in effect, or null. Every lookup counts against the requester's limit
 // before the lookup, so a requester over it is refused whether its token is good or not.
@@ -399,7 +399,7 @@ function check(p) {
         if (!record || record.organizationPartyId !== row.organizationPartyId || record.partyId !== row.partyId) unavailable()
         return {
             via: "token",
-            capabilityId: row.capabilityId,
+            capabilityId: row.externalAccessCapabilityId,
             recordId: row.recordId,
             recordRevision: row.recordRevision ?? null,
             thruDate: row.thruDate,
@@ -432,7 +432,7 @@ const changeCodeDigest = (linkCapabilityId, code) => tokenDigest("order-change:"
 function openChangeCode(link) {
     return ec.transaction.runRequireNew(null, "The order change code could not be made", () => {
         for (const row of rows(C, {boundCapabilityId: link.capabilityId}))
-            if (!row.revokedDate) call("update#" + C, {capabilityId: row.capabilityId, revokedDate: ec.user.nowTimestamp})
+            if (!row.revokedDate) call("update#" + C, {externalAccessCapabilityId: row.externalAccessCapabilityId, revokedDate: ec.user.nowTimestamp})
         return call("create#" + C, {
             organizationPartyId: link.organizationPartyId,
             partyId: link.partyId,
@@ -445,12 +445,12 @@ function openChangeCode(link) {
             fromDate: ec.user.nowTimestamp,
             thruDate: new Date(Date.now() + CHANGE_CODE_MINUTES * 60000),
             createdByUserId: ec.user.userId || null
-        }).capabilityId
+        }).externalAccessCapabilityId
     })
 }
 // The code's capability while it may still be used (not used, ended or expired), else null.
 function openCode(capabilityId, forUpdate) {
-    const row = capabilityId ? find(C, {capabilityId}).forUpdate(!!forUpdate).one() : null
+    const row = capabilityId ? find(C, {externalAccessCapabilityId: capabilityId}).forUpdate(!!forUpdate).one() : null
     return row && row.scopes === "OrderChange" && row.boundCapabilityId && !row.revokedDate && lib.entityLib.active(row)
         ? row
         : null
@@ -462,7 +462,7 @@ function mintChangeCode(capabilityId) {
     const row = openCode(capabilityId, true)
     if (!row) return null
     const code = ec.user.randomCode(8)
-    call("update#" + C, {capabilityId: row.capabilityId, tokenDigest: changeCodeDigest(row.boundCapabilityId, code)})
+    call("update#" + C, {externalAccessCapabilityId: row.externalAccessCapabilityId, tokenDigest: changeCodeDigest(row.boundCapabilityId, code)})
     return {
         code,
         thruDate: row.thruDate,
@@ -476,24 +476,24 @@ function mintChangeCode(capabilityId) {
 // of the link may be used: none asked, used, ended or expired).
 function useChangeCode(linkCapabilityId, code) {
     const open = rows(C, {boundCapabilityId: linkCapabilityId})
-        .filter(row => row.tokenDigest && openCode(row.capabilityId))
+        .filter(row => row.tokenDigest && openCode(row.externalAccessCapabilityId))
         .sort((a, b) => lib.ms(b.fromDate) - lib.ms(a.fromDate))[0]
     if (!open) return "expired"
     const given = String(code ?? "").trim()
     if (/^[0-9]{8}$/.test(given) && open.tokenDigest === changeCodeDigest(linkCapabilityId, given)) {
-        const locked = openCode(open.capabilityId, true)
+        const locked = openCode(open.externalAccessCapabilityId, true)
         if (!locked || locked.tokenDigest !== open.tokenDigest) return "expired"
-        call("update#" + C, {capabilityId: locked.capabilityId, revokedDate: ec.user.nowTimestamp})
+        call("update#" + C, {externalAccessCapabilityId: locked.externalAccessCapabilityId, revokedDate: ec.user.nowTimestamp})
         return "ok"
     }
     ec.transaction.runRequireNew(null, "The order change code's try could not be counted", () => {
-        const locked = openCode(open.capabilityId, true)
+        const locked = openCode(open.externalAccessCapabilityId, true)
         if (!locked) return
         const tries = Number(locked.failedTries || 0) + 1
         call(
             "update#" + C,
             Object.assign(
-                {capabilityId: locked.capabilityId, failedTries: tries},
+                {externalAccessCapabilityId: locked.externalAccessCapabilityId, failedTries: tries},
                 tries >= CHANGE_CODE_TRIES ? {revokedDate: ec.user.nowTimestamp} : {}
             )
         )
@@ -529,12 +529,12 @@ function requireCapabilityIssuer(row) {
     requirePermissions(kind, row.organizationPartyId, row.scopes)
 }
 function revoke(p) {
-    const row = find(C, {capabilityId: p.capabilityId}).forUpdate(true).one()
+    const row = find(C, {externalAccessCapabilityId: p.capabilityId}).forUpdate(true).one()
     if (!row) denied("CAPABILITY_UNAVAILABLE", "This link is not available")
     requireCapabilityIssuer(row)
     if (!row.revokedDate)
-        call("update#" + C, {capabilityId: row.capabilityId, revokedDate: ec.user.nowTimestamp, revokedByUserId: ec.user.userId})
-    return {capabilityId: row.capabilityId, revoked: true}
+        call("update#" + C, {externalAccessCapabilityId: row.externalAccessCapabilityId, revokedDate: ec.user.nowTimestamp, revokedByUserId: ec.user.userId})
+    return {capabilityId: row.externalAccessCapabilityId, revoked: true}
 }
 // End a record's links in effect for a scope made by one kind of issuer (the organization, or a contact; null for both); the
 // caller has checked who may. A new pay link replaces its issuer kind's earlier ones, never the other kind's.
@@ -546,7 +546,7 @@ function revokeActive(recordType, recordId, scope, issuerKind = "organization") 
             scopeList(row.scopes).includes(scope) &&
             (issuerKind == null || (row.issuerKind || "organization") === issuerKind)
         )
-            call("update#" + C, {capabilityId: row.capabilityId, revokedDate: ec.user.nowTimestamp, revokedByUserId: ec.user.userId})
+            call("update#" + C, {externalAccessCapabilityId: row.externalAccessCapabilityId, revokedDate: ec.user.nowTimestamp, revokedByUserId: ec.user.userId})
 }
 // The links of a record, newest first, without their tokens.
 function list(p) {
@@ -555,13 +555,96 @@ function list(p) {
     else requireIssuer(p.recordType, p.recordId)
     const now = Date.now()
     return found.map(row => ({
-        capabilityId: row.capabilityId,
+        capabilityId: row.externalAccessCapabilityId,
         scopes: row.scopes,
         fromDate: row.fromDate,
         thruDate: row.thruDate,
         revokedDate: row.revokedDate,
         active: !row.revokedDate && lib.ms(row.thruDate) > now
     }))
+}
+// The links in effect a user may end, newest first, without their tokens (Big-Reviews1 6.10): those the user made, or with
+// all every one whose issuing permission the user holds in its organization, the same rule revoke() asks. Each with its
+// record, outside party, scopes, dates and maker; a link of a kind or organization the user may not issue for is left out,
+// not refused. The read is narrowed first to the record kinds the user holds a permission of and, unless the user sees
+// every organization, to the user's organizations; at most 200 are listed of the newest 1000 so narrowed, and truncated
+// says when more were left unread. {capabilityList, truncated}
+function issued(p) {
+    const cf = ec.entity.conditionFactory
+    const holds = permissions => permissions.some(permission => lib.entityLib.access.has(permission))
+    const kinds = Object.keys(records).filter(
+        name => holds(records[name].permissions || []) || Object.values(records[name].scopePermissions || {}).some(holds)
+    )
+    if (!kinds.length || !ec.user.userId) return {capabilityList: [], truncated: false}
+    let query = find(C, {})
+        .condition("revokedDate", "is-null", null)
+        .condition(cf.makeCondition("thruDate", "greater", ec.user.nowTimestamp))
+        .condition("recordType", "in", kinds)
+    if (!p.all) query = query.condition("createdByUserId", ec.user.userId)
+    if (!lib.access.systemAdmin() && !lib.entityLib.access.has("ACCOUNTING_ALL_ORGANIZATIONS")) {
+        const partyId = ec.user.userAccount?.partyId
+        const orgIds = partyId
+            ? Array.from(call("mantle.party.PartyServices.get#PartyOrganizationInfo", {partyId}).userOrgIds || [])
+            : []
+        if (!orgIds.length) return {capabilityList: [], truncated: false}
+        query = query.condition("organizationPartyId", "in", orgIds)
+    }
+    const READ = 1000
+    const candidates = Array.from(query.orderBy("-fromDate").limit(READ + 1).list())
+    let truncated = candidates.length > READ
+    const mayIssue = new Map()
+    const found = []
+    const read = candidates.slice(0, READ)
+    for (const [index, row] of read.entries()) {
+        const key = [row.recordType, row.organizationPartyId, row.scopes].join("|")
+        if (!mayIssue.has(key)) {
+            let allowed = false
+            ec.message.pushErrors()
+            try {
+                requireCapabilityIssuer(row)
+                allowed = !ec.message.hasError()
+            } catch (error) {
+                allowed = false
+            } finally {
+                ec.message.clearErrors()
+                ec.message.popErrors()
+            }
+            mayIssue.set(key, allowed)
+        }
+        if (!mayIssue.get(key)) continue
+        found.push(row)
+        if (found.length >= 200) {
+            truncated = truncated || index < read.length - 1
+            break
+        }
+    }
+    const names = lib.entityLib.partyNames(found.flatMap(row => [row.partyId, row.organizationPartyId]))
+    const users = new Map()
+    const userName = userId => {
+        if (!userId) return null
+        if (!users.has(userId)) {
+            const account = one("moqui.security.UserAccount", {userId})
+            users.set(userId, account ? account.userFullName || account.username : userId)
+        }
+        return users.get(userId)
+    }
+    const capabilityList = found.map(row => ({
+        capabilityId: row.externalAccessCapabilityId,
+        recordType: row.recordType,
+        recordId: row.recordId,
+        organizationPartyId: row.organizationPartyId,
+        organizationName: names[row.organizationPartyId] || row.organizationPartyId,
+        partyId: row.partyId,
+        partyName: names[row.partyId] || null,
+        scopes: row.scopes,
+        issuerKind: row.issuerKind || "organization",
+        fromDate: row.fromDate,
+        thruDate: row.thruDate,
+        createdByUserId: row.createdByUserId || null,
+        createdByName: userName(row.createdByUserId),
+        active: true
+    }))
+    return {capabilityList, truncated}
 }
 // An invitation to an app's pages bound to an outside party (a customer for Billing, a supplier for Supplier): an
 // internal user with the record kind's permission in the organization the app serves. Redeeming it (redeem#Invitation)
@@ -600,7 +683,7 @@ function invite(p) {
     const invitationId = ec.user.randomString(32)
     const expiresAt = new Date(Date.now() + 14 * 86400000)
     call("create#mantle.public.PublicSiteInvitation", {
-        invitationId,
+        publicSiteInvitationId: invitationId,
         siteId,
         tokenHash: ec.user.singleUseCodeHash(token),
         emailHash: ec.user.singleUseCodeHash(email),
@@ -614,7 +697,7 @@ function invite(p) {
             )
         ]),
         inviterPartyId: ec.user.userAccount?.partyId,
-        expiresAt
+        expireDate: expiresAt
     })
     return {
         invitationId,
@@ -633,7 +716,7 @@ function bindContact(partyId, scopes) {
         const current = rows(G, key).find(row => lib.entityLib.active(row))
         if (!current) call("create#" + G, {...key, administrator, fromDate: ec.user.nowTimestamp})
         else if (administrator && current.administrator !== "Y")
-            call("update#" + G, {contactGrantId: current.contactGrantId, administrator})
+            call("update#" + G, {externalAccessContactId: current.externalAccessContactId, administrator})
     }
 }
 ;({
@@ -654,6 +737,7 @@ function bindContact(partyId, scopes) {
     revoke,
     revokeActive,
     list,
+    issued,
     // Sales P13: the quote scopes of the SalesOrder kind
     quoteScopes,
     // SEC-PSS-23: an order link's emailed code

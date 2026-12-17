@@ -4,7 +4,8 @@
 // the designer writes only through store#SitePage; the exact-version rule (a saved version is not live until published) and
 // the window (scheduled, withdrawn); the publication job's revalidation as the author (a lost grant leaves the old version
 // live, with a readiness finding); navigation validation (a draft product, another scheme, a private BOSS link, a reserved
-// path, a loop, a redirect off the site) and the live menu and redirect; the generation each publication advances.
+// path, a loop, a redirect off the site, an old path of Smithy's table) and the live menu and redirect; the generation
+// each publication advances.
 // Standalone: spec-local organizations, users, store, products and a published site with a Shop mount; artifact
 // authorization disabled (the rules are the services' own checks). Run: ./moq test mr-mantle --spec SitePages
 const T = "mantle.public.ThemeServices."
@@ -90,7 +91,7 @@ const key = () => prefix + "-" + Math.random().toString(36).slice(2, 12)
 const generation = () => Number(one("mantle.public.PublicSite", {siteId: ids.site}).generation || 0)
 // the live page as a visitor reads it (SiteServices' input map)
 const live = input => run(null, SS + "get#SitePage", {input: Object.assign({siteId: ids.site}, input)})
-const page = sitePageId => one("mantle.public.PublicSitePage", {sitePageId})
+const page = sitePageId => one("mantle.public.PublicSitePage", {publicSitePageId: sitePageId})
 const publish = (username, sitePageId, extra = {}) =>
     run(username, SS + "publish#SitePage", {
         input: Object.assign(
@@ -119,11 +120,11 @@ spec({
                 [ids.site, ids.store],
                 [ids.otherSite, ids.other]
             ]) {
-                make("mantle.public.PublicSite", {siteId, name: "Pages site " + siteId, state: "published", generation: 0})
+                make("mantle.public.PublicSite", {siteId, name: "Pages site " + siteId, statusId: "PsiPublished", generation: 0})
                 make("mantle.public.PublicSiteApp", {
                     siteId,
                     appMountId: "shop",
-                    app: "shop",
+                    appCode: "shop",
                     pathPrefix: "/",
                     enabled: "Y",
                     targetId: storeId
@@ -132,7 +133,7 @@ spec({
             make("mantle.public.PublicSiteApp", {
                 siteId: ids.site,
                 appMountId: "account",
-                app: "account",
+                appCode: "account",
                 pathPrefix: "/account",
                 enabled: "Y"
             })
@@ -190,12 +191,12 @@ feature("the Forum's guidelines page binds and reads by its role as before, and 
         const row = system(() =>
             ec.entity
                 .find("mantle.public.PublicSitePage")
-                .condition({siteId: ids.site, pageRole: "guidelines"})
+                .condition({siteId: ids.site, pageRoleEnumId: "PsprGuidelines"})
                 .disableAuthz()
                 .one()
         )
         const listed = run(users.designer, T + "find#SitePages", {siteId: ids.site})
-        const edit = run(users.designer, T + "store#SitePage", {sitePageId: row.sitePageId, title: "Changed"})
+        const edit = run(users.designer, T + "store#SitePage", {sitePageId: row.publicSitePageId, title: "Changed"})
         const role = run(users.designer, T + "store#SitePage", {
             siteId: ids.site,
             title: "About",
@@ -209,9 +210,9 @@ feature("the Forum's guidelines page binds and reads by its role as before, and 
         bound.result.revision == 1
         read.result.page.body.includes("Be kind")
         read.result.page.pageRole == "guidelines"
-        !!row.sitePageId
+        !!row.publicSitePageId
         row.appMountId == null
-        !listed.pages.some(p => p.sitePageId == row.sitePageId)
+        !listed.pages.some(p => p.sitePageId == row.publicSitePageId)
         code(edit) == "RECORD_UNAVAILABLE"
         code(role) == "ROLE_RESERVED"
     }
@@ -378,7 +379,7 @@ feature(
             const waiting = live({pageRole: "returns"})
             const due = () =>
                 system(() =>
-                    call("update#mantle.public.PublicSitePage", {sitePageId: state.pageId, scheduledFromDate: Date.now() - 1000})
+                    call("update#mantle.public.PublicSitePage", {publicSitePageId: state.pageId, scheduledFromDate: Date.now() - 1000})
                 )
             due()
             const before = generation()
@@ -527,6 +528,29 @@ feature(
     }
 )
 
+feature("a redirect's old path is refused when Smithy's table of old paths has it, in any case (R:B2-11)", {
+    when() {
+        system(() =>
+            make("mantle.smithy.SmithyRedirect", {
+                smithyRedirectId: prefix + "_CODE_OLD",
+                siteId: ids.site,
+                oldPath: "/old-code",
+                targetPath: "/pages/returns",
+                sourceEnumId: "SrsManual"
+            })
+        )
+        const redirect = oldPath =>
+            nav(users.merchandiser, {
+                redirect: {oldPath, destinationTypeEnumId: "SdtPath", destinationValue: "/pages/returns"}
+            })
+        return {taken: redirect("/OLD-code"), free: redirect("/old-code-2")}
+    },
+    then({taken, free}) {
+        code(taken) == "REDIRECT_TAKEN"
+        free.error == ""
+    }
+})
+
 feature(
     "a published menu and redirect are live, a page a menu links to needs confirming to withdraw, and each publication advances the generation",
     {
@@ -617,11 +641,11 @@ feature("a scheduled redirect whose author can no longer sign in fails at its da
             operationKey: key()
         })
         const account = disabled => system(() => call("update#moqui.security.UserAccount", {userId: users.publisher, disabled}))
-        system(() => call("update#mantle.public.PublicSiteRedirect", {redirectId: saved.redirectId, fromDate: Date.now() - 1000}))
+        system(() => call("update#mantle.public.PublicSiteRedirect", {publicSiteRedirectId: saved.redirectId, fromDate: Date.now() - 1000}))
         account("Y")
         const job = run("john.doe", T + "run#ScheduledSitePublications", {})
         account("N")
-        const failed = one("mantle.public.PublicSiteRedirect", {redirectId: saved.redirectId})
+        const failed = one("mantle.public.PublicSiteRedirect", {publicSiteRedirectId: saved.redirectId})
         // its from date has passed: published again it is live from now
         const again = run(users.publisher, T + "publish#SiteNavigation", {
             siteId: ids.site,
@@ -630,9 +654,12 @@ feature("a scheduled redirect whose author can no longer sign in fails at its da
             operationKey: key()
         })
         const resolved = run(null, SS + "resolve#SiteRedirect", {input: {siteId: ids.site, path: "/old-d"}})
-        return {scheduled, job, failed, again, resolved}
+        return {saved, scheduled, job, failed, again, resolved}
     },
     then(r) {
+        // the parameter and the answer keep redirectId; the row is keyed by publicSiteRedirectId (K3)
+        r.failed.publicSiteRedirectId == r.saved.redirectId
+        r.again.redirectId == r.saved.redirectId
         r.scheduled.state == "scheduled"
         r.job.error == ""
         r.failed.publicationStateEnumId == "SpsFailed"
@@ -650,7 +677,7 @@ feature(
             const version = (fromDate, thruDate, publicationStateEnumId = "SpsScheduled") =>
                 system(() =>
                     make("mantle.public.PublicSiteNavigationVersion", {
-                        navigationId: state.navigationId,
+                        publicSiteNavigationId: state.navigationId,
                         fromDate,
                         thruDate,
                         draftRevision: 4,
@@ -682,7 +709,7 @@ feature(
             })
             system(() =>
                 call("update#mantle.public.PublicSiteRedirect", {
-                    redirectId: saved.redirectId,
+                    publicSiteRedirectId: saved.redirectId,
                     fromDate: past,
                     thruDate: past + 1000
                 })
@@ -690,7 +717,7 @@ feature(
             const job = run("john.doe", T + "run#ScheduledSitePublications", {})
             const savedVersion = row => one("mantle.public.PublicSiteNavigationVersion",
                 {publicSiteNavigationVersionId: row.publicSiteNavigationVersionId})
-            const redirect = one("mantle.public.PublicSiteRedirect", {redirectId: saved.redirectId})
+            const redirect = one("mantle.public.PublicSiteRedirect", {publicSiteRedirectId: saved.redirectId})
             return {job, passed: savedVersion(expired), due: savedVersion(pending), old: savedVersion(replaced), retry, ambiguous, redirect}
         },
         then(r) {
@@ -730,7 +757,7 @@ feature(
                     make("mantle.public.PublicSiteApp", {
                         siteId,
                         appMountId: "marketing",
-                        app: "marketing",
+                        appCode: "marketing",
                         pathPrefix: "/marketing",
                         enabled: "Y",
                         targetId: target
@@ -864,9 +891,11 @@ feature(
                 decision: "approve"
             })
             const after = run(author, R, {sitePageId})
-            const decision = one("mantle.marketing.campaign.MarketingDecision", {
-                marketingDecisionId: approved.marketingDecisionId
-            })
+            const decision = Object.assign(
+                {},
+                one("mantle.approval.ApprovalDecision", {approvalDecisionId: approved.approvalDecisionId}),
+                {approval: one("mantle.approval.Approval", {approvalId: approved.approvalId})}
+            )
             const saved = run(author, T + "store#SitePage", {sitePageId, pageText: "# Spring\n\nThirty percent off.\n"})
             const changed = run(author, R, {sitePageId})
             const stale = run(approver, C + "decide#MarketingApproval", {
@@ -905,7 +934,8 @@ feature(
             r.approved.error == "" &&
                 r.after.review.approved == true &&
                 r.after.review.stateText.startsWith("Approved at version")
-            r.decision.targetVersionName == r.after.review.versionName && r.decision.targetKindEnumId == "MdtPage"
+            r.decision.decisionEnumId == "AdrApproved" && r.decision.approval.approvalKindEnumId == "MakPage"
+            Number(r.decision.approval.recordRevision) == r.revision && r.decision.approval.statusId == "ApvApproved"
             r.saved.error == "" && r.changed.review.revision == r.revision + 1 && r.changed.review.approved == false
             r.changed.review.stateText.startsWith("Not reviewed at version") && r.changed.capabilities.canRequest == true
             code(r.stale) == "STALE_REVISION"

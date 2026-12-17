@@ -4,6 +4,9 @@ const lib = ec.resource.script("component://mr-mantle/service/mantle/account/Inv
 const guard = ec.resource.script("component://mr-mantle/service/mantle/ledger/PostingGuard.js")
 const {find, one, rows, call, denied, has} = lib
 const books = ec.resource.script("component://mr-mantle/service/mantle/account/InvoiceOrganizations.js")
+const balances = ec.resource.script("component://mr-mantle/service/mantle/ledger/InvoiceBalances.js")
+// a book's approval on the one approval model (AakInvoice, AakPayable) and the invoice's contributors
+const approvals = ec.resource.script("component://mr-mantle/service/mantle/account/InvoiceApprovals.js")
 const I = lib.invoiceEntity
 const T = "mantle.ledger.transaction.AcctgTrans"
 const draftStatuses = ["InvoiceInProcess", "InvoiceIncoming", "InvoiceReceived"]
@@ -23,7 +26,7 @@ function intercompanyBill(found) {
     return (
         !found.receivable &&
         !!books.side(record.invoiceId, null, "receivable") &&
-        ["InvoiceFinalized", "InvoiceSent", "InvoiceAcked"].includes(record.statusId)
+        balances.openStatuses.includes(record.statusId)
     )
 }
 // A posting of the invoice that stands (posted, neither a reversal nor reversed), of one organization or any.
@@ -36,13 +39,10 @@ function livePosting(invoiceId, organizationPartyId = null) {
 // person calls them (a screen, REST): the side's edit permission in an organization the user works in (lib.writeInvoice,
 // as store#InvoiceDraft* check), and, unless closed (update#InvoiceClosed's fields, an issued invoice's line), a draft with
 // no posting that stands. A call from another Mantle service is that service's to check, as PostingGuard.requirePostedEdit
-// reads the stack, and so is a call with no user (a data load, a job: holdScopeRefusal's rule); with personOnly (create#
+// asks it (EntityLib.personCall), and so is a call with no user (a data load, a job: holdScopeRefusal's rule); with personOnly (create#
 // and delete#InvoiceItem, which Mantle's own services call on invoices of every kind) such a call skips the posting check too.
 function legacyEdit(p) {
-    const beneath = Array.from(ec.artifactExecution.getStackArray() || [])
-        .filter(frame => frame.typeEnumId === "AT_SERVICE")
-        .slice(1)
-    const person = !!ec.user.userId && !beneath.some(frame => String(frame.name).startsWith("mantle."))
+    const person = lib.entityLib.personCall()
     if (person) lib.writeInvoice({invoiceId: p.invoiceId, organizationPartyId: p.organizationPartyId || null})
     if (p.lastUpdatedStamp != null) lib.revision(one(I, {invoiceId: p.invoiceId}), p.lastUpdatedStamp)
     if (!p.closed && (person || !p.personOnly) && livePosting(p.invoiceId))
@@ -127,9 +127,10 @@ function capabilities(found, totals) {
     const draft = draftStatuses.includes(record.statusId) && (found.receivable || record.statusId !== "InvoiceInProcess")
     const intercompany = intercompanyBill(found)
     const preference = draft || intercompany ? lib.policy.preference(found.organizationPartyId) : null
+    // a rule of the book's kind that applies, or the default step where the organization approves its invoices
     const approvalRequired =
         draft &&
-        (!found.receivable || preference.invoiceApprovalRequired === "Y" || creditNeedsApprover(found)) &&
+        (!found.receivable || bookNeedsApproval(record, found) || creditNeedsApprover(found)) &&
         !approvedNow(record)
     const canFinalize = canEdit && draft && !approvalRequired
     const approveRefusal = draft || intercompany ? approvalRefusal(record, preference) : null
@@ -138,7 +139,7 @@ function capabilities(found, totals) {
     const canChangeExistingState =
         canEdit && totals.appliedPayments.isZero() && !posted && changeableStatuses.includes(record.statusId)
     return {
-        canReadLedger: lib.access.systemAdmin() || ["ACCOUNTING_VIEW", "ACCOUNTING_GL_POST", "ACCOUNTING_ADMIN"].some(has),
+        canReadLedger: ["ACCOUNTING_VIEW", "ACCOUNTING_GL_POST", "ACCOUNTING_ADMIN"].some(has),
         canDraftEdit: canEdit && draft && !posted,
         approvalRequired,
         canApprove: (draft || intercompany) && !approveRefusal,
@@ -190,31 +191,22 @@ function check(p) {
     return {}
 }
 
-// The users who changed a draft (draftChangedByUserIds), with the current user added: none of them approves it (SEC-BOS-126).
-const changersOf = value =>
-    String(value || "")
-        .split(",")
-        .map(id => id.trim())
-        .filter(Boolean)
+// A user who changed a draft is a contributor of the invoice (ApprovalContributor), and the approvals of its books no longer
+// hold (voided): none of its contributors approves it (SEC-BOS-126).
 function recordChange(p) {
     const userId = ec.user.userId
     if (!userId) return {}
-    for (const record of books.forInvoice(p.invoiceId)) {
-        const changers = changersOf(record.draftChangedByUserIds)
-        if (!changers.includes(userId)) changers.push(userId)
-        books.set({invoiceId:record.invoiceId,organizationPartyId:record.organizationPartyId,direction:record.direction,
-            draftChangedByUserIds:changers.join(","), approvedSourceVersion:null})
-    }
+    approvals.contributeInvoice(p.invoiceId)
+    approvals.invoiceChanged(p.invoiceId)
     return {}
 }
-function changedByCurrentUser(record) {
-    return record.draftedByUserId === ec.user.userId || changersOf(record.draftChangedByUserIds).includes(ec.user.userId)
-}
+const changedByCurrentUser = record => !!approvals.contributionOf(approvals.INVOICE, record.invoiceId)
 // The user's own changes refuse its approval: its creator and anyone who changed its lines, amounts or header since
 // (SEC-BOS-126), unless the organization allows self-approval.
 function selfApprovalRefusal(record, preference) {
-    if (preference.allowAccountingSelfApproval === "Y" || !changedByCurrentUser(record)) return null
-    return changersOf(record.draftChangedByUserIds).includes(ec.user.userId)
+    const contribution = approvals.contributionOf(approvals.INVOICE, record.invoiceId)
+    if (preference.allowAccountingSelfApproval === "Y" || !contribution) return null
+    return contribution === "changer"
         ? "You changed this invoice; another finance approver must approve it"
         : "Another finance approver must approve this invoice"
 }
@@ -223,33 +215,55 @@ function approvalRefusal(record, preference) {
     if (!has("INVOICE_APPROVE")) return "A finance approver must approve this invoice"
     return selfApprovalRefusal(record, preference)
 }
+// The user's approval of the invoice's book: true when it is complete (every step the organization's rules ask approved), false
+// when another approver's step waits (the user's decision is kept, and the invoice stays as it is).
 function approve(scope, preference) {
     lib.requirePermission("INVOICE_APPROVE")
     const record = scope.record
     const selfApproved = changedByCurrentUser(record)
     const refusal = selfApprovalRefusal(record, preference)
     if (refusal) denied("SELF_APPROVAL_DENIED", refusal)
-    recordApproval(record, selfApproved)
+    return recordApproval(record, selfApproved).complete
 }
-// The approver of this version of an invoice on its organization's book, with the book's new status where one is given.
-function recordApproval(record, selfApproved, change = {}) {
-    books.set({
-        invoiceId: record.invoiceId,
-        organizationPartyId: record.organizationPartyId,
-        direction: record.direction,
-        approvedByUserId: ec.user.userId || null,
-        approvedDate: ec.user.nowTimestamp,
-        approvedSourceVersion: lib.fingerprint(record),
-        isSelfApproved: selfApproved ? "Y" : "N",
-        ...change
-    })
+// The approver of this version of an invoice on its organization's book (an approval of the one model at the draft's
+// fingerprint: AakInvoice or AakPayable: the engine's request and decision where the kind requires one, else recorded), with
+// the book's new status where one is given once the approval is complete. source: AdsPerson, or AdsImport for an opening
+// bill; recorded: the user's decision recorded though a step applies (R39's payer of a bill its organization does not approve).
+function recordApproval(record, selfApproved, change = {}, source = "AdsPerson", recorded = false) {
+    const decided = approvals.approveBook(record, selfApproved, source, recorded)
+    if (decided.complete && Object.keys(change).length)
+        books.set({
+            invoiceId: record.invoiceId,
+            organizationPartyId: record.organizationPartyId,
+            direction: record.direction,
+            ...change
+        })
+    return decided
 }
 const payable = p => books.project(one(I, {invoiceId: p.invoiceId}), books.requireSide(p.invoiceId, p.organizationPartyId, "payable"))
-// A received bill approved as a step of another Mantle service, which checked its caller (a pay period's invoices, a
-// return's credit): the user running it is the approver, and with no user (a job) the approval names none.
+// A received bill approved as a step of another Mantle service, which checked its caller (a return's credit, respond#ReturnItems):
+// the user running it is the approver, and with no user (a job) the approval names none. Where the organization requires
+// invoice approval it is approved as any of its bills is: by a finance approver (INVOICE_APPROVE) who did not draft or change
+// it, or by one who did only where the organization allows self-approval (APPROVAL_REQUIRED, SELF_APPROVAL_DENIED: the
+// response, and the credit it would pay out, are refused). A return's credit is no longer approved regardless.
 function approveBill(p) {
     const record = payable(p)
-    recordApproval(record, !!ec.user.userId && changedByCurrentUser(record), {statusId: "InvoiceApproved"})
+    const preference = lib.policy.preference(record.organizationPartyId)
+    // a rule of the kind that applies to the bill (its amount band), or the default step where the organization approves its
+    // bills: not the switch alone
+    const required = approvals.approvalRequired(record)
+    if (required) {
+        if (!ec.user.userId || !has("INVOICE_APPROVE"))
+            denied("APPROVAL_REQUIRED", "Bill " + record.invoiceId + " is not approved: a finance approver must approve it")
+        const refusal = selfApprovalRefusal(record, preference)
+        if (refusal) denied("SELF_APPROVAL_DENIED", refusal)
+    }
+    // where the organization does not approve its bills, the calling service's step is the approval, recorded as its user's
+    const decided = recordApproval(record, !!ec.user.userId && changedByCurrentUser(record), {statusId: "InvoiceApproved"},
+        "AdsPerson", !required)
+    // a step of the step's caller cannot wait for another approver: its response and payout are refused instead
+    if (!decided.complete)
+        denied("APPROVAL_REQUIRED", "Bill " + record.invoiceId + " needs another approver's approval before it is approved")
 }
 // A payment of a received bill nobody approved (R39): refused where the organization requires invoice approval. Where it does
 // not, the payer is its approver, marked self-approved, by the permission, the checks, the posting and the budget conversion
@@ -264,7 +278,9 @@ function approveByPayer(p) {
         find("mantle.account.invoice.InvoiceOrganization", key).useCache(false).forUpdate(true).one())
     if (["InvoiceApproved", "InvoicePmtSent", "InvoiceBilledThrough"].includes(record.statusId)) return
     const bill = "Bill " + record.invoiceId
-    if (lib.policy.preference(record.organizationPartyId).invoiceApprovalRequired === "Y")
+    // a rule of the kind applies to the bill (its amount band, the organization's rules), or the default step where the
+    // organization approves its bills: its approvers decide it, never its payer; the payer is recorded only where none applies
+    if (approvals.approvalRequired(record))
         denied("APPROVAL_REQUIRED", bill + " is not approved: a finance approver must approve it before it is paid")
     // a bill still being entered is approved once received; its payment waits for it (apply#PaymentForInvoice)
     if (record.statusId === "InvoiceIncoming") return
@@ -276,7 +292,7 @@ function approveByPayer(p) {
     period(scope)
     if (intercompanyBill(scope)) requireSellerPosting(scope)
     requireComplete(scope)
-    recordApproval(record, true, {statusId: "InvoiceApproved", statusId_changeReason: "Approved by its payer"})
+    recordApproval(record, true, {statusId: "InvoiceApproved", statusId_changeReason: "Approved by its payer"}, "AdsPerson", true)
     requirePosting(scope)
     call("mantle.other.BudgetServices.convert#Commitment", {invoiceId: record.invoiceId})
 }
@@ -298,7 +314,18 @@ function creditNeedsApprover(scope) {
         record.invoiceId
     )
 }
-const approvedNow = record => !!record.approvedByUserId && record.approvedSourceVersion === lib.fingerprint(record)
+const approvedNow = record => approvals.approvedNow(record)
+// A book needs an approval now: a rule of its kind applies, or the default step (InvoiceApprovals.js approvalRequired).
+const bookNeedsApproval = (record, scope) =>
+    approvals.approvalRequired({
+        invoiceId: record.invoiceId,
+        organizationPartyId: scope.organizationPartyId || record.organizationPartyId,
+        direction: scope.receivable ? "receivable" : "payable"
+    })
+// The states of a delivery that let an invoice be marked sent: one on its way or out (queued, sending, waiting to be tried
+// again, sent, uncertain and waiting for review), never one that failed for good or was suppressed: a terminal failure leaves
+// the customer with nothing, and "sent" starts the dunning and due clocks.
+const deliveredStates = ["MdsQueued", "MdsSending", "MdsRetry", "MdsSent", "MdsUncertain"]
 // The target status of each action, after its checks.
 const transitions = {
     approve: issue,
@@ -313,7 +340,15 @@ const transitions = {
     sent: scope => {
         if (scope.record.statusId !== "InvoiceFinalized")
             denied("STATE_TRANSITION_INVALID", "Only a finalized invoice can be marked sent")
-        if (!find("mantle.account.invoice.InvoiceEmailMessage", {invoiceId: scope.record.invoiceId}).count())
+        // sent: a message filed with it (InvoiceEmailMessage), or a delivery of it in the outbound ledger, which a send that is
+        // queued and not yet attempted has before any message (M7, InvoiceDelivery.js)
+        const invoiceId = scope.record.invoiceId
+        if (
+            !find("mantle.account.invoice.InvoiceEmailMessage", {invoiceId}).count() &&
+            !find("mantle.party.MessageDelivery", {recordEntityName: "mantle.account.invoice.Invoice", recordId: invoiceId})
+                .condition("stateEnumId", "in", deliveredStates)
+                .count()
+        )
             denied("DELIVERY_REQUIRED", "Send this invoice before marking it sent")
         return "InvoiceSent"
     },
@@ -402,20 +437,20 @@ function issue(scope, p, preference, action) {
         lib.requirePermission("INVOICE_APPROVE")
         const refusal = selfApprovalRefusal(record, preference)
         if (refusal) denied("SELF_APPROVAL_DENIED", refusal)
-        approve(scope,preference)
-        return "InvoiceApproved"
+        // with another approver's step waiting the bill stays as it is
+        return approve(scope, preference) ? "InvoiceApproved" : null
     }
     if (!draftStatuses.includes(record.statusId) || (!scope.receivable && record.statusId === "InvoiceInProcess"))
         denied("STATE_TRANSITION_INVALID", "This invoice cannot be finalized now")
     requireComplete(scope)
     // A sales invoice gets its tax lines before it is issued; one whose tax cannot be calculated is refused (AC-08).
     if (scope.receivable) call("mantle.other.TaxServices.calculate#InvoiceSalesTax", {invoiceId: record.invoiceId})
-    if (action === "approve" || !scope.receivable) approve(scope, preference)
-    else if (creditNeedsApprover(scope) && !approvedNow(record)) approve(scope, preference)
-    else if (
-        preference.invoiceApprovalRequired === "Y" &&
-        (!record.approvedByUserId || record.approvedSourceVersion !== lib.fingerprint(record))
-    )
+    // with another approver's step waiting the invoice stays as it is (its decision kept)
+    if (action === "approve" || !scope.receivable) {
+        if (!approve(scope, preference)) return null
+    } else if (creditNeedsApprover(scope) && !approvedNow(record)) {
+        if (!approve(scope, preference)) return null
+    } else if (bookNeedsApproval(record, scope) && !approvedNow(record))
         denied("APPROVAL_REQUIRED", "A finance approver must approve this version before it is finalized")
     return scope.receivable ? "InvoiceFinalized" : "InvoiceApproved"
 }
@@ -466,6 +501,20 @@ function changeState(p) {
     const preference = lib.policy.preference(scope.organizationPartyId)
     if (action !== "sent") period(scope)
     const target = transitions[action](scope, p, preference, action)
+    // an approval whose other steps wait: the user's decision is kept and the invoice stays as it is
+    if (target == null) {
+        const waiting = {
+            invoiceId: record.invoiceId,
+            organizationPartyId: scope.organizationPartyId,
+            statusId: record.statusId,
+            lastUpdatedStamp: record.lastUpdatedStamp,
+            sourceVersion: lib.fingerprint(record),
+            reasonCode: "APPROVAL_WAITING",
+            alreadyApplied: false
+        }
+        if (operation) lib.complete(operation, I, record.invoiceId, waiting)
+        return waiting
+    }
     const statusId_changeReason = p.changeReason || (target === "InvoiceApproved" && intercompanyBill(scope)
         ? "Intercompany bill approved for " + scope.organizationPartyId : "Invoice " + action)
     if (target === "InvoiceReceived" && record.statusId==="InvoiceCancelled")
@@ -706,8 +755,9 @@ function applyCredit(p) {
 }
 
 // The receivables of an organization the user may read: its customer invoices, linked customer credits and customer
-// credits, private counterparties of other users left out, filtered in the query.
-function receivableQuery(p) {
+// credits, private counterparties of other users left out, filtered in the query. The Overdue queue's condition is read
+// once (Aging.overdue) and given back as overdue, for a second query of the same request.
+function receivableQuery(p, overdue = null) {
     if (!has("ACCOUNTING_VIEW") && !has("ACCOUNTING_ADMIN")) lib.requirePermission("RECEIVABLE_VIEW")
     const organizationPartyId = lib.organization(p.organizationPartyId || lib.policy.access().activeOrganizationPartyId)
     const cf = ec.entity.conditionFactory
@@ -757,11 +807,20 @@ function receivableQuery(p) {
     if (queue === "draft") query = query.condition("statusId", "InvoiceInProcess")
     else if (queue === "credits") query = query.condition("invoiceTypeEnumId", "InvoiceCreditMemo")
     else if (["unpaid", "overdue"].includes(queue)) {
-        query = query.condition("statusId", "in", ["InvoiceFinalized", "InvoiceSent", "InvoiceAcked"])
+        query = query.condition("statusId", "in", balances.openStatuses)
         query = query.condition("unpaidTotal", "greater", 0)
-        if (queue === "overdue") query = query.condition("dueDate", "less", ec.user.nowTimestamp)
+        // overdue from the day after the due day, or by an earlier instalment or its invoice day (Aging.overdue)
+        if (queue === "overdue") {
+            overdue ??= ec.resource
+                .script("component://mr-mantle/service/mantle/ledger/Aging.js")
+                .overdue(() => receivableQuery(Object.assign({}, p, {queue: "unpaid"})).query, organizationPartyId, {
+                    direction: "receivable",
+                    statuses: balances.openStatuses
+                })
+            query = query.condition(overdue.condition)
+        }
     } else if (queue !== "all") denied("QUEUE_INVALID", "Unknown receivables queue")
-    return {query, organizationPartyId}
+    return {query, organizationPartyId, overdue}
 }
 function statusNames(ids) {
     const wanted = [...new Set(ids.filter(Boolean))]
@@ -786,16 +845,18 @@ function receivableRows(records) {
     )
 }
 function receivables(p) {
-    const {query} = receivableQuery(p)
-    const result = lib.page(query.orderBy("-invoiceDate,invoiceId"), p, "records", receivableQuery(p).query.count())
+    const {query, overdue} = receivableQuery(p)
+    const result = lib.page(query.orderBy("-invoiceDate,invoiceId"), p, "records", receivableQuery(p, overdue).query.count())
     result.rows = receivableRows(result.rows)
     result.records = result.rows
     result.counts = {}
+    // the Overdue queue could not check every open invoice for an instalment or an invoice day
+    result.incomplete = !!overdue?.incomplete
     return result
 }
 function summary(p) {
-    const {query, organizationPartyId} = receivableQuery(p)
-    if (receivableQuery(p).query.count() > 10000)
+    const {query, organizationPartyId, overdue} = receivableQuery(p)
+    if (receivableQuery(p, overdue).query.count() > 10000)
         return {
             summaryRows: [],
             calendarRows: [],

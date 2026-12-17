@@ -67,8 +67,12 @@ along with this software (see the LICENSE.md file). If not, see
     </entity>
 
     <entity entity-name="ProductCatalogOperation" package="mantle.product">
-        <description>A submitted catalog operation has its own identity and durable work/results; it is not a product snapshot or revision. Imports reuse this manifest in P12.</description>
-        <field name="operationKey" type="id" is-pk="true"/>
+        <description>A submitted catalog operation has its own identity and durable work/results; it is not a product snapshot or revision. Imports reuse this manifest in P12.
+            A batch (import, variants, price-change, labels) extends the OperationReceipt that made it (M6, #45, EntityLib.claimBatch):
+            operationKey is the receipt's scoped key, the batch's handle; the receipt holds the caller's key and the request's hash.
+            A notice or BOM-import marker (price-notice, price-import-notice, import-notice, bom-import) is not a user's operation
+            and has a key of its own (a hash of what it marks).</description>
+        <field name="operationKey" type="id-long" is-pk="true"/>
         <field name="operationType" type="text-short"/>
         <field name="productId" type="id"/>
         <field name="ownerPartyId" type="id"/>
@@ -77,10 +81,11 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="requestJson" type="text-very-long"/>
         <relationship type="one" related="mantle.product.Product"/>
         <relationship type="one" title="Owner" related="mantle.party.Party"><key-map field-name="ownerPartyId" related="partyId"/></relationship>
+        <relationship type="one-nofk" related="moqui.service.OperationReceipt"/>
     </entity>
 
     <entity entity-name="ProductCatalogOperationItem" package="mantle.product">
-        <field name="operationKey" type="id" is-pk="true"/>
+        <field name="operationKey" type="id-long" is-pk="true"/>
         <field name="itemSeqId" type="number-integer" is-pk="true"/>
         <field name="itemKey" type="text-long"/>
         <field name="requestJson" type="text-very-long"/>
@@ -187,15 +192,9 @@ along with this software (see the LICENSE.md file). If not, see
             <key-map field-name="productId" related="toProductId"/></relationship>
         <relationship type="many" related="mantle.product.ProductContent" short-alias="contents">
             <key-map field-name="productId"/></relationship>
-        <relationship type="many" related="mantle.product.ProductDimension" short-alias="dimensions">
-            <key-map field-name="productId"/></relationship>
-        <relationship type="many" related="mantle.product.ProductGeo" short-alias="geos">
-            <key-map field-name="productId"/></relationship>
         <relationship type="many" related="mantle.product.ProductGlAppl" short-alias="glAppls">
             <key-map field-name="productId"/></relationship>
         <relationship type="many" related="mantle.product.ProductIdentification" short-alias="identifications">
-            <key-map field-name="productId"/></relationship>
-        <relationship type="many" related="mantle.product.ProductOtherIdentification" short-alias="otherIdentifications">
             <key-map field-name="productId"/></relationship>
         <relationship type="many" related="mantle.product.ProductParty" short-alias="parties">
             <key-map field-name="productId"/></relationship>
@@ -276,10 +275,7 @@ along with this software (see the LICENSE.md file). If not, see
             <detail relationship="assocs"><detail relationship="type"/><detail relationship="toProduct"/></detail>
             <detail relationship="toAssocs"><detail relationship="type"/><detail relationship="product"/></detail>
             <detail relationship="contents"/>
-            <detail relationship="dimensions"/>
-            <detail relationship="geos"><detail relationship="geo"/></detail>
             <detail relationship="identifications"><detail relationship="type"/></detail>
-            <detail relationship="otherIdentifications"><detail relationship="type"/></detail>
             <detail relationship="parties"><detail relationship="party" use-master="basic"/><detail relationship="role"/></detail>
             <detail relationship="prices">
                 <detail relationship="type"/>
@@ -358,6 +354,7 @@ along with this software (see the LICENSE.md file). If not, see
         </seed-data>
     </entity>
 
+    <!-- Retired under Data-Model-Review R2 (Unwritten-Legacy group B): named nowhere but here. Keep the Java table in the source snapshot.
     <entity entity-name="ProductCalculatedInfo" package="mantle.product" cache="never">
         <field name="productId" type="id" is-pk="true"/>
         <field name="totalQuantityOrdered" type="number-decimal"/>
@@ -365,7 +362,9 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="averageCustomerRating" type="number-decimal"/>
         <relationship type="one" related="mantle.product.Product"/>
     </entity>
+    -->
 
+    <!-- Retired under Data-Model-Review R2 (Unwritten-Legacy group A): nothing writes or reads it. Keep the Java table in the source snapshot.
     <entity entity-name="ProductClassContent" package="mantle.product">
         <field name="productClassEnumId" type="id" is-pk="true"/>
         <field name="productContentTypeEnumId" type="id" is-pk="true"/>
@@ -374,8 +373,9 @@ along with this software (see the LICENSE.md file). If not, see
         <relationship type="one" title="ProductContentType" related="moqui.basic.Enumeration">
             <key-map field-name="productContentTypeEnumId"/></relationship>
     </entity>
+    -->
 
-    <!-- TODO: deprecate by ProductClassUomDimension, will require data migration -->
+    <!-- Retired under Data-Model-Review R2 (Unwritten-Legacy group A): nothing writes or reads it. Keep the Java table in the source snapshot.
     <entity entity-name="ProductClassDimension" package="mantle.product">
         <field name="productClassEnumId" type="id" is-pk="true"/>
         <field name="dimensionTypeId" type="id" is-pk="true"/>
@@ -383,7 +383,9 @@ along with this software (see the LICENSE.md file). If not, see
             <key-map field-name="productClassEnumId"/></relationship>
         <relationship type="one" related="mantle.product.ProductDimensionType"/>
     </entity>
+    -->
 
+    <!-- Retired under Data-Model-Review R2 (Unwritten-Legacy group A): nothing writes or reads it. Keep the Java table in the source snapshot.
     <entity entity-name="ProductClassUomDimension" package="mantle.product">
         <field name="productClassEnumId" type="id" is-pk="true"/>
         <field name="uomDimensionTypeId" type="id" is-pk="true"/>
@@ -391,7 +393,9 @@ along with this software (see the LICENSE.md file). If not, see
             <key-map field-name="productClassEnumId"/></relationship>
         <relationship type="one" related="moqui.basic.UomDimensionType" short-alias="type"/>
     </entity>
+    -->
 
+    <!-- Retired under Data-Model-Review R2 (Unwritten-Legacy group A): nothing writes or reads it. Keep the Java table in the source snapshot.
     <entity entity-name="ProductClassFeature" package="mantle.product">
         <field name="productClassEnumId" type="id" is-pk="true"/>
         <field name="productFeatureTypeEnumId" type="id" is-pk="true"/>
@@ -400,7 +404,9 @@ along with this software (see the LICENSE.md file). If not, see
         <relationship type="one" title="ProductFeatureType" related="moqui.basic.Enumeration">
             <key-map field-name="productFeatureTypeEnumId"/></relationship>
     </entity>
+    -->
 
+    <!-- Retired under Data-Model-Review R2 (Unwritten-Legacy group A): nothing writes or reads it. Keep the Java table in the source snapshot.
     <entity entity-name="ProductClassFeatureGroup" package="mantle.product">
         <field name="productClassEnumId" type="id" is-pk="true"/>
         <field name="productFeatureGroupId" type="id" is-pk="true"/>
@@ -408,6 +414,7 @@ along with this software (see the LICENSE.md file). If not, see
             <key-map field-name="productClassEnumId"/></relationship>
         <relationship type="one" related="mantle.product.feature.ProductFeatureGroup"/>
     </entity>
+    -->
 
     <entity entity-name="ProductContent" package="mantle.product">
         <field name="productContentId" type="id" is-pk="true"/>
@@ -468,6 +475,7 @@ along with this software (see the LICENSE.md file). If not, see
         </seed-data>
     </entity>
 
+    <!-- Retired under Data-Model-Review R2 (Unwritten-Legacy group B): named nowhere but here. Keep the Java table in the source snapshot.
     <entity entity-name="ProductDbForm" package="mantle.product">
         <field name="productDbFormId" type="id" is-pk="true"/>
         <field name="productId" type="id" not-null="true"/>
@@ -489,8 +497,9 @@ along with this software (see the LICENSE.md file). If not, see
             <moqui.basic.Enumeration description="Post Sale Survey" enumId="PfmtPostSaleSurvey" enumTypeId="ProductFormType"/>
         </seed-data>
     </entity>
+    -->
 
-    <!-- TODO: deprecate by ProductUomDimension, will require data migration -->
+    <!-- Retired under Data-Model-Review 12 #43: a product's dimensions are ProductUomDimension rows; java-product-dimensions converts Java's rows. Keep the Java table in the source snapshot.
     <entity entity-name="ProductDimension" package="mantle.product">
         <description>WARNING: to be deprecated by mantle.product.ProductUomDimension</description>
         <field name="productId" type="id" is-pk="true"/>
@@ -502,8 +511,9 @@ along with this software (see the LICENSE.md file). If not, see
         <relationship type="one" title="Value" related="moqui.basic.Uom" short-alias="valueUom">
             <key-map field-name="valueUomId"/></relationship>
     </entity>
+    -->
 
-    <!-- TODO: deprecate by moqui.basic.UomDimensionType, will require data migration -->
+    <!-- Retired under Data-Model-Review 12 #43 with ProductDimension: the types are the framework's UomDimensionType (the same twelve ids).
     <entity entity-name="ProductDimensionType" package="mantle.product">
         <description>WARNING: to be deprecated by moqui.basic.UomDimensionType</description>
         <field name="dimensionTypeId" type="id" is-pk="true"/>
@@ -529,6 +539,7 @@ along with this software (see the LICENSE.md file). If not, see
             <mantle.product.ProductDimensionType description="Diameter" dimensionTypeId="Diameter" uomTypeEnumId="UT_LENGTH_MEASURE"/>
         </seed-data>
     </entity>
+    -->
 
     <entity entity-name="ProductUomDimension" package="mantle.product">
         <field name="productUomDimensionId" type="id" is-pk="true"/>
@@ -543,6 +554,7 @@ along with this software (see the LICENSE.md file). If not, see
         <relationship type="one" related="moqui.basic.Uom" short-alias="uom"/>
     </entity>
 
+    <!-- Retired under Data-Model-Review R2 (Unwritten-Legacy group B): named nowhere but here. Keep the Java table in the source snapshot.
     <entity entity-name="ProductGeo" package="mantle.product">
         <field name="productId" type="id" is-pk="true"/>
         <field name="geoId" type="id" is-pk="true"/>
@@ -553,7 +565,7 @@ along with this software (see the LICENSE.md file). If not, see
         <relationship type="one" title="ProductGeoPurpose" related="moqui.basic.Enumeration">
             <key-map field-name="productGeoPurposeEnumId"/></relationship>
         <seed-data>
-            <!-- Product Geo Purpose -->
+            Product Geo Purpose
             <moqui.basic.EnumerationType description="Product Geo Purpose" enumTypeId="ProductGeoPurpose"/>
             <moqui.basic.Enumeration description="Purchase Include" enumId="PgpPurchaseInclude" enumTypeId="ProductGeoPurpose"/>
             <moqui.basic.Enumeration description="Purchase Exclude" enumId="PgpPurchaseExclude" enumTypeId="ProductGeoPurpose"/>
@@ -561,6 +573,7 @@ along with this software (see the LICENSE.md file). If not, see
             <moqui.basic.Enumeration description="Shipment Exclude" enumId="PgpShipmentExclude" enumTypeId="ProductGeoPurpose"/>
         </seed-data>
     </entity>
+    -->
 
     <entity entity-name="ProductGlAppl" package="mantle.product">
         <description>Used to specify relevant GL Accounts for a Product (expense, revenue, etc); not related to posting conf</description>
@@ -571,13 +584,30 @@ along with this software (see the LICENSE.md file). If not, see
     </entity>
 
     <entity entity-name="ProductIdentification" package="mantle.product">
-        <field name="productId" type="id" is-pk="true"/>
-        <field name="productIdTypeEnumId" type="id" is-pk="true"/>
+        <description>A product's identifiers, one row each (plans/archive/Data-Model-Review.md K2, 12 #1; the legacy
+            ProductOtherIdentification merged in, as one identifier per type was too narrow). The product's own identifier of a
+            type is its row with isOther empty, at most one per type and never scoped (a check in store#ProductIdentifier, the
+            PRODUCT_ID_TYPE index). Every other row has isOther Y: a store's or a market segment's code, a parent product's, a
+            further code of the type, or a former value a renumbering kept so its scans still find the product. Lookups by
+            value read every row (PRODUCT_ID_VALUE).</description>
+        <field name="productIdentificationId" type="id" is-pk="true"
+                default="ec.entity.sequencedIdPrimary('mantle.product.ProductIdentification')"/>
+        <field name="productId" type="id" not-null="true" create-only="true" audit-identity="true"/>
+        <field name="productIdTypeEnumId" type="id" not-null="true" create-only="true" audit-identity="true"/>
         <field name="idValue" type="text-medium"/>
+        <field name="isOther" type="text-indicator" create-only="true"/>
+        <field name="productStoreId" type="id"/>
+        <field name="marketSegmentId" type="id"/>
+        <field name="parentProductId" type="id"/>
         <relationship type="one" title="ProductIdentificationType" related="moqui.basic.Enumeration" short-alias="type">
             <key-map field-name="productIdTypeEnumId"/></relationship>
         <relationship type="one" related="mantle.product.Product" short-alias="product"/>
+        <relationship type="one" related="mantle.product.store.ProductStore" short-alias="productStore"/>
+        <relationship type="one" related="mantle.marketing.segment.MarketSegment" short-alias="marketSegment"/>
+        <relationship type="one" title="Parent" related="mantle.product.Product" short-alias="parentProduct">
+            <key-map field-name="parentProductId" related="productId"/></relationship>
         <index name="PRODUCT_ID_VALUE" unique="false"><index-field name="idValue"/></index>
+        <index name="PRODUCT_ID_TYPE" unique="false"><index-field name="productId"/><index-field name="productIdTypeEnumId"/></index>
         <seed-data>
             <!-- Product Identification Type -->
             <moqui.basic.EnumerationType description="Product Identification Type" enumTypeId="ProductIdentificationType"/>
@@ -597,29 +627,13 @@ along with this software (see the LICENSE.md file). If not, see
         </seed-data>
     </entity>
 
-    <entity entity-name="ProductOtherIdentification" package="mantle.product">
-        <field name="productOtherIdentId" type="id" is-pk="true"/>
-        <field name="productId" type="id"/>
-        <field name="productStoreId" type="id"/>
-        <field name="productIdTypeEnumId" type="id"/>
-        <field name="marketSegmentId" type="id"/>
-        <field name="parentProductId" type="id"/>
-        <field name="idValue" type="text-medium"/>
+    <!-- ProductOtherIdentification is merged into ProductIdentification (isOther Y; K2, 12 #1) -->
 
-        <relationship type="one" title="ProductIdentificationType" related="moqui.basic.Enumeration" short-alias="type">
-            <key-map field-name="productIdTypeEnumId"/></relationship>
-        <relationship type="one" related="mantle.product.Product" short-alias="product"/>
-        <relationship type="one" related="mantle.product.store.ProductStore" short-alias="productStore"/>
-        <relationship type="one" related="mantle.marketing.segment.MarketSegment" short-alias="marketSegment"/>
-        <relationship type="one" title="Parent" related="mantle.product.Product" short-alias="parentProduct">
-            <key-map field-name="parentProductId" related="productId"/></relationship>
-        <index name="PRODUCT_STR_ID_VAL" unique="false"><index-field name="idValue"/></index>
-    </entity>
-
+    <!-- Retired under Data-Model-Review R2 (Unwritten-Legacy group B): named nowhere but here. Keep the Java table in the source snapshot.
     <entity entity-name="ProductParameter" package="mantle.product">
         <description>Parameters for personalization and other information to track with purchase of Product</description>
         <field name="productParameterId" type="id" is-pk="true"/>
-        <!-- deprecated, needs to be dropped from existing databases: <field name="productId" type="id" not-null="true"/> -->
+        deprecated, needs to be dropped from existing databases: <field name="productId" type="id" not-null="true"/>
         <field name="description" type="text-medium"/>
         <field name="uomDimensionTypeId" type="id"><description>Optional dimension type</description></field>
         <field name="productIdTypeEnumId" type="id"><description>Optional product ID type</description></field>
@@ -627,14 +641,18 @@ along with this software (see the LICENSE.md file). If not, see
         <relationship type="one" title="ProductIdentificationType" related="moqui.basic.Enumeration" short-alias="productIdTypeEnum">
             <key-map field-name="productIdTypeEnumId"/></relationship>
     </entity>
+    -->
 
+    <!-- Retired under Data-Model-Review R2 (Unwritten-Legacy group A): nothing writes or reads it. Keep the Java table in the source snapshot.
     <entity entity-name="ProductParameterProduct" package="mantle.product">
         <field name="productParameterId" type="id" is-pk="true"/>
         <field name="productId" type="id" is-pk="true"/>
         <relationship type="one" related="mantle.product.ProductParameter"/>
         <relationship type="one" related="mantle.product.Product"/>
     </entity>
+    -->
 
+    <!-- Retired under Data-Model-Review R2 (Unwritten-Legacy group A): nothing writes or reads it. Keep the Java table in the source snapshot.
     <entity entity-name="ProductParameterOption" package="mantle.product">
         <field name="productParameterOptionId" type="id" is-pk="true"/>
         <field name="productParameterId" type="id" not-null="true"/>
@@ -642,7 +660,8 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="marketSegmentId" type="id"/>
         <field name="productStoreId" type="id"/>
         <field name="productUomDimensionId" type="id"><description>For options associated with a ProductUomDimension</description></field>
-        <field name="productOtherIdentId" type="id"><description>For options associated with a ProductOtherIdentification</description></field>
+        <field name="productOtherIdentId" type="id"><description>For options associated with an identification of the product
+            (legacy name: a ProductOtherIdentification, merged into ProductIdentification, K2)</description></field>
         <field name="parameterValue" type="text-medium"/>
         <field name="sequenceNum" type="number-integer"/>
         <relationship type="one" related="mantle.product.ProductParameter" short-alias="productParameter"/>
@@ -650,13 +669,19 @@ along with this software (see the LICENSE.md file). If not, see
         <relationship type="one" related="mantle.marketing.segment.MarketSegment" short-alias="marketSegment"/>
         <relationship type="one" related="mantle.product.store.ProductStore" short-alias="productStore"/>
         <relationship type="one" related="mantle.product.ProductUomDimension" short-alias="productUomDimension"/>
-        <relationship type="one" related="mantle.product.ProductOtherIdentification" short-alias="productOtherIdent"/>
+        one-nofk: Java's other identifications get new ids (java-identifications keeps the old ones in its key map), and
+            the ProductParameter family is retired (R2) and left out of the import, so a Java id here would name nothing; a
+            set that ever imports it maps the id through that key map
+        <relationship type="one-nofk" related="mantle.product.ProductIdentification" short-alias="productOtherIdent">
+            <key-map field-name="productOtherIdentId" related="productIdentificationId"/></relationship>
     </entity>
+    -->
 
+    <!-- Retired under Data-Model-Review R2 (Unwritten-Legacy group C): nothing writes a row; OrderItem keeps productParameterSetId, deprecated (F3), as text. Keep the Java table in the source snapshot.
     <entity entity-name="ProductParameterSet" package="mantle.product">
         <description>Used to group a set of parameter values for reference by single ID used on OrderItem, etc</description>
         <field name="productParameterSetId" type="id" is-pk="true"/>
-        <!-- all fields are optional, parameter values usually looked up by productParameterSetId, might be useful for reuse and tracking -->
+        all fields are optional, parameter values usually looked up by productParameterSetId, might be useful for reuse and tracking
         <field name="comments" type="text-medium"/>
         <field name="productId" type="id"/>
         <field name="customerPartyId" type="id"/>
@@ -664,7 +689,9 @@ along with this software (see the LICENSE.md file). If not, see
         <relationship type="one" title="Customer" related="mantle.party.Party" short-alias="customerParty">
             <key-map field-name="customerPartyId"/></relationship>
     </entity>
+    -->
 
+    <!-- Retired under Data-Model-Review R2 (Unwritten-Legacy group B): named nowhere but here. Keep the Java table in the source snapshot.
     <entity entity-name="ProductParameterValue" package="mantle.product">
         <field name="productParameterValueId" type="id" is-pk="true"/>
         <field name="productParameterId" type="id" not-null="true"/>
@@ -679,6 +706,7 @@ along with this software (see the LICENSE.md file). If not, see
         <relationship type="one" related="mantle.product.ProductParameterOption" short-alias="productParameterOption"/>
         <relationship type="one" related="moqui.basic.Uom" short-alias="uom"/>
     </entity>
+    -->
 
     <entity entity-name="ProductParty" package="mantle.product" cache="never">
         <field name="productPartyId" type="id" is-pk="true" default="ec.entity.sequencedIdPrimary('mantle.product.ProductParty')"/>
@@ -867,7 +895,7 @@ along with this software (see the LICENSE.md file). If not, see
 
     <entity entity-name="ProductCatalogImportKind" package="mantle.product" use="configuration">
         <description>Import adapters registered by owning domains. Every adapter must validate and store through a guarded Mantle service.</description>
-        <field name="kindId" type="id" is-pk="true"/>
+        <field name="catalogImportKindId" type="id" is-pk="true"/>
         <field name="description" type="text-medium"/>
         <field name="permissionId" type="id"/>
         <field name="readPermissionId" type="id"/>
@@ -876,7 +904,7 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="batchValidatorService" type="text-medium"/>
         <field name="afterStoreService" type="text-medium"/>
         <field name="organizationField" type="text-medium"/>
-        <field name="fixedParametersJson" type="text-long"/>
+        <field name="fixedParametersJson" type="text-very-long"/>
         <field name="columnsJson" type="text-very-long"/>
         <field name="keyFields" type="text-long"/>
         <field name="sequenceNum" type="number-integer"/>
@@ -899,7 +927,7 @@ along with this software (see the LICENSE.md file). If not, see
     </entity>
 
     <entity entity-name="ProductPriceList" package="mantle.product">
-        <field name="priceListId" type="id" is-pk="true"/>
+        <field name="productPriceListId" type="id" is-pk="true"/>
         <field name="listName" type="text-medium" enable-audit-log="true"/>
         <field name="organizationPartyId" type="id" enable-audit-log="true"/>
         <field name="direction" type="text-short" enable-audit-log="true"/>
@@ -920,7 +948,7 @@ along with this software (see the LICENSE.md file). If not, see
 
     <entity entity-name="ProductPriceListParty" package="mantle.product">
         <description>Each role belongs to the complete price list version. Change roles by creating a successor.</description>
-        <field name="priceListId" type="id" is-pk="true"/>
+        <field name="productPriceListId" type="id" is-pk="true"/>
         <field name="partyId" type="id" is-pk="true" enable-audit-log="true"/>
         <field name="roleTypeId" type="id" is-pk="true" enable-audit-log="true"/>
         <field name="changeReason" type="text-long" enable-audit-log="true"/>
@@ -928,7 +956,7 @@ along with this software (see the LICENSE.md file). If not, see
         <relationship type="one" related="mantle.party.Party"/>
         <relationship type="one" related="mantle.party.RoleType"/>
         <index name="PRICE_LIST_ROLE" unique="true">
-            <index-field name="priceListId"/><index-field name="roleTypeId"/>
+            <index-field name="productPriceListId"/><index-field name="roleTypeId"/>
         </index>
         <index name="PRICE_LISTS_BY_PARTY">
             <index-field name="partyId"/><index-field name="roleTypeId"/>
@@ -936,8 +964,8 @@ along with this software (see the LICENSE.md file). If not, see
     </entity>
 
     <entity entity-name="ProductPriceRule" package="mantle.product">
-        <field name="priceRuleId" type="id" is-pk="true"/>
-        <field name="priceListId" type="id" enable-audit-log="true"/>
+        <field name="productPriceRuleId" type="id" is-pk="true"/>
+        <field name="productPriceListId" type="id" enable-audit-log="true"/>
         <field name="sequenceNum" type="number-integer" enable-audit-log="true"/>
         <field name="selector" type="text-short" enable-audit-log="true"/>
         <field name="productId" type="id" enable-audit-log="true"/>
@@ -968,7 +996,7 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="organizationPartyId" type="id" not-null="true" create-only="true" audit-identity="true"/>
         <field name="fromDate" type="date-time" not-null="true" enable-audit-log="true" audit-identity="true"/>
         <field name="thruDate" type="date-time" enable-audit-log="true"/>
-        <field name="defaultPriceListId" type="id" enable-audit-log="true"/>
+        <field name="defaultProductPriceListId" type="id" enable-audit-log="true"/>
         <field name="defaultCurrencyUomId" type="id" enable-audit-log="true"/>
         <field name="defaultPurposeEnumId" type="id" enable-audit-log="true"/>
         <field name="roundingIncrement" type="number-decimal" enable-audit-log="true"/>

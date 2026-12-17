@@ -50,19 +50,60 @@ along with this software (see the LICENSE.md file). If not, see
             <script>ec.context.putAll(ec.resource.script('component://mr-mantle/service/mantle/product/ProductPolicy.js').execute('orderUsable', context))</script>
         </actions>
     </service>
+    <service verb="update" noun="ProductIdentification">
+        <description>Change one of the product's identifications, named by its ID (the REST path; K2), through
+            store#ProductIdentifier and its checks: the stored row's product must be the one given, and its product, type and
+            kind never change; the product's own identifier (isOther empty) is never scoped (IDENTIFIER_SCOPE_OTHER). A field
+            not given keeps its value.</description>
+        <in-parameters>
+            <parameter name="productId" required="true"/>
+            <parameter name="productIdentificationId" required="true"/>
+            <parameter name="idValue"/>
+            <parameter name="productStoreId"/>
+            <parameter name="marketSegmentId"/>
+            <parameter name="changeReason"/>
+        </in-parameters>
+        <out-parameters><parameter name="productIdentificationId"/></out-parameters>
+        <actions>
+            <entity-find-one entity-name="mantle.product.ProductIdentification" value-field="stored"/>
+            <if condition="stored == null || stored.productId != productId">
+                <return error="true" message="RECORD_UNAVAILABLE: No such identification of this product"/></if>
+            <service-call name="mantle.product.ProductServices.store#ProductIdentifier" in-map="{productId:productId,
+                productIdTypeEnumId:stored.productIdTypeEnumId, other:stored.isOther == 'Y',
+                productIdentificationId:stored.isOther == 'Y' ? productIdentificationId : null,
+                idValue:('idValue' in context) ? idValue : stored.idValue,
+                productStoreId:('productStoreId' in context) ? productStoreId : stored.productStoreId,
+                marketSegmentId:('marketSegmentId' in context) ? marketSegmentId : stored.marketSegmentId,
+                changeReason:changeReason}"/>
+        </actions>
+    </service>
+    <service verb="delete" noun="ProductIdentification">
+        <description>Remove one of the product's identifications, named by its ID (the REST path; K2); the stored row's
+            product must be the one given.</description>
+        <in-parameters>
+            <parameter name="productId" required="true"/>
+            <parameter name="productIdentificationId" required="true"/>
+        </in-parameters>
+        <actions>
+            <entity-find-one entity-name="mantle.product.ProductIdentification" value-field="stored" for-update="true"/>
+            <if condition="stored == null || stored.productId != productId">
+                <return error="true" message="RECORD_UNAVAILABLE: No such identification of this product"/></if>
+            <service-call name="delete#mantle.product.ProductIdentification" in-map="{productIdentificationId:productIdentificationId}"/>
+        </actions>
+    </service>
     <service verb="store" noun="ProductIdentifier" allow-remote="false">
         <in-parameters>
             <parameter name="productId" required="true"/>
             <parameter name="productIdTypeEnumId" required="true"/>
             <parameter name="idValue" required="true"/>
-            <parameter name="productOtherIdentId"/>
+            <parameter name="productIdentificationId"/>
             <parameter name="other" type="Boolean" default="false"/>
             <parameter name="productStoreId"/>
             <parameter name="marketSegmentId"/>
             <parameter name="changeReason"/>
         </in-parameters>
         <out-parameters>
-            <parameter name="productOtherIdentId"/>
+            <parameter name="productIdentificationId"/>
             <parameter name="idValue"/>
         </out-parameters>
         <actions>
@@ -219,7 +260,7 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="organizationPartyIds" type="List"/><parameter name="activeOrganizationPartyId"/>
         </out-parameters>
         <actions><script><![CDATA[
-            systemAdmin = !!ec.user.userId && ec.user.isInGroup('ADMIN')
+            systemAdmin = ec.resource.script('component://mr-mantle/service/mantle/Access.js').systemAdmin()
             const org = ec.service.sync().name('mantle.party.PartyServices.get#PartyOrganizationInfo').disableAuthz().call() || {}
             organizationPartyIds = Array.from(org.userOrgIds || [])
             activeOrganizationPartyId = org.activeOrgId || null
@@ -342,9 +383,13 @@ along with this software (see the LICENSE.md file). If not, see
                 </iterate>
             </if>
             <if condition="copyDimensions">
-                <entity-find entity-name="mantle.product.ProductDimension" list="pdimList" cache="false">
+                <entity-find entity-name="mantle.product.ProductUomDimension" list="pdimList" cache="false">
                     <econdition field-name="productId" from="baseProductId"/></entity-find>
-                <iterate list="pdimList" entry="pdim"><set field="pdim.productId" from="productId"/><entity-create value-field="pdim"/></iterate>
+                <iterate list="pdimList" entry="pdim">
+                    <set field="pdim.productId" from="productId"/>
+                    <entity-sequenced-id-primary value-field="pdim"/>
+                    <entity-create value-field="pdim"/>
+                </iterate>
             </if>
 
             <if condition="copyAssocFrom">
@@ -389,10 +434,13 @@ along with this software (see the LICENSE.md file). If not, see
                 </iterate>
             </if>
             <if condition="copyIdentifications">
+                <!-- the base's own identifiers (isOther empty): its other ones, a store's or a former value, stay its own (K2) -->
                 <entity-find entity-name="mantle.product.ProductIdentification" list="pasList" cache="false">
-                    <econdition field-name="productId" from="baseProductId"/></entity-find>
+                    <econdition field-name="productId" from="baseProductId"/>
+                    <econdition field-name="isOther" operator="not-equals" value="Y" or-null="true"/></entity-find>
                 <iterate list="pasList" entry="pas">
                     <set field="pas.productId" from="productId"/>
+                    <set field="pas.productIdentificationId" from="null"/>
                     <entity-sequenced-id-primary value-field="pas"/>
                     <entity-create value-field="pas"/>
                 </iterate>
@@ -1230,9 +1278,9 @@ along with this software (see the LICENSE.md file). If not, see
             <set field="document.contents" from="contents"/>
         </actions>
     </service>
-<service verb="validate" noun="ProductIdentifier" allow-remote="false">
+<!-- the in-parameters the services below share: each implements this interface and declares its own outs -->
+<service verb="define" noun="IdentifierParameters" type="interface">
     <in-parameters>
-        <parameter name="candidateProduct" type="Map"/>
         <parameter name="productId" type="String" />
         <parameter name="toProductId" type="String" />
         <parameter name="packProductId" type="String" />
@@ -1241,7 +1289,7 @@ along with this software (see the LICENSE.md file). If not, see
         <parameter name="productIdTypeEnumId" type="String" />
         <parameter name="idValue" type="String" />
         <parameter name="scanId" type="String" />
-        <parameter name="productOtherIdentId" type="String" />
+        <parameter name="productIdentificationId" type="String" />
         <parameter name="other" type="Boolean" />
         <parameter name="quantity" type="BigDecimal" />
         <parameter name="quantityUomId" type="String" />
@@ -1263,6 +1311,12 @@ along with this software (see the LICENSE.md file). If not, see
         <parameter name="generationRule" type="String" />
         <parameter name="prefix" type="String" />
     </in-parameters>
+</service>
+<service verb="validate" noun="ProductIdentifier" allow-remote="false">
+    <implements service="mantle.product.ProductServices.define#IdentifierParameters"/>
+    <in-parameters>
+        <parameter name="candidateProduct" type="Map"/>
+    </in-parameters>
     <out-parameters>
         <parameter name="valid" type="Boolean" />
         <parameter name="issues" type="List" />
@@ -1273,316 +1327,59 @@ along with this software (see the LICENSE.md file). If not, see
         <parameter name="generatedValue" type="String" />
         <parameter name="productId" type="String" />
         <parameter name="productIdTypeEnumId" type="String" />
-        <parameter name="productOtherIdentId" type="String" />
-        <parameter name="idValue" type="String" />
-        <parameter name="found" type="Boolean" />
-        <parameter name="ambiguous" type="Boolean" />
-        <parameter name="ambiguityList" type="List" />
-        <parameter name="findings" type="List" />
-        <parameter name="gs1" type="Map" />
-        <parameter name="scanId" type="String" />
-        <parameter name="packProductId" type="String" />
-        <parameter name="baseProductId" type="String" />
-        <parameter name="containedQuantity" type="BigDecimal" />
-        <parameter name="quantityUomId" type="String" />
-        <parameter name="appliedConversionFactor" type="BigDecimal" />
-        <parameter name="packPath" type="List" />
-        <parameter name="matchedProductId" type="String" />
-        <parameter name="productName" type="String" />
-        <parameter name="packagingRows" type="List" />
-        <parameter name="canEdit" type="Boolean" />
-        <parameter name="fromDate" type="Timestamp" />
-        <parameter name="expectedRevision" type="String" />
-        <parameter name="organizationPartyId" type="String" />
-        <parameter name="identifierPolicyRows" type="List" />
-        <parameter name="identifierPolicyHistory" type="List" />
-        <parameter name="productIdentifierPolicyId" type="String" />
     </out-parameters>
     <actions>
         <script>ec.context.putAll(ec.resource.script('component://mr-mantle/service/mantle/product/Identifiers.js').execute('validate',context))</script>
     </actions>
 </service>
 <service verb="find" noun="ProductPackaging" allow-remote="false">
-    <in-parameters>
-        <parameter name="productId" type="String" />
-        <parameter name="toProductId" type="String" />
-        <parameter name="packProductId" type="String" />
-        <parameter name="baseProductId" type="String" />
-        <parameter name="organizationPartyId" type="String" />
-        <parameter name="productIdTypeEnumId" type="String" />
-        <parameter name="idValue" type="String" />
-        <parameter name="scanId" type="String" />
-        <parameter name="productOtherIdentId" type="String" />
-        <parameter name="other" type="Boolean" />
-        <parameter name="quantity" type="BigDecimal" />
-        <parameter name="quantityUomId" type="String" />
-        <parameter name="amountUomId" type="String" />
-        <parameter name="expectedRevision" type="String" />
-        <parameter name="changeReason" type="String" />
-        <parameter name="fromDate" type="Timestamp" />
-        <parameter name="thruDate" type="Timestamp" />
-        <parameter name="asOfDate" type="Timestamp" />
-        <parameter name="includeHistory" type="Boolean" />
-        <parameter name="productStoreId" type="String" />
-        <parameter name="marketSegmentId" type="String" />
-        <parameter name="generate" type="Boolean" />
-        <parameter name="forAssignment" type="Boolean" />
-        <parameter name="checkUniqueness" type="Boolean" />
-        <parameter name="enabled" type="String" />
-        <parameter name="format" type="String" />
-        <parameter name="uniquenessScope" type="String" />
-        <parameter name="generationRule" type="String" />
-        <parameter name="prefix" type="String" />
-    </in-parameters>
+    <implements service="mantle.product.ProductServices.define#IdentifierParameters"/>
     <out-parameters>
-        <parameter name="valid" type="Boolean" />
-        <parameter name="issues" type="List" />
-        <parameter name="normalizedValue" type="String" />
-        <parameter name="canonicalValue" type="String" />
-        <parameter name="identifierPolicy" type="Map" />
-        <parameter name="assignmentAllowed" type="Boolean" />
-        <parameter name="generatedValue" type="String" />
-        <parameter name="productId" type="String" />
-        <parameter name="productIdTypeEnumId" type="String" />
-        <parameter name="productOtherIdentId" type="String" />
-        <parameter name="idValue" type="String" />
-        <parameter name="found" type="Boolean" />
-        <parameter name="ambiguous" type="Boolean" />
-        <parameter name="ambiguityList" type="List" />
-        <parameter name="findings" type="List" />
-        <parameter name="gs1" type="Map" />
-        <parameter name="scanId" type="String" />
-        <parameter name="packProductId" type="String" />
-        <parameter name="baseProductId" type="String" />
-        <parameter name="containedQuantity" type="BigDecimal" />
-        <parameter name="quantityUomId" type="String" />
-        <parameter name="appliedConversionFactor" type="BigDecimal" />
-        <parameter name="packPath" type="List" />
-        <parameter name="matchedProductId" type="String" />
-        <parameter name="productName" type="String" />
         <parameter name="packagingRows" type="List" />
+        <parameter name="findings" type="List" />
         <parameter name="canEdit" type="Boolean" />
-        <parameter name="fromDate" type="Timestamp" />
-        <parameter name="expectedRevision" type="String" />
-        <parameter name="organizationPartyId" type="String" />
-        <parameter name="identifierPolicyRows" type="List" />
-        <parameter name="identifierPolicyHistory" type="List" />
-        <parameter name="productIdentifierPolicyId" type="String" />
     </out-parameters>
     <actions>
         <script>ec.context.putAll(ec.resource.script('component://mr-mantle/service/mantle/product/Packaging.js').execute('list',context))</script>
     </actions>
 </service>
 <service verb="store" noun="ProductPackaging" allow-remote="false">
-    <in-parameters>
-        <parameter name="productId" type="String" />
-        <parameter name="toProductId" type="String" />
-        <parameter name="packProductId" type="String" />
-        <parameter name="baseProductId" type="String" />
-        <parameter name="organizationPartyId" type="String" />
-        <parameter name="productIdTypeEnumId" type="String" />
-        <parameter name="idValue" type="String" />
-        <parameter name="scanId" type="String" />
-        <parameter name="productOtherIdentId" type="String" />
-        <parameter name="other" type="Boolean" />
-        <parameter name="quantity" type="BigDecimal" />
-        <parameter name="quantityUomId" type="String" />
-        <parameter name="amountUomId" type="String" />
-        <parameter name="expectedRevision" type="String" />
-        <parameter name="changeReason" type="String" />
-        <parameter name="fromDate" type="Timestamp" />
-        <parameter name="thruDate" type="Timestamp" />
-        <parameter name="asOfDate" type="Timestamp" />
-        <parameter name="includeHistory" type="Boolean" />
-        <parameter name="productStoreId" type="String" />
-        <parameter name="marketSegmentId" type="String" />
-        <parameter name="generate" type="Boolean" />
-        <parameter name="forAssignment" type="Boolean" />
-        <parameter name="checkUniqueness" type="Boolean" />
-        <parameter name="enabled" type="String" />
-        <parameter name="format" type="String" />
-        <parameter name="uniquenessScope" type="String" />
-        <parameter name="generationRule" type="String" />
-        <parameter name="prefix" type="String" />
-    </in-parameters>
+    <implements service="mantle.product.ProductServices.define#IdentifierParameters"/>
     <out-parameters>
         <parameter name="productAssocId"/>
-        <parameter name="valid" type="Boolean" />
-        <parameter name="issues" type="List" />
-        <parameter name="normalizedValue" type="String" />
-        <parameter name="canonicalValue" type="String" />
-        <parameter name="identifierPolicy" type="Map" />
-        <parameter name="assignmentAllowed" type="Boolean" />
-        <parameter name="generatedValue" type="String" />
-        <parameter name="productId" type="String" />
-        <parameter name="productIdTypeEnumId" type="String" />
-        <parameter name="productOtherIdentId" type="String" />
-        <parameter name="idValue" type="String" />
-        <parameter name="found" type="Boolean" />
-        <parameter name="ambiguous" type="Boolean" />
-        <parameter name="ambiguityList" type="List" />
-        <parameter name="findings" type="List" />
-        <parameter name="gs1" type="Map" />
-        <parameter name="scanId" type="String" />
         <parameter name="packProductId" type="String" />
         <parameter name="baseProductId" type="String" />
-        <parameter name="containedQuantity" type="BigDecimal" />
-        <parameter name="quantityUomId" type="String" />
-        <parameter name="appliedConversionFactor" type="BigDecimal" />
-        <parameter name="packPath" type="List" />
-        <parameter name="matchedProductId" type="String" />
-        <parameter name="productName" type="String" />
-        <parameter name="packagingRows" type="List" />
-        <parameter name="canEdit" type="Boolean" />
         <parameter name="fromDate" type="Timestamp" />
         <parameter name="expectedRevision" type="String" />
-        <parameter name="organizationPartyId" type="String" />
-        <parameter name="identifierPolicyRows" type="List" />
-        <parameter name="identifierPolicyHistory" type="List" />
-        <parameter name="productIdentifierPolicyId" type="String" />
     </out-parameters>
     <actions>
         <script>ec.context.putAll(ec.resource.script('component://mr-mantle/service/mantle/product/Packaging.js').execute('store',context))</script>
     </actions>
 </service>
 <service verb="resolve" noun="ScannedProduct" allow-remote="false">
-    <in-parameters>
-        <parameter name="productId" type="String" />
-        <parameter name="toProductId" type="String" />
-        <parameter name="packProductId" type="String" />
-        <parameter name="baseProductId" type="String" />
-        <parameter name="organizationPartyId" type="String" />
-        <parameter name="productIdTypeEnumId" type="String" />
-        <parameter name="idValue" type="String" />
-        <parameter name="scanId" type="String" />
-        <parameter name="productOtherIdentId" type="String" />
-        <parameter name="other" type="Boolean" />
-        <parameter name="quantity" type="BigDecimal" />
-        <parameter name="quantityUomId" type="String" />
-        <parameter name="amountUomId" type="String" />
-        <parameter name="expectedRevision" type="String" />
-        <parameter name="changeReason" type="String" />
-        <parameter name="fromDate" type="Timestamp" />
-        <parameter name="thruDate" type="Timestamp" />
-        <parameter name="asOfDate" type="Timestamp" />
-        <parameter name="includeHistory" type="Boolean" />
-        <parameter name="productStoreId" type="String" />
-        <parameter name="marketSegmentId" type="String" />
-        <parameter name="generate" type="Boolean" />
-        <parameter name="forAssignment" type="Boolean" />
-        <parameter name="checkUniqueness" type="Boolean" />
-        <parameter name="enabled" type="String" />
-        <parameter name="format" type="String" />
-        <parameter name="uniquenessScope" type="String" />
-        <parameter name="generationRule" type="String" />
-        <parameter name="prefix" type="String" />
-    </in-parameters>
+    <implements service="mantle.product.ProductServices.define#IdentifierParameters"/>
     <out-parameters>
-        <parameter name="valid" type="Boolean" />
-        <parameter name="issues" type="List" />
-        <parameter name="normalizedValue" type="String" />
-        <parameter name="canonicalValue" type="String" />
-        <parameter name="identifierPolicy" type="Map" />
-        <parameter name="assignmentAllowed" type="Boolean" />
-        <parameter name="generatedValue" type="String" />
-        <parameter name="productId" type="String" />
-        <parameter name="productIdTypeEnumId" type="String" />
-        <parameter name="productOtherIdentId" type="String" />
-        <parameter name="idValue" type="String" />
         <parameter name="found" type="Boolean" />
         <parameter name="ambiguous" type="Boolean" />
         <parameter name="ambiguityList" type="List" />
         <parameter name="findings" type="List" />
         <parameter name="gs1" type="Map" />
         <parameter name="scanId" type="String" />
+        <parameter name="productId" type="String" />
         <parameter name="packProductId" type="String" />
-        <parameter name="baseProductId" type="String" />
         <parameter name="containedQuantity" type="BigDecimal" />
         <parameter name="quantityUomId" type="String" />
         <parameter name="appliedConversionFactor" type="BigDecimal" />
         <parameter name="packPath" type="List" />
         <parameter name="matchedProductId" type="String" />
         <parameter name="productName" type="String" />
-        <parameter name="packagingRows" type="List" />
-        <parameter name="canEdit" type="Boolean" />
-        <parameter name="fromDate" type="Timestamp" />
-        <parameter name="expectedRevision" type="String" />
-        <parameter name="organizationPartyId" type="String" />
-        <parameter name="identifierPolicyRows" type="List" />
-        <parameter name="identifierPolicyHistory" type="List" />
-        <parameter name="productIdentifierPolicyId" type="String" />
     </out-parameters>
     <actions>
         <script>ec.context.putAll(ec.resource.script('component://mr-mantle/service/mantle/product/Packaging.js').execute('scan',context))</script>
     </actions>
 </service>
 <service verb="check" noun="ProductStockUnitChange" allow-remote="false">
-    <in-parameters>
-        <parameter name="productId" type="String" />
-        <parameter name="toProductId" type="String" />
-        <parameter name="packProductId" type="String" />
-        <parameter name="baseProductId" type="String" />
-        <parameter name="organizationPartyId" type="String" />
-        <parameter name="productIdTypeEnumId" type="String" />
-        <parameter name="idValue" type="String" />
-        <parameter name="scanId" type="String" />
-        <parameter name="productOtherIdentId" type="String" />
-        <parameter name="other" type="Boolean" />
-        <parameter name="quantity" type="BigDecimal" />
-        <parameter name="quantityUomId" type="String" />
-        <parameter name="amountUomId" type="String" />
-        <parameter name="expectedRevision" type="String" />
-        <parameter name="changeReason" type="String" />
-        <parameter name="fromDate" type="Timestamp" />
-        <parameter name="thruDate" type="Timestamp" />
-        <parameter name="asOfDate" type="Timestamp" />
-        <parameter name="includeHistory" type="Boolean" />
-        <parameter name="productStoreId" type="String" />
-        <parameter name="marketSegmentId" type="String" />
-        <parameter name="generate" type="Boolean" />
-        <parameter name="forAssignment" type="Boolean" />
-        <parameter name="checkUniqueness" type="Boolean" />
-        <parameter name="enabled" type="String" />
-        <parameter name="format" type="String" />
-        <parameter name="uniquenessScope" type="String" />
-        <parameter name="generationRule" type="String" />
-        <parameter name="prefix" type="String" />
-    </in-parameters>
-    <out-parameters>
-        <parameter name="valid" type="Boolean" />
-        <parameter name="issues" type="List" />
-        <parameter name="normalizedValue" type="String" />
-        <parameter name="canonicalValue" type="String" />
-        <parameter name="identifierPolicy" type="Map" />
-        <parameter name="assignmentAllowed" type="Boolean" />
-        <parameter name="generatedValue" type="String" />
-        <parameter name="productId" type="String" />
-        <parameter name="productIdTypeEnumId" type="String" />
-        <parameter name="productOtherIdentId" type="String" />
-        <parameter name="idValue" type="String" />
-        <parameter name="found" type="Boolean" />
-        <parameter name="ambiguous" type="Boolean" />
-        <parameter name="ambiguityList" type="List" />
-        <parameter name="findings" type="List" />
-        <parameter name="gs1" type="Map" />
-        <parameter name="scanId" type="String" />
-        <parameter name="packProductId" type="String" />
-        <parameter name="baseProductId" type="String" />
-        <parameter name="containedQuantity" type="BigDecimal" />
-        <parameter name="quantityUomId" type="String" />
-        <parameter name="appliedConversionFactor" type="BigDecimal" />
-        <parameter name="packPath" type="List" />
-        <parameter name="matchedProductId" type="String" />
-        <parameter name="productName" type="String" />
-        <parameter name="packagingRows" type="List" />
-        <parameter name="canEdit" type="Boolean" />
-        <parameter name="fromDate" type="Timestamp" />
-        <parameter name="expectedRevision" type="String" />
-        <parameter name="organizationPartyId" type="String" />
-        <parameter name="identifierPolicyRows" type="List" />
-        <parameter name="identifierPolicyHistory" type="List" />
-        <parameter name="productIdentifierPolicyId" type="String" />
-    </out-parameters>
+    <implements service="mantle.product.ProductServices.define#IdentifierParameters"/>
     <actions>
         <script>ec.context.putAll(ec.resource.script('component://mr-mantle/service/mantle/product/Packaging.js').execute('stockUnit',context))</script>
     </actions>

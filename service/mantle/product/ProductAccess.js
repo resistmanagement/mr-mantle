@@ -1,12 +1,2 @@
-// Application-independent domain permissions. Disabling artifact authz does not bypass these checks.
-function systemAdmin() {
-    return !!ec.user.userId && ec.user.isInGroup("ADMIN")
-}
-function has(permission) {
-    return (
-        !!ec.user.userId &&
-        (systemAdmin() ||
-            (!ec.user.hasPermission("PROJECT_CLIENT") && permission !== "ADMIN" && ec.user.hasPermission(permission)))
-    )
-}
-;({systemAdmin, has})
+// Moved to service/mantle/Access.js; this location answers with it for its callers.
+ec.resource.script("component://mr-mantle/service/mantle/Access.js")

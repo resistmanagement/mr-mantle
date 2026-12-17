@@ -258,14 +258,14 @@ along with this software (see the LICENSE.md file). If not, see
 
             <!-- Payment Status -->
             <moqui.basic.StatusType description="Payment Status" statusTypeId="Payment"/>
-            <moqui.basic.StatusItem description="Proposed" sequenceNum="1" statusId="PmntProposed" statusTypeId="Payment"/>
-            <moqui.basic.StatusItem description="Promised" sequenceNum="2" statusId="PmntPromised" statusTypeId="Payment"/>
-            <moqui.basic.StatusItem description="Authorized" sequenceNum="3" statusId="PmntAuthorized" statusTypeId="Payment"/>
-            <moqui.basic.StatusItem description="Delivered" sequenceNum="4" statusId="PmntDelivered" statusTypeId="Payment"/>
-            <moqui.basic.StatusItem description="Confirmed Paid" sequenceNum="6" statusId="PmntConfirmed" statusTypeId="Payment"/>
-            <moqui.basic.StatusItem description="Cancelled" sequenceNum="91" statusId="PmntCancelled" statusTypeId="Payment"/>
-            <moqui.basic.StatusItem description="Void" sequenceNum="92" statusId="PmntVoid" statusTypeId="Payment"/>
-            <moqui.basic.StatusItem description="Declined" sequenceNum="93" statusId="PmntDeclined" statusTypeId="Payment"/>
+            <moqui.basic.StatusItem description="Proposed" sequenceNum="1" statusId="PmntProposed" statusTypeId="Payment" statusColor="grey-7"/>
+            <moqui.basic.StatusItem description="Promised" sequenceNum="2" statusId="PmntPromised" statusTypeId="Payment" statusColor="primary"/>
+            <moqui.basic.StatusItem description="Authorized" sequenceNum="3" statusId="PmntAuthorized" statusTypeId="Payment" statusColor="info"/>
+            <moqui.basic.StatusItem description="Delivered" sequenceNum="4" statusId="PmntDelivered" statusTypeId="Payment" statusColor="positive"/>
+            <moqui.basic.StatusItem description="Confirmed Paid" sequenceNum="6" statusId="PmntConfirmed" statusTypeId="Payment" statusColor="positive"/>
+            <moqui.basic.StatusItem description="Cancelled" sequenceNum="91" statusId="PmntCancelled" statusTypeId="Payment" statusColor="grey-7"/>
+            <moqui.basic.StatusItem description="Void" sequenceNum="92" statusId="PmntVoid" statusTypeId="Payment" statusColor="negative"/>
+            <moqui.basic.StatusItem description="Declined" sequenceNum="93" statusId="PmntDeclined" statusTypeId="Payment" statusColor="negative"/>
             <!-- deprecated, should always be separate payment applied to refunded payment: <moqui.basic.StatusItem description="Refunded" sequenceNum="94" statusId="PmntRefunded" statusTypeId="Payment"/> -->
 
             <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="PmntProposed" toStatusId="PmntPromised" transitionName="Promise"/>
@@ -321,6 +321,7 @@ along with this software (see the LICENSE.md file). If not, see
         </master>
     </entity>
 
+    <!-- Retired under Data-Model-Review R2 (Unwritten-Legacy group C): nothing writes a row; ContactMech and PaymentMethod keep paymentFraudEvidenceId as text. Keep the Java table in the source snapshot.
     <entity entity-name="PaymentFraudEvidence" package="mantle.account.payment" cache="never">
         <description>
             Evidence of payment fraud with references to the Payment and possibly OrderHeader that represents the fraud.
@@ -343,6 +344,7 @@ along with this software (see the LICENSE.md file). If not, see
         <relationship type="one" related="mantle.party.Party"/>
         <relationship type="one" related="moqui.server.Visit"/>
     </entity>
+    -->
 
     <entity entity-name="PaymentApplication" package="mantle.account.payment" short-alias="paymentApplications" cache="never">
         <description>
@@ -379,8 +381,6 @@ along with this software (see the LICENSE.md file). If not, see
             <key-map field-name="invoiceId"/></relationship>
         <relationship type="one-nofk" related="mantle.account.invoice.InvoiceItem" short-alias="invoiceItem">
             <key-map field-name="invoiceId"/><key-map field-name="invoiceItemSeqId"/></relationship>
-        <relationship type="one" related="mantle.account.billing.BillingAccount" short-alias="billingAccount">
-            <key-map field-name="billingAccountId"/></relationship>
         <relationship type="one" title="To" related="mantle.account.payment.Payment" short-alias="toPayment">
             <key-map field-name="toPaymentId"/></relationship>
         <relationship type="one" title="To" related="mantle.account.invoice.Invoice" short-alias="toInvoice">
@@ -398,6 +398,7 @@ along with this software (see the LICENSE.md file). If not, see
         <index name="PAY_APP_SELLER"><index-field name="sellerOrganizationPartyId"/><index-field name="sellerOrderId"/></index>
     </entity>
 
+    <!-- Retired under Data-Model-Review R2 (Unwritten-Legacy group B): named nowhere but here. Keep the Java table in the source snapshot.
     <entity entity-name="PaymentBudgetAllocation" package="mantle.account.payment" cache="never">
         <field name="paymentId" type="id" is-pk="true"/>
         <field name="budgetId" type="id" is-pk="true"/>
@@ -407,6 +408,7 @@ along with this software (see the LICENSE.md file). If not, see
             <key-map field-name="budgetId"/><key-map field-name="budgetItemSeqId"/></relationship>
         <relationship type="one" related="mantle.account.payment.Payment"/>
     </entity>
+    -->
 
     <extend-entity entity-name="RecordContent" package="mantle.record">
         <seed-data>
@@ -420,9 +422,12 @@ along with this software (see the LICENSE.md file). If not, see
 
     <entity entity-name="PaymentRun" package="mantle.account.payment" cache="never">
         <description>A batch of supplier payments from one of the organization's bank accounts: the due approved bills
-            selected (PaymentRunItem), approved as a whole (its approved total and the version of its selection), then
-            executed, one payment per supplier, with the bank file of its payments. A change to a supplier's bank details
-            voids a pending approval (void#RunApproval).</description>
+            selected (PaymentRunItem), approved as a whole, then executed, one payment per supplier, with the bank file of its
+            payments. Its approval is an AakPaymentRun approval of the one model (mantle.approval: the decision at the version
+            of its selection, which execution checks, with its approved total in PaymentRunApprovalFact); its creator and
+            each user who changed its selection are its ApprovalContributor rows, none of whom approves it unless the
+            organization allows self-approval. A change of the selection or of a supplier's bank details voids the approval
+            (void#RunApproval).</description>
         <field name="paymentRunId" type="id" is-pk="true"/>
         <field name="organizationPartyId" type="id"/>
         <field name="paymentMethodId" type="id">
@@ -435,16 +440,6 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="statusId" type="id" enable-audit-log="true"/>
         <field name="createdByUserId" type="id"/>
         <field name="createdDate" type="date-time"/>
-        <field name="approvedByUserId" type="id" enable-audit-log="true"/>
-        <field name="approvedDate" type="date-time" enable-audit-log="true"/>
-        <field name="approvedTotal" type="currency-amount" enable-audit-log="true"/>
-        <field name="approvedVersion" type="text-medium"><description>The fingerprint of the selection approved; execution
-            refuses a selection that differs.</description></field>
-        <field name="isSelfApproved" type="text-indicator" enable-audit-log="true"/>
-        <field name="changedByUserIds" type="text-long"><description>Each user who changed the run's selection, comma separated:
-            none of them approves it unless the organization allows self-approval (SEC-BOS-126)</description></field>
-        <field name="approvalVoidedDate" type="date-time" enable-audit-log="true"/>
-        <field name="approvalVoidReason" type="text-medium" enable-audit-log="true"/>
         <field name="executedByUserId" type="id"/>
         <field name="executedDate" type="date-time"/>
         <field name="executeOperationKey" type="id"><description>The claim of an execution in progress or done: the one key
@@ -469,10 +464,10 @@ along with this software (see the LICENSE.md file). If not, see
         <index name="PAYMENT_RUN_ORG"><index-field name="organizationPartyId"/><index-field name="statusId"/></index>
         <seed-data>
             <moqui.basic.StatusType description="Payment Run" statusTypeId="PaymentRun"/>
-            <moqui.basic.StatusItem statusId="PrunDraft" statusTypeId="PaymentRun" sequenceNum="1" description="Proposed"/>
-            <moqui.basic.StatusItem statusId="PrunApproved" statusTypeId="PaymentRun" sequenceNum="2" description="Approved"/>
-            <moqui.basic.StatusItem statusId="PrunExecuted" statusTypeId="PaymentRun" sequenceNum="3" description="Executed"/>
-            <moqui.basic.StatusItem statusId="PrunCancelled" statusTypeId="PaymentRun" sequenceNum="9" description="Cancelled"/>
+            <moqui.basic.StatusItem statusId="PrunDraft" statusTypeId="PaymentRun" sequenceNum="1" description="Proposed" statusColor="grey-7"/>
+            <moqui.basic.StatusItem statusId="PrunApproved" statusTypeId="PaymentRun" sequenceNum="2" description="Approved" statusColor="primary"/>
+            <moqui.basic.StatusItem statusId="PrunExecuted" statusTypeId="PaymentRun" sequenceNum="3" description="Executed" statusColor="positive"/>
+            <moqui.basic.StatusItem statusId="PrunCancelled" statusTypeId="PaymentRun" sequenceNum="9" description="Cancelled" statusColor="grey-7"/>
             <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="PrunDraft" toStatusId="PrunApproved"
                     transitionName="Approve"/>
             <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="PrunDraft" toStatusId="PrunCancelled"
@@ -485,6 +480,32 @@ along with this software (see the LICENSE.md file). If not, see
                     transitionName="Cancel"/>
         </seed-data>
     </entity>
+
+    <!-- A payment run's approval on the one approval model (plans/archive/Data-Model-Review.md M5; plans/archive/data-model-review/People.md 3.5):
+        kind AakPaymentRun of a PaymentRun, its hook mantle.account.InvoiceApprovalServices.answer#ApprovalKind (the revision
+        is the version of its selection), asked and decided through the engine (its organization's rules, else one holder of
+        PAYMENT_RUN_APPROVE who works for the organization, or does accounting in every organization) by one who did not make
+        or change it unless the organization allows self-approval (PaymentRuns.js approve); the total approved is each
+        decision's fact. -->
+    <entity entity-name="PaymentRunApprovalFact" package="mantle.account.payment" cache="never">
+        <description>The total of a payment run's bills as its approval decided it (PaymentRuns.js approve).</description>
+        <field name="approvalDecisionId" type="id" is-pk="true"/>
+        <field name="organizationPartyId" type="id" create-only="true" audit-identity="true"><description>The run's
+            organization: the organization filter of the fact</description></field>
+        <field name="approvedTotal" type="currency-amount"/>
+        <relationship type="one" related="mantle.approval.ApprovalDecision" short-alias="decision"/>
+        <relationship type="one-nofk" title="Organization" related="mantle.party.Party" short-alias="organization">
+            <key-map field-name="organizationPartyId" related="partyId"/></relationship>
+    </entity>
+    <extend-entity entity-name="ApprovalKind" package="mantle.approval">
+        <seed-data>
+            <moqui.basic.Enumeration enumId="AakPaymentRun" description="Payment run" enumTypeId="ApprovalKind"/>
+            <mantle.approval.ApprovalKind approvalKindEnumId="AakPaymentRun" recordEntityName="mantle.account.payment.PaymentRun"
+                    hookServiceName="mantle.account.InvoiceApprovalServices.answer#ApprovalKind"
+                    decidePermissionId="PAYMENT_RUN_APPROVE" defaultRoleEnumId="AprPermission" selfApprovalAllowed="N"
+                    separateApprover="N"/>
+        </seed-data>
+    </extend-entity>
 
     <entity entity-name="PaymentRunItem" package="mantle.account.payment" cache="never">
         <description>A bill of a payment run: what was open and due when it was selected, the discount within its date, the
@@ -501,7 +522,7 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="unpaidAmount" type="currency-amount"/>
         <field name="discountAmount" type="currency-amount"/>
         <field name="paymentAmount" type="currency-amount"/>
-        <field name="selectedIndicator" type="text-indicator" enable-audit-log="true"/>
+        <field name="isSelected" type="text-indicator" enable-audit-log="true"/>
         <field name="excludeReasonEnumId" type="id" enable-audit-log="true"/>
         <field name="excludeComment" type="text-medium"/>
         <field name="paymentId" type="id"/>
@@ -554,7 +575,7 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="paymentId" type="id" is-pk="true"/>
         <field name="invoiceId" type="id"/>
         <field name="siteId" type="id"/>
-        <field name="capabilityId" type="id"/>
+        <field name="externalAccessCapabilityId" type="id"/>
         <field name="contactPartyId" type="id"/>
         <field name="returnKeyDigest" type="text-medium"/>
         <field name="createdDate" type="date-time"/>
@@ -566,8 +587,8 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="purposeEnumId" type="id"><description>PaymentAttemptPurpose: PapInvoice (Billing, also when empty),
             PapShopCheckout, PapShopRenewal, PapEventRegistration.</description></field>
         <field name="orderId" type="id"/>
-        <field name="checkoutId" type="id"/>
-        <field name="occurrenceId" type="id"/>
+        <field name="storeCheckoutId" type="id"/>
+        <field name="storeRenewalOccurrenceId" type="id"/>
         <field name="productStoreId" type="id"/>
         <field name="snapshotHash" type="text-medium"><description>The hash of what the attempt charges (the caller's
             frozen snapshot).</description></field>
@@ -588,7 +609,7 @@ along with this software (see the LICENSE.md file). If not, see
         <index name="PORTAL_PAY_OPEN"><index-field name="settledDate"/><index-field name="createdDate"/></index>
         <index name="PORTAL_PAY_PURPOSE"><index-field name="purposeEnumId"/><index-field name="settledDate"/>
             <index-field name="nextCheckDate"/></index>
-        <index name="PORTAL_PAY_CHECKOUT"><index-field name="checkoutId"/></index>
+        <index name="PORTAL_PAY_CHECKOUT"><index-field name="storeCheckoutId"/></index>
         <seed-data>
             <moqui.basic.EnumerationType description="Payment Attempt Purpose" enumTypeId="PaymentAttemptPurpose"/>
             <moqui.basic.Enumeration description="Invoice payment (Billing)" enumId="PapInvoice" enumTypeId="PaymentAttemptPurpose" sequenceNum="1"/>
@@ -611,8 +632,8 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="totalAmount" type="currency-amount"/>
         <field name="currencyUomId" type="id"/>
         <field name="paymentCount" type="number-integer"/>
-        <field name="operationKey" type="id"/>
-        <field name="requestHash" type="text-long"/>
+        <field name="operationKey" type="text-medium"/>
+        <field name="requestHash" type="text-medium"/>
         <field name="createdByUserId" type="id"/>
         <field name="createdDate" type="date-time"/>
         <relationship type="one" related="mantle.party.Party" short-alias="organization">
@@ -631,7 +652,7 @@ along with this software (see the LICENSE.md file). If not, see
             unapplication, gateway action, refund or internal transfer (previewKindEnumId), or a settlement draft. The
             request is what confirming plans again, the payload what the user reviewed, and the result what confirming
             returned; a retry with the same operation key answers the result.</description>
-        <field name="previewId" type="id" is-pk="true"/>
+        <field name="paymentReviewId" type="id" is-pk="true"/>
         <field name="previewKindEnumId" type="id"/>
         <field name="statusId" type="id"/>
         <field name="organizationPartyId" type="id"/>
@@ -642,8 +663,8 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="requestJson" type="text-very-long"/>
         <field name="payloadJson" type="text-very-long"/>
         <field name="createdDate" type="date-time"/>
-        <field name="expiresDate" type="date-time"/>
-        <field name="operationKey" type="id"/>
+        <field name="expireDate" type="date-time"/>
+        <field name="operationKey" type="text-medium"/>
         <field name="resultJson" type="text-very-long"/>
         <relationship type="one" title="PaymentReviewKind" related="moqui.basic.Enumeration" short-alias="kind">
             <key-map field-name="previewKindEnumId"/>
@@ -661,7 +682,7 @@ along with this software (see the LICENSE.md file). If not, see
             <index-field name="userId"/>
         </index>
         <!-- unique: one review confirms under a key; two reviews confirmed at once under one key cannot both pass
-            (plans/Data-Model-Review.md, fault T3). A new name, so a database made before has it added. -->
+            (plans/archive/Data-Model-Review.md, fault T3). A new name, so a database made before has it added. -->
         <index name="PAYMENT_REVIEW_OPKEY_UQ" unique="true">
             <index-field name="operationKey"/>
         </index>
@@ -681,7 +702,7 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="referenceNumber" type="text-short"/>
         <field name="reason" type="text-long"/>
         <field name="createdDate" type="date-time"/>
-        <field name="operationKey" type="id"/>
+        <field name="operationKey" type="text-medium"/>
         <field name="expectedSourceVersion" type="text-long"/>
         <field name="validationPolicyJson" type="text-very-long"/>
         <field name="sourceValidationEventId" type="id"/>

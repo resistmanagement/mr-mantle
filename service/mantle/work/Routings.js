@@ -32,11 +32,21 @@ const names = ["workEffortName", "description"],
         "methodPredecessorIds",
         "methodRemoved"
     ]
+// Who wrote a routing's draft (its header, operations, resources, predecessors): an ApprovalContributor of the routing, who does
+// not release what they wrote since its last release (WakRoutingRelease; plans/archive/Data-Model-Review.md M5).
+const author = id => ec.resource.script("component://mr-mantle/service/mantle/work/WorkApprovals.js").contribute(W, id)
 function get(id, need = "read") {
     const r = one(W, {workEffortId: id})
     if (!r || r.purposeEnumId !== "WepRouting") throw new Error("Routing is not available")
     return {routing: map(r), scope: policy().scope({organizationPartyId: r.organizationPartyId}, need)}
 }
+function planningRouting(id, organizationPartyId) {
+    const r = id && one(W, {workEffortId: id})
+    if (!r || r.purposeEnumId !== "WepRouting" || !organizationPartyId || r.organizationPartyId !== organizationPartyId)
+        throw new Error("Routing is not available")
+    return {routing: map(r), scope: {organizationPartyId}}
+}
+const plannedRouting = (id, date, organizationPartyId) => released(id, date, decisionAt(id, date), organizationPartyId)
 function ops(id) {
     return rows(W, {parentWorkEffortId: id, purposeEnumId: "WepRoutingTask"})
         .map(map)
@@ -63,8 +73,10 @@ function lock(g, expected, required = false) {
     if (required && !expected) throw new Error("Review the routing and provide its expected revision")
     if (expected && revision(g.routing) !== expected) throw new Error("Routing changed; reload and review")
 }
-function released(id, date, decision = decisionAt(id, date)) {
-    const g = get(id)
+// organizationPartyId: a plan's own read (SupplyPlanning.js lead times, plannedRouting), of a routing of that organization,
+// whatever the runner's method permissions, as Boms.js planningExplosion reads a plan's BOMs
+function released(id, date, decision = decisionAt(id, date), organizationPartyId = null) {
+    const g = organizationPartyId ? planningRouting(id, organizationPartyId) : get(id)
     if (!decision) throw new Error("Routing has no released operations at this date")
     const refs = JSON.parse(decision.auditRefsJson || "{}"),
         operations = []
@@ -162,7 +174,7 @@ function detail(p) {
         releasedOperationRows: (approved?.operations || []).map(shown),
         standardTimesShown: times,
         releaseHistory: releases(g.routing.workEffortId).map(r =>
-            pick(map(r), ["methodReleaseDecisionId", "fromDate", "approvedDate", "approvedByUserId", "changeReason"])
+            releaseRow(r)
         ),
         approvedRouting: approved?.routing || null,
         expectedRevision: revision(g.routing),
@@ -218,6 +230,7 @@ function store(p) {
     )
     const id = p.workEffortId || out.workEffortId
     policy().recordAudit(W, {workEffortId: id}, names, old?.routing || {}, map(one(W, {workEffortId: id})), why)
+    author(id)
     return detail({workEffortId: id})
 }
 function validateOperation(data, g) {
@@ -273,7 +286,7 @@ function operation(p) {
     )
     if (data.sequenceNum == null) data.sequenceNum = 10
     validateOperation(data, g)
-    const operationWorkEffortId = old?.workEffortId || "mop-" + ec.user.randomString(24)
+    const operationWorkEffortId = old?.workEffortId || ec.entity.sequencedIdPrimary(W, 0, 50)
     policy().audit([...opFields, "methodChangeReason"], why)
     call(
         (old ? "update#" : "create#") + W,
@@ -296,6 +309,7 @@ function operation(p) {
         map(one(W, {workEffortId: operationWorkEffortId})),
         why
     )
+    author(id)
     return Object.assign(detail({workEffortId: id}), {operationWorkEffortId})
 }
 function resource(p) {
@@ -327,6 +341,7 @@ function resource(p) {
     call((existing ? "update#" : "create#") + entity, Object.assign(key, data))
     policy().recordAudit(entity, key, fields, existing ? map(existing) : {}, map(one(entity, key)), why)
     call("update#" + W, {workEffortId: op.workEffortId, methodDraft: "Y", methodChangeReason: why})
+    author(op.parentWorkEffortId)
     return detail({workEffortId: op.parentWorkEffortId})
 }
 function validate(p) {
@@ -356,6 +371,14 @@ function validate(p) {
         }
     return {valid: !findings.length, findings, expectedRevision: revision(g.routing)}
 }
+// A release as its history shows it: who approved it and when are its approval's decision (kind WakRoutingRelease, mantle.approval).
+function releaseRow(r) {
+    const decision = ec.resource.script("component://mr-mantle/service/mantle/work/WorkApprovals.js").lastDecisionOf(r.approvalId)
+    return Object.assign(pick(map(r), ["methodReleaseDecisionId", "fromDate", "changeReason", "approvalId"]), {
+        approvedDate: decision?.decisionDate || null,
+        approvedByUserId: decision?.decidedByUserId || null
+    })
+}
 function release(p) {
     const g = get(p.workEffortId || p.routingWorkEffortId, "approve"),
         why = policy().reason(p),
@@ -374,8 +397,8 @@ function release(p) {
     for (const item of rows("mantle.product.bom.ProductBomItem", {state: "released"}).filter(
         r => removed.includes(r.operationWorkEffortId) && (ms(r.thruDate) ?? Infinity) > ms(date)
     ))
-        throw new Error("Operation is referenced by released BOM line " + item.bomItemId)
-    const id = "mrd-" + ec.user.randomString(24),
+        throw new Error("Operation is referenced by released BOM line " + item.productBomItemId)
+    const id = ec.entity.sequencedIdPrimary(D, 0, 50),
         refs = {header: policy().capture(W, g.routing.workEffortId, names), operations: {}},
         stamped = []
     for (const op of operations) {
@@ -396,6 +419,17 @@ function release(p) {
                 }
         }
     }
+    // its approval at the release (R14): the request waiting decided by the caller (never the one who asked, unless the
+    // organization allows it), else the caller's release recorded as its approval; an organization's rule needing more
+    // approvers keeps the draft unreleased
+    const approval = ec.resource.script("component://mr-mantle/service/mantle/work/WorkApprovals.js").releaseDecision("WakRoutingRelease", g.routing.workEffortId, why)
+    if (!approval.complete)
+        return Object.assign(detail({workEffortId: g.routing.workEffortId}), {
+            released: false,
+            approvalId: approval.approvalId,
+            valid: true,
+            findings: []
+        })
     policy().audit(["thruDate", "fromDate", "sequenceNum", "methodDraft", "methodFromDate", "methodChangeReason"], why)
     const previous = forRouting(g.routing.workEffortId, date)
     call("create#" + D, {
@@ -403,8 +437,7 @@ function release(p) {
         methodEntityName: W,
         methodId: g.routing.workEffortId,
         fromDate: iso(date),
-        approvedDate: now,
-        approvedByUserId: ec.user.userId,
+        approvalId: approval.approvalId,
         changeReason: why,
         inputFingerprint: p.expectedRevision,
         auditRefsJson: JSON.stringify(refs)
@@ -448,6 +481,8 @@ function release(p) {
     // the release decides what was asked for: its approvers' RoutingRelease notices are read (MethodReleases.js)
     ec.resource.script("component://mr-mantle/service/mantle/product/MethodReleases.js").clear(W, g.routing.workEffortId)
     return Object.assign(detail({workEffortId: g.routing.workEffortId, asOfDate: date}), {
+        released: true,
+        approvalId: approval.approvalId,
         methodReleaseDecisionId: id,
         stampedLines: stamped,
         valid: true,
@@ -500,8 +535,10 @@ function rate(p) {
         why
     )
     if (approved && previous && (!previous.thruDate || ms(previous.thruDate) > ms(date)))
-        call("update#" + RATE, {workCenterRateId: previous.workCenterRateId, thruDate: iso(date), changeReason: why})
-    const id = old?.workCenterRateId || "wcr-" + ec.user.randomString(24)
+        ec.resource
+            .script("component://mr-mantle/service/mantle/ledger/EntityLib.js")
+            .endRow(RATE, {workCenterRateId: previous.workCenterRateId}, iso(date), why)
+    const id = old?.workCenterRateId || ec.entity.sequencedIdPrimary(RATE, 0, 50)
     call(
         (old ? "update#" : "create#") + RATE,
         Object.assign(pick(data, ["componentTypeEnumId", "rateAmount", "priceUomId", "thruDate"]), {
@@ -637,4 +674,4 @@ function access(p) {
 function execute(op, p) {
     return {list, detail, store, operation, resource, validate, release, center, rate, costBasis, access}[op](p)
 }
-;({execute, released, get, ops, lock, revision, validateOperation, detail, opFields})
+;({execute, released, plannedRouting, get, ops, lock, revision, validateOperation, detail, opFields})

@@ -12,8 +12,9 @@
 // directory, with one answer for a missing file and a wrong checksum, read once for its size and time and a bounded number
 // of times a day (importMbox); a topic links and shows only what is the site's (linkDiscussion, getTopicLinks); and a
 // member's HTML keeps an image only of the site's attachment downloads under its forum mount, in mail none (ForumCore.js
-// memberHtml). Spec-local site, categories and accounts, through the PASS authority as a page's call arrives. Regression
-// suite: these are rules. Run: ./moq test mr-mantle --spec ForumStaffRules
+// memberHtml); and a post keeps a random id while its internal rows take sequenced ones (ForumCore.js seqId).
+// Spec-local site, categories and accounts, through the PASS authority as a page's call arrives. Regression suite:
+// these are rules. Run: ./moq test mr-mantle --spec ForumStaffRules
 const lib = ec.resource.script("component://mr-mantle/test/smithy/SmithySpecLib.js")
 const SITE = "FSR_SITE"
 const HOST = "fsr.example.test"
@@ -37,9 +38,9 @@ function category(name, mode, more = {}) {
         siteId: SITE,
         slug: contactListId,
         sequenceNum: 0,
-        publicationState: "published",
-        visibility: "public",
-        mode,
+        statusId: "FcsPublished",
+        visibilityEnumId: "FcvPublic",
+        modeEnumId: mode === "list" ? "FcmList" : "FcmDiscussion",
         policyRevision: 1,
         ...more
     })
@@ -171,7 +172,7 @@ feature("SEC-PFS-96: an owner's membership is changed only after a recent sign-i
         const stale = change(internalOp, "suspended")
         // lib.op signs in with the password: a sign-in a moment ago
         const recent = change(op, "suspended")
-        const after = lib.row("mantle.public.PublicSiteParty", {siteId: SITE, partyId: "FSR_OWNER2"}).state
+        const after = lib.row("mantle.public.PublicSiteParty", {siteId: SITE, partyId: "FSR_OWNER2"}).statusId
         const restored = change(op, "active")
         // a member who is no owner is changed with no sign-in asked
         const member = internalOp("FSR_OWNER", "setMembership", {
@@ -194,7 +195,7 @@ feature("SEC-PFS-96: an owner's membership is changed only after a recent sign-i
         stale.kind == "AuthenticationRequired"
         stale.reason == "reauthRequired"
         recent.kind == null
-        after == "suspended"
+        after == "PspSuspended"
         restored.kind == null
         member.kind == null
         password.kind == "Unprocessable"
@@ -216,14 +217,14 @@ feature("SEC-PFS-95: a member who left the site is not made active, pending or s
         const active = set("active")
         const pending = set("pending")
         const suspended = set("suspended")
-        return {left, active, pending, suspended, state: lib.row("mantle.public.PublicSiteParty", {siteId: SITE, partyId: "FSR_LEFT"}).state}
+        return {left, active, pending, suspended, state: lib.row("mantle.public.PublicSiteParty", {siteId: SITE, partyId: "FSR_LEFT"}).statusId}
     },
     then({left, active, pending, suspended, state}) {
         left.state == "ended"
         active.kind == "Conflict"
         pending.kind == "Conflict"
         suspended.kind == "Conflict"
-        state == "ended"
+        state == "PspEnded"
     }
 })
 feature("SEC-PFS-98: GET tags counts at most 50 topics of a tag, and says when there are more", {
@@ -233,16 +234,16 @@ feature("SEC-PFS-98: GET tags counts at most 50 topics of a tag, and says when t
             name: "fsrcrowded",
             normalizedName: "fsrcrowded",
             revision: 1,
-            createdAt: ec.user.nowTimestamp
-        }).tagId
+            createdDate: ec.user.nowTimestamp
+        }).forumTagId
         for (let i = 0; i < 51; i++) {
             const rootCommEventId = lib.make("mantle.party.communication.CommunicationEvent", {
                 communicationEventTypeId: "Message",
                 subject: "FSR crowded " + i,
                 entryDate: ec.user.nowTimestamp
             }).communicationEventId
-            lib.make("mantle.forum.ForumTopic", {rootCommEventId, siteId: SITE, kind: "category", contactListId: ids.general, revision: 1, nextOrdinal: 2})
-            lib.make("mantle.forum.ForumTopicTag", {rootCommEventId, tagId, siteId: SITE})
+            lib.make("mantle.forum.ForumTopic", {rootCommEventId, siteId: SITE, kindCode: "category", contactListId: ids.general, revision: 1, nextOrdinal: 2})
+            lib.make("mantle.forum.ForumTopicTag", {rootCommEventId, forumTagId: tagId, siteId: SITE})
         }
         const found = op(null, "findTags", {query: "fsrcrowded"})
         return {tag: (found.tagList || []).find(row => row.tagId == tagId)}
@@ -250,6 +251,28 @@ feature("SEC-PFS-98: GET tags counts at most 50 topics of a tag, and says when t
     then({tag}) {
         tag.topicCountMore == true
         tag.topicCount <= 50
+    }
+})
+feature("K3: a tag's key is forumTagId on its row, and the API still takes and answers tagId", {
+    when() {
+        const stored = op("FSR_OWNER", "storeTag", {name: "fsrkeyed", reason: "K3", operationId: operationId()})
+        const name = lib.row("mantle.forum.ForumTag", {forumTagId: stored.tagId})?.name
+        const changed = op("FSR_OWNER", "storeTag", {
+            tagId: stored.tagId,
+            name: "fsrkeyed-two",
+            expectedRevision: 1,
+            reason: "K3",
+            operationId: operationId()
+        })
+        const listed = (op(null, "findTags", {query: "fsrkeyed"}).tagList || []).map(row => row.tagId)
+        return {stored, name, changed, listed}
+    },
+    then({stored, name, changed, listed}) {
+        stored.tagId != null
+        stored.forumTagId == null
+        name == "fsrkeyed"
+        changed.tagId == stored.tagId
+        listed == [stored.tagId]
     }
 })
 feature("SEC-PFS-104: a bulk review decision answers each item's failure as the authority's envelope does", {
@@ -320,6 +343,27 @@ feature("SEC-PFS-86: the author or staff hide a post's earlier versions from rea
     }
 })
 
+feature("Big-Reviews1 5.4: a post keeps its random id, and its outbox row and a member's bookmark of it take sequenced ones", {
+    when() {
+        lib.settled(SITE, "FSR_ANN")
+        const topic = op("FSR_ANN", "publishPost", {
+            contactListId: ids.general,
+            title: "FSR ids",
+            body: "<p>Which ids are random</p>",
+            operationId: operationId()
+        })
+        const postId = topic.rootCommEventId
+        const outboxIds = list("mantle.forum.ForumOutbox", {communicationEventId: postId}).map(row => row.forumOutboxId)
+        return {postId, outboxIds, bookmark: op("FSR_BEN", "storeBookmark", {postId})}
+    },
+    then({postId, outboxIds, bookmark}) {
+        /^[A-Za-z0-9_-]{32}$/.test(postId)
+        outboxIds.length == 1
+        /^[0-9]+$/.test(outboxIds[0])
+        /^[0-9]+$/.test(bookmark.bookmarkId)
+    }
+})
+
 feature("SEC-PFS-92: a draft is a member's, within the post's length and the member's count, and an untouched one expires", {
     when() {
         const draft = (username, body, title = "FSR draft") =>
@@ -336,8 +380,8 @@ feature("SEC-PFS-92: a draft is a member's, within the post's length and the mem
         const old = Array.from(
             ec.entity.find("mantle.forum.ForumDraft").condition({siteId: SITE, partyId: "FSR_BEN"}).disableAuthz().list()
         )[0]
-        lib.set("mantle.forum.ForumDraft", {draftId: old.draftId}, {
-            updatedAt: new Date(ec.user.timestampMillis(ec.user.nowTimestamp) - 2 * 86400000)
+        lib.set("mantle.forum.ForumDraft", {forumDraftId: old.forumDraftId}, {
+            updatedDate: new Date(ec.user.timestampMillis(ec.user.nowTimestamp) - 2 * 86400000)
         })
         // 0 keeps every draft; 1 removes the one untouched for two days
         withConf("mantle@forum-draft-days", "0", () => lib.run("mantle.forum.OperationServices.cleanup#Drafts", {}))
@@ -382,14 +426,14 @@ feature("SEC-PFS-93: the dispatcher takes each site's oldest pending run in turn
     when() {
         // a busy site with 60 runs waiting since an hour ago, and a quiet one with one run made now
         const at = ec.user.timestampMillis(ec.user.nowTimestamp)
-        const run = (siteId, n, createdAt) =>
+        const run = (siteId, n, createdDate) =>
             lib.make("mantle.forum.ForumJobRun", {
-                runId: siteId + "_" + n,
+                forumJobRunId: siteId + "_" + n,
                 siteId,
-                jobType: "op-rebuild-counters",
-                state: "pending",
+                jobTypeCode: "op-rebuild-counters",
+                statusId: "FjrPending",
                 checkpoint: "{}",
-                createdAt,
+                createdDate,
                 successCount: 0,
                 failedCount: 0
             })
@@ -399,9 +443,9 @@ feature("SEC-PFS-93: the dispatcher takes each site's oldest pending run in turn
         run("FSR_QUIET", 0, new Date(at))
         const taken = lib.privileged(() => forum().fairRuns(50)).map(row => row.siteId)
         for (const row of Array.from(
-            ec.entity.find("mantle.forum.ForumJobRun").condition("runId", "like", "FSR_%").disableAuthz().list()
+            ec.entity.find("mantle.forum.ForumJobRun").condition("forumJobRunId", "like", "FSR_%").disableAuthz().list()
         ))
-            lib.set("mantle.forum.ForumJobRun", {runId: row.runId}, {state: "complete"})
+            lib.set("mantle.forum.ForumJobRun", {forumJobRunId: row.forumJobRunId}, {statusId: "FjrComplete"})
         return {taken}
     },
     then({taken}) {
@@ -443,7 +487,7 @@ feature("SEC-PFS-99: a site sends only as a sender of its own host name or one t
                 // the refusal is kept once for the site (logged once), not once per delivery, and cleared when it holds
                 lib.privileged(() => core().mailSettings(SITE))
                 const refusals = () =>
-                    list("mantle.forum.ForumImportMap", {siteId: SITE, sourceType: "mail-refusal"}).map(row => row.payload)
+                    list("mantle.forum.ForumImportMap", {siteId: SITE, sourceTypeCode: "mail-refusal"}).map(row => row.payload)
                 const kept = refusals()
                 const back = store("FSR_OWNER", "forum@" + HOST, "FSR_OWN", 2)
                 const holds = !!lib.privileged(() => core().mailSettings(SITE))
@@ -503,7 +547,7 @@ feature("SEC-PFS-100: a list's archive is named in the site's own import directo
                 JSON.parse(
                     lib.row("mantle.forum.ForumImportMap", {
                         siteId: SITE,
-                        sourceType: "mbox-read-day",
+                        sourceTypeCode: "mbox-read-day",
                         sourceId: (SITE + "|" + core().dayKey()).slice(0, 40)
                     })?.payload || "{}"
                 ).count || 0
@@ -601,6 +645,12 @@ feature("SEC-PSF-81: a member's HTML keeps an image only of the site's attachmen
             bio: '<p>Hi<img src="/shop/Checkout/begin"></p>',
             expectedRevision: revision
         })
+        // former- starts an erased member's handle, which nobody chooses (Big-Reviews1 5.4)
+        const former = op("FSR_BEN", "storeProfile", {
+            handle: "former-100001",
+            displayName: "Ben",
+            expectedRevision: revision + 1
+        })
         // a bio stored before the rule is cleaned when it is read
         lib.set("mantle.public.PublicSiteProfile", {siteId: SITE, partyId: "FSR_BEN"}, {bio: '<p>Old<img src="/shop/Checkout/begin"></p>'})
         return {
@@ -608,11 +658,13 @@ feature("SEC-PSF-81: a member's HTML keeps an image only of the site's attachmen
             bio: lib.row("mantle.public.PublicSiteProfile", {siteId: SITE, partyId: "FSR_BEN"}).bio,
             readBio: op("FSR_ANN", "getProfile", {handle: "fsrben"}).profile.bio,
             profile,
+            former,
             mail: core().memberHtml(html, SITE, true)
         }
     },
-    then({body, bio, readBio, profile, mail}) {
+    then({body, bio, readBio, profile, former, mail}) {
         profile.kind == null
+        former.kind == "Unprocessable"
         !body.includes('src="/shop')
         body.includes("a cart")
         !body.includes('src="https://tracker.example')
@@ -627,5 +679,33 @@ feature("SEC-PSF-81: a member's HTML keeps an image only of the site's attachmen
         readBio.includes("Old")
         !mail.includes("<img")
         mail.includes("photo")
+    }
+})
+
+feature("SEC-PSF-81: an attachment download under another app's mount of the site is no image of the forum's", {
+    when() {
+        // a site with a shop mount beside its forum: only the forum's prefix (PublicSiteApp.appCode forum) keeps an image
+        lib.site("FSR_MOUNTS")
+        lib.make("mantle.public.PublicSiteApp", {
+            siteId: "FSR_MOUNTS",
+            appMountId: "FSR_MOUNTS_SHOP",
+            appCode: "shop",
+            pathPrefix: "/shop",
+            enabled: "Y"
+        })
+        return {
+            html: lib.privileged(() =>
+                core().memberHtml(
+                    '<p><img src="/shop/download?attachmentId=FSRSHOP1" alt="shop">' +
+                        '<img src="/forum/download?attachmentId=FSRFORUM1" alt="forum"></p>',
+                    "FSR_MOUNTS"
+                )
+            )
+        }
+    },
+    then({html}) {
+        !html.includes("FSRSHOP1")
+        html.includes("shop")
+        html.includes('src="/forum/download?attachmentId=FSRFORUM1"')
     }
 })

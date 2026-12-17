@@ -508,6 +508,34 @@ feature("a deposit's one bank line reconciles its receipts once", {
             referenceNumber: "Slip 7",
             operationKey: "p9-deposit-7"
         })
+        // M6: the key's scoped receipt; the same key for another request is refused
+        const changed = rejected("mantle.account.PaymentServices.create#DepositSlip", {
+            paymentMethodId: f.bankId,
+            paymentIdList: [a, b],
+            referenceNumber: "Slip 7 changed",
+            operationKey: "p9-deposit-7"
+        })
+        const slipReceipt = Array.from(
+            ec.entity
+                .find("moqui.service.OperationReceipt")
+                .condition({operationType: "DepositSlipCreate", callerKey: "p9-deposit-7"})
+                .disableAuthz()
+                .list()
+        )
+            .map(row => row.resultRecordId)
+            .join()
+        // a deposit under the key with no receipt of its own (one made before receipts): the retry that claims one completes it
+        // with the deposit, so a later retry is answered too, never refused as still running
+        ec.entity
+            .find("moqui.service.OperationReceipt")
+            .condition({operationType: "DepositSlipCreate", callerKey: "p9-deposit-7"})
+            .disableAuthz()
+            .deleteAll()
+        const slipRequest = {paymentMethodId: f.bankId, paymentIdList: [a, b], referenceNumber: "Slip 7", operationKey: "p9-deposit-7"}
+        const unreceipted = [1, 2].map(() => {
+            const out = native("mantle.account.PaymentServices.create#DepositSlip", slipRequest)
+            return [out.alreadyCreated, out.paymentDepositId].join()
+        })
         const twice = rejected("mantle.account.PaymentServices.create#DepositSlip", {
             paymentMethodId: f.bankId,
             paymentIdList: [a],
@@ -552,6 +580,9 @@ feature("a deposit's one bank line reconciles its receipts once", {
             offered,
             slip,
             retry,
+            changed,
+            slipReceipt,
+            unreceipted,
             twice,
             outside,
             candidates,
@@ -568,6 +599,9 @@ feature("a deposit's one bank line reconciles its receipts once", {
         offered,
         slip,
         retry,
+        changed,
+        slipReceipt,
+        unreceipted,
         twice,
         outside,
         candidates,
@@ -586,6 +620,9 @@ feature("a deposit's one bank line reconciles its receipts once", {
         offered.receiptRows.every(row => row.paymentId !== receipts[2])
         toDecimal(slip.totalAmount).eq(100) && slip.paymentCount == 2
         retry.alreadyCreated == true && retry.paymentDepositId == slip.paymentDepositId
+        changed.includes("OPERATION_KEY_CONFLICT")
+        slipReceipt == slip.paymentDepositId
+        unreceipted.join(";") == ["true", slip.paymentDepositId].join() + ";" + ["true", slip.paymentDepositId].join()
         payment(receipts[0]).paymentDepositId == slip.paymentDepositId
         twice.includes("RECEIPT_DEPOSITED")
         outside.includes("RECEIPT_INVALID")
@@ -674,6 +711,55 @@ feature("a financial account's movements need payment edit authority in its orga
         reader == f.org
         readerEdit.includes("PERMISSION_DENIED")
         otherOrganization.includes("FINANCIAL_ACCOUNT_UNAVAILABLE")
+    }
+})
+feature("a financial account's statement needs payment view in its organization: another organization's account is refused", {
+    when() {
+        const fin = "mantle.account.FinancialAccountServices."
+        const finAccountId = call(fin + "create#FinancialAccount", {
+            finAccountTypeId: "CustomerCredit",
+            finAccountName: "Statement credit",
+            organizationPartyId: f.org,
+            ownerPartyId: f.customer
+        }).finAccountId
+        call(fin + "deposit#FinancialAccount", {finAccountId, amount: "12"})
+        // an account of another organization
+        call("create#mantle.account.financial.FinancialAccount", {
+            finAccountId: "ACCT_P9_OTHER_FA",
+            finAccountTypeId: "CustomerCredit",
+            finAccountName: "Other organization credit",
+            organizationPartyId: "ORG_ZIZI_RETAIL",
+            ownerPartyId: f.customer,
+            statusId: "FaActive",
+            currencyUomId: "USD"
+        })
+        const none = settlementFixtures().user(f, "NO_FINANCE", [])
+        const statement = id => () => call(fin + "get#StatementPrintInfo", {finAccountId: id})
+        const as = (user, action) => {
+            login(user)
+            ec.artifactExecution.disableAuthz()
+            try {
+                return action()
+            } finally {
+                login("john.doe")
+                ec.artifactExecution.disableAuthz()
+            }
+        }
+        const refusedAs = (user, id) => as(user, () => rejected(fin + "get#StatementPrintInfo", {finAccountId: id}))
+        return {
+            payer: as(f.users.payer, statement(finAccountId)),
+            reader: as(f.users.reader, statement(finAccountId)),
+            none: refusedAs(none, finAccountId),
+            otherOrganization: refusedAs(f.users.payer, "ACCT_P9_OTHER_FA")
+        }
+    },
+    then({payer, reader, none, otherOrganization}) {
+        payer.financialAccount.finAccountId != null
+        payer.financialAccountTransList.length == 1
+        reader.financialAccountTransList.length == 1
+        // no accounting authority at all, and the authority of another organization (AccountingPolicy.organization)
+        none.includes("ACCESS_DENIED")
+        otherOrganization.includes("ORGANIZATION_DENIED")
     }
 })
 feature("a finance user's own movement that cannot post is refused and changes nothing; an order's movement is not", {

@@ -79,7 +79,7 @@ spec({
                 const deliveryId = state ? prefix + "_DLV" + n : null
                 if (deliveryId)
                     make("mantle.party.MessageDelivery", {
-                        deliveryId,
+                        messageDeliveryId: deliveryId,
                         eventKey: "CampaignSend:" + prefix + "_SEND:" + n,
                         sourceEnumId: "MdsrcCampaignSend",
                         recipientPartyId: prefix + "_P" + n,
@@ -112,7 +112,7 @@ spec({
             const event = (n, fields) =>
                 make(
                     "mantle.marketing.tracking.MarketingTrackingEvent",
-                    Object.assign({trackingEventId: prefix + "_EV" + n, organizationPartyId: orgA, eventDate: ago(4)}, fields)
+                    Object.assign({marketingTrackingEventId: prefix + "_EV" + n, organizationPartyId: orgA, eventDate: ago(4)}, fields)
                 )
             // R1 opened and clicked (twice), a scanner fetched its link; two visits by key K1 and one without a key
             event("1", {campaignRecipientId: prefix + "_R1", campaignSendId: prefix + "_SEND", eventKindEnumId: "MteOpen"})
@@ -178,7 +178,7 @@ spec({
                     organizationPartyId: orgA,
                     marketingCampaignId,
                     basisEnumId: marketingCampaignId ? (eventId ? "MobTrackingEvent" : "MobOpportunity") : "MobNone",
-                    trackingEventId: eventId,
+                    marketingTrackingEventId: eventId,
                     placedDate: ago(3),
                     decidedDate: ago(3)
                 })
@@ -231,7 +231,7 @@ spec({
                 contactListId: prefix + "_LIST",
                 partyId: prefix + "_P4",
                 requestKindEnumId: "SrkMerge",
-                statusEnumId: "SrsAccepted",
+                statusId: "SrsAccepted",
                 partyConsentId: prefix + "_C4",
                 requestedDate: ago(10)
             })
@@ -240,7 +240,7 @@ spec({
                 contactListId: prefix + "_LIST",
                 partyId: prefix + "_P5",
                 requestKindEnumId: "SrkPublic",
-                statusEnumId: "SrsPending",
+                statusId: "SrsPending",
                 requestedDate: ago(2),
                 expireDate: new Date(Date.now() + 5 * dayMs)
             })
@@ -462,18 +462,22 @@ feature("the reporting job keeps each campaign's accepted sends and qualified le
                 createdDate: ago(8)
             })
         )
+        const before = row("mantle.marketing.campaign.MarketingCampaign", {marketingCampaignId: ids.child})
         const out = system(() => run(R + "run#MarketingAggregation", {}))
-        const child = row("mantle.marketing.campaign.MarketingCampaign", {marketingCampaignId: ids.child})
+        // the summary is the campaign's companion (MarketingCampaignSummary, D4): a refresh leaves the campaign row as it was
+        const child = row("mantle.marketing.campaign.MarketingCampaignSummary", {marketingCampaignId: ids.child})
+        const after = row("mantle.marketing.campaign.MarketingCampaign", {marketingCampaignId: ids.child})
         const performance = as(
             users.analyst,
             R + "get#CampaignPerformance",
             Object.assign({marketingCampaignId: ids.child}, period)
         )
-        return {out, child, performance: (performance.campaignRows || [])[0] || {}}
+        return {out, child, unchanged: Number(before.lastUpdatedStamp) == Number(after.lastUpdatedStamp), performance: (performance.campaignRows || [])[0] || {}}
     },
-    then({out, child, performance}) {
+    then({out, child, unchanged, performance}) {
         out.failedCount == 0 && out.summarizedCount >= 3
-        child.numSent == 2 && child.qualifiedLeadCount == 1 && child.summaryDate != null
+        child.sentCount == 2 && child.qualifiedLeadCount == 1 && child.summaryDate != null
+        unchanged == true
         performance.numSent == 2 && performance.qualifiedLeadCount == 1
     }
 })

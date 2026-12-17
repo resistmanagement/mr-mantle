@@ -41,7 +41,6 @@ const SYSTEM_APPROVAL = "SalesSystemApproval"
 const confirmationSource = "MdsrcSalesOrderConfirmation"
 const confirmationTemplate = "MANTLE_SALES_ORDER_CONFIRMATION"
 const confirmationEmailLocation = "component://mr-mantle/template/order/SalesOrderConfirmationEmail.html.fancy"
-const taxTypes = ["ItemSalesTax", "ItemVatTax"]
 const lineTypes = ["ItemProduct", "ItemShipping"]
 const salesHolds = ["OhtManual", "OhtChange"]
 const openStatuses = ["OrderPlaced", "OrderProcessing", "OrderApproved", "OrderHold"]
@@ -253,9 +252,10 @@ function updateFacility(p) {
 // ===== approve#SalesOrder =====
 // The approval of a placed sales order the caller sees, at the revision they read: SALES_ORDER_APPROVE where the seller's setting
 // is on, SALES_ORDER_APPROVE (approve#Order then asks a sales scope that covers the seller) or ORDER_APPROVE elsewhere
-// (PERMISSION_DENIED); each order rule it meets decided by the caller (an OrderDecision of purpose SapOrder; SELF_APPROVAL for its
-// owner, who entered or placed it, unless the rule allows it; APPROVER_INVALID outside its group); then approve#Order, whose credit
-// check may hold it (outcome held). Pre-approval warnings refuse nothing. The same operation key answers the first result.
+// (PERMISSION_DENIED); each order rule it meets decided by the caller (a decision of its step of the order's SapOrder approval;
+// SELF_APPROVAL for its owner, who entered or placed it, unless the rule allows it; APPROVER_INVALID outside its group); then
+// approve#Order, whose credit check may hold it (outcome held). Pre-approval warnings refuse nothing. The same operation key
+// answers the first result.
 function approveOrder(p) {
     const userScope = salesAccess.scope()
     // a retry answers the first result even once the approval took the order out of the approver's sight (the key is the caller's)
@@ -726,9 +726,8 @@ function getOrder(p) {
         if (row.invoiceId && !invoiceIds.includes(row.invoiceId)) invoiceIds.push(row.invoiceId)
     }
     const items = rows(ITEM, {orderId})
-    const taxTotal = items
-        .filter(item => taxTypes.includes(item.itemTypeEnumId))
-        .reduce((sum, item) => sum.add(toDecimal(item.unitAmount ?? 0).multiply(toDecimal(item.quantity ?? 1))), toDecimal(0))
+    // tax as the order totals it (get#OrderTotals, each line rounded to the currency; Big-Reviews1 3.6)
+    const taxTotal = toDecimal(call("mantle.order.OrderServices.get#OrderTotals", {orderId}).taxTotal ?? 0)
     const lines = items
         .filter(item => lineTypes.includes(item.itemTypeEnumId) && !item.parentItemSeqId)
         .sort((a, b) => String(a.orderItemSeqId).localeCompare(String(b.orderItemSeqId)))
@@ -927,26 +926,9 @@ function sendConfirmation(p) {
         return {queued: false}
     }
 }
-// A party's current email, its primary one first.
+// A party's current email, its primary one first (get#PrimaryEmailAddress; Big-Reviews1 3.7).
 function emailOf(partyId) {
-    const mechRows = rows("mantle.party.contact.PartyContactMech", {partyId}).filter(row => lib.active(row))
-    if (!mechRows.length) return null
-    const mechs = Object.fromEntries(
-        Array.from(
-            find("mantle.party.contact.ContactMech")
-                .condition(
-                    "contactMechId",
-                    "in",
-                    mechRows.map(row => row.contactMechId)
-                )
-                .condition("contactMechTypeEnumId", "CmtEmailAddress")
-                .list()
-        ).map(mech => [mech.contactMechId, mech])
-    )
-    const ordered = mechRows
-        .filter(row => mechs[row.contactMechId])
-        .sort((a, b) => (b.contactMechPurposeId === "EmailPrimary" ? 1 : 0) - (a.contactMechPurposeId === "EmailPrimary" ? 1 : 0))
-    return text(mechs[ordered[0]?.contactMechId]?.infoString)
+    return text(call("mantle.party.ContactServices.get#PrimaryEmailAddress", {partyId, anyPurpose: true}).emailAddress)
 }
 // Sales P17 (impl-sales §4, F42, F48; design-sales §10 CustomerOrder): the recipient's bearer link to the order's PASS Sales page,
 // the SalesOrder kind's OrderView capability (as Shop's checkout issues its own; a storeless order's opens the organization's Sales

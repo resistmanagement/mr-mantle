@@ -462,6 +462,16 @@ along with this software (see the LICENSE.md file). If not, see
     <!-- ============================================= -->
 
     <service verb="create" noun="Payment" transaction="cache">
+        <description>Create a payment at its status, moving it through Delivered to Confirmed for the postings. On a person's
+            call (no Mantle service beneath it: Marble's createPayment, REST) the payment rule holds (PaymentRuns.js
+            requirePersonPayment): a payment from one of the organizations (to any other party, another of them included) is
+            created only proposed or promised (STATUS_FLOW) and only by a user who works for it (ORGANIZATION_DENIED); one
+            received from a party that is not internal at any status; the paying method and financial account are the from
+            party's, the receiving method the to party's, and a payment to a party that is not internal the payee's current
+            bank account, never a card (PAYMENT_METHOD_UNAVAILABLE). Such a payment moves on by the reviewed services: a
+            draft (create#PaymentDraft) by preview#PaymentState and change#PaymentState, a bill's payment by a payment run or
+            preview#Settlement and apply#Settlement, a refund by preview#PaymentRefund and refund#ReviewedPayment. A system
+            administrator keeps the legacy status.</description>
         <in-parameters>
             <auto-parameters entity-name="mantle.account.payment.Payment" include="nonpk">
             </auto-parameters>
@@ -483,6 +493,10 @@ along with this software (see the LICENSE.md file). If not, see
         </in-parameters>
         <out-parameters><parameter name="paymentId"/><parameter name="alreadyApplied" type="Boolean"/></out-parameters>
         <actions>
+            <!-- a person's call (Marble's createPayment, REST): the payment rule (PaymentRuns.js requirePersonPayment) -->
+            <script>if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall())
+                ec.resource.script('component://mr-mantle/service/mantle/account/PaymentRuns.js').requirePersonPayment(
+                    {fromPartyId, toPartyId, statusId, paymentMethodId, toPaymentMethodId, finAccountId})</script>
             <set field="createOperation" from="operationKey ? ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js')
                     .operation(context, 'PaymentCreate', null, {fromPartyId:fromPartyId, toPartyId:toPartyId, amount:String(amount)}) : null"/>
             <if condition="createOperation?.old"><set field="paymentId" from="createOperation.old.resultRecordId"/>
@@ -615,6 +629,12 @@ along with this software (see the LICENSE.md file). If not, see
 
             If the amount (alone or combined with previously applied Payments) is the full invoiceTotal also updates
             the Invoice statusId to InvoicePmtRecvd.
+
+            On a person's call (Marble's recordPayment, REST) the payment rule of create#Payment holds, with the invoice's to
+            party paying its from party: a bill's payment from one of the organizations is made only proposed or promised,
+            by a user who works for it, and is paid by a payment run or a reviewed settlement (preview#Settlement,
+            apply#Settlement), as change#PaymentState refuses a payment for an invoice; a customer's payment received may be
+            recorded delivered; the methods are the payer's and the payee's (PaymentRuns.js requirePersonPayment).
         </description>
         <in-parameters>
             <parameter name="invoiceId" required="true"/>
@@ -645,6 +665,13 @@ along with this software (see the LICENSE.md file). If not, see
                 .requireNotHeld(invoiceId)</script>
             <service-call name="mantle.account.PaymentServices.check#InvoiceStatusForPayment"
                     in-map="{invoiceId:invoiceId, organizationPartyId:organizationPartyId, direction:direction, moneyMoves:false}"/>
+            <!-- a person's call: the payment rule, the invoice's to party paying its from party, after
+                the side's own check -->
+            <script>if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall()) {
+                const billed = ec.entity.find('mantle.account.invoice.Invoice').condition('invoiceId', invoiceId).disableAuthz().one()
+                if (billed) ec.resource.script('component://mr-mantle/service/mantle/account/PaymentRuns.js').requirePersonPayment(
+                    {fromPartyId: billed.toPartyId, toPartyId: billed.fromPartyId, statusId, paymentMethodId, toPaymentMethodId, finAccountId})
+            }</script>
 
             <entity-find-one entity-name="mantle.account.invoice.Invoice" value-field="invoice"/>
 
@@ -696,7 +723,14 @@ along with this software (see the LICENSE.md file). If not, see
         <description>Create a refund Payment based on an original. If the status of the refund is Delivered applies new refund
             Payment to the Payment it was a refund for. Refuses an amount over what is left of the original after its other
             refunds, pending ones included (all but cancelled, void and declined), and an internal transfer, the organization
-            paying itself (REFUND_UNAVAILABLE, as get#PaymentRefundSummary answers it).</description>
+            paying itself (REFUND_UNAVAILABLE, as get#PaymentRefundSummary answers it). On a person's call (Marble's
+            createRefundPayment, REST) the payment rule of create#Payment holds, the original's to party paying its from
+            party: a refund from one of the organizations is made only proposed or promised, by a user who works for it, and
+            its receiving method, when given, is the payee's current bank account, never a card, which refund#SinglePayment
+            refunds through its gateway (PaymentRuns.js requirePersonPayment). A person delivers a refund by the reviewed
+            refund, preview#PaymentRefund and refund#ReviewedPayment, which make it here; change#PaymentState does not move a
+            refund, so a person's proposed or promised refund is cancelled, or delivered by a system administrator, and it
+            counts against what is left to refund until then (get#PaymentRefundSummary).</description>
         <in-parameters>
             <parameter name="paymentId" required="true"><description>The ID of the original Payment</description></parameter>
             <auto-parameters entity-name="mantle.account.payment.Payment" include="nonpk">
@@ -723,6 +757,11 @@ along with this software (see the LICENSE.md file). If not, see
             <if condition="!(['PmntDelivered', 'PmntConfirmed'].includes(refundForPayment.statusId))">
                 <return message="Payment must be in Delivered or Confirmed status"/></if>
             <script>ec.resource.script('component://mr-mantle/service/mantle/account/GroupPayment.js').checkRefund(refundForPayment)</script>
+            <!-- a person's call: the payment rule, the original's to party paying its from party -->
+            <script>if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall())
+                ec.resource.script('component://mr-mantle/service/mantle/account/PaymentRuns.js').requirePersonPayment({fromPartyId:
+                    refundForPayment.toPartyId, toPartyId: refundForPayment.fromPartyId, statusId, paymentMethodId, toPaymentMethodId,
+                    finAccountId})</script>
             <if condition="refundForPayment.paymentTypeEnumId == 'PtInternalTransfer'">
                 <return error="true" message="REFUND_UNAVAILABLE: Payment ${refundForPaymentId} is an internal transfer between the organization's own accounts, which is not refunded"/></if>
             <if condition="refundForPayment.paymentTypeEnumId == 'PtOrgSettlement'">
@@ -928,6 +967,14 @@ along with this software (see the LICENSE.md file). If not, see
         </out-parameters>
         <actions>
             <entity-find-one entity-name="mantle.account.payment.Payment" value-field="payment"/>
+            <!-- a person's call (Order Detail's and Edit Payment's Update, REST): its parties and status stay, its amount
+                changes only while proposed or promised, and its methods only while proposed, promised or authorized, the
+                paying one of its stored from party, the receiving one of its stored to party (an outgoing payment's the
+                payee's current bank account, which a bank file credits) (PaymentRuns.js requirePersonUpdate; mr-moqui
+                plans/Big-Reviews1.md 2.1) -->
+            <script>if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall())
+                ec.resource.script('component://mr-mantle/service/mantle/account/PaymentRuns.js').requirePersonUpdate(payment,
+                    {fromPartyId, toPartyId, statusId, amount, paymentMethodId, toPaymentMethodId, finAccountId})</script>
             <script>ec.resource.script('component://mr-mantle/service/mantle/account/PaymentOrganizations.js')
                 .overrides(paymentId,organizationPartyId,direction,overrideGlAccountId,overrideTypeGlAccountId)</script>
             <entity-set value-field="payment" set-if-empty="true"/>
@@ -1810,7 +1857,8 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="paymentGatewayResponse" type="EntityValue"/>
             <parameter name="reasonCode"><description>GATEWAY_OUTCOME_UNKNOWN when it sent nothing because an earlier
                 operation of the payment has an unknown outcome, GATEWAY_OUTCOME_PENDING because its earlier authorization
-                is still pending at the gateway</description></parameter>
+                is still pending at the gateway, BILL_BUSY when a sale of a bill sent nothing because the transaction took another
+                bill's money before</description></parameter>
         </out-parameters>
         <actions>
             <if condition="payment == null"><entity-find-one entity-name="mantle.account.payment.Payment" value-field="payment"/></if>
@@ -1885,9 +1933,13 @@ along with this software (see the LICENSE.md file). If not, see
             <set field="testGatewayRefusal" from="ec.resource.script('component://mr-mantle/service/mantle/account/TestGateways.js').refusal(paymentGatewayConfig)"/>
             <if condition="testGatewayRefusal"><return error="true" message="${testGatewayRefusal}"/></if>
             <!-- a sale takes the money at once -->
+            <!-- a bill's sale in a transaction that took another bill's money before (BILL_BUSY) is not sent, with a warning and no
+                error, so that transaction keeps the record of the earlier charge (busyOrChargeable) -->
             <if condition="paymentGatewayConfig.authorizeServiceName.includes('authorizeAndCapture#')">
-                <script>ec.resource.script('component://mr-mantle/service/mantle/account/InvoiceSettlement.js')
-                    .requireChargeable({paymentId, organizationPartyId, direction})</script></if>
+                <set field="busyRefusal" from="ec.resource.script('component://mr-mantle/service/mantle/account/InvoiceSettlement.js')
+                    .busyOrChargeable({paymentId, organizationPartyId, direction})"/>
+                <if condition="busyRefusal"><set field="reasonCode" value="BILL_BUSY"/>
+                    <message type="warning">Not sending Payment ${paymentId} to the gateway: ${busyRefusal}</message><return/></if></if>
             <service-call name="${paymentGatewayConfig.authorizeServiceName}" out-map="authOut"
                     in-map="{paymentId:payment.paymentId, cardSecurityCode:cardSecurityCode, returnUrl:returnUrl,
                         paymentGatewayConfigId:paymentGatewayConfig.paymentGatewayConfigId, operationKey:operationKey,
@@ -2024,10 +2076,11 @@ along with this software (see the LICENSE.md file). If not, see
     <service verb="capture" noun="SinglePayment">
         <description>Capture a payment's authorization at its gateway, authorized first when it is not, then deliver it. Before
             the gateway is asked it refuses what would refuse the payment after the charge: the approval of the bill it is for,
-            tried in full and rolled back, and its own book day in each organization whose cash moves. Capture the payments of
-            bills nobody approved one to a transaction: the first one's approval holds its records until its transaction ends,
-            so a second in the same transaction is refused (BILL_BUSY) before its gateway is asked. The refusal ends the
-            transaction, with the record of the first charge. A charge the gateway reports as made is always recorded.</description>
+            tried in full and rolled back, and its own book day in each organization whose cash moves. The first capture of a
+            bill nobody approved holds its records until its transaction ends, so a second bill's in the same transaction is
+            not sent (reasonCode BILL_BUSY, a warning and no error) before its gateway is asked: the transaction goes on and
+            keeps the record of the first charge, and the second waits, authorized, for a capture of its own. A charge the
+            gateway reports as made is always recorded.</description>
         <in-parameters>
             <parameter name="paymentId" required="true"/>
             <parameter name="payment" type="EntityValue"/>
@@ -2042,7 +2095,8 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="paymentGatewayResponseId"/>
             <parameter name="paymentGatewayResponse" type="EntityValue"/>
             <parameter name="reasonCode"><description>GATEWAY_OUTCOME_UNKNOWN when it sent nothing because an earlier
-                operation of the payment has an unknown outcome</description></parameter>
+                operation of the payment has an unknown outcome; BILL_BUSY when it sent nothing because the transaction
+                captured another bill before</description></parameter>
         </out-parameters>
         <actions>
             <entity-find-one entity-name="mantle.account.payment.Payment" value-field="payment" for-update="true"/>
@@ -2166,8 +2220,10 @@ along with this software (see the LICENSE.md file). If not, see
                         in-map="{paymentId:paymentId, payment:payment, paymentGatewayConfigId:paymentGatewayConfigId}"/>
                 <if condition="detailOut.gatewayStatusId == 'PmntPromised'"><then>
                     <!-- probably expired, set Payment to Promised, then auth and don't return now so will capture below -->
-                    <script>ec.resource.script('component://mr-mantle/service/mantle/account/InvoiceSettlement.js')
-                    .requireChargeable({paymentId, organizationPartyId, direction})</script>
+                    <set field="busyRefusal" from="ec.resource.script('component://mr-mantle/service/mantle/account/InvoiceSettlement.js')
+                        .busyOrChargeable({paymentId, organizationPartyId, direction})"/>
+                    <if condition="busyRefusal"><set field="reasonCode" value="BILL_BUSY"/>
+                        <message type="warning">Not sending Payment ${paymentId} to the gateway: ${busyRefusal}</message><return/></if>
                     <set field="chargeable" from="true"/>
                     <service-call name="update#mantle.account.payment.Payment" in-map="{paymentId:paymentId, statusId:'PmntPromised'}"/>
                     <service-call name="mantle.account.PaymentServices.authorize#SinglePayment" out-map="authOut"
@@ -2210,9 +2266,13 @@ along with this software (see the LICENSE.md file). If not, see
             <!-- a test gateway takes no payment on a production instance (TestGateways.js, SEC-BOS-129) -->
             <set field="testGatewayRefusal" from="ec.resource.script('component://mr-mantle/service/mantle/account/TestGateways.js').refusal(paymentGatewayConfig)"/>
             <if condition="testGatewayRefusal"><return error="true" message="${testGatewayRefusal}"/></if>
+            <!-- a bill of a transaction that captured one before (BILL_BUSY) is not sent, without an error, so that
+                transaction keeps the record of the charge it made (busyOrChargeable) -->
             <if condition="!chargeable">
-                <script>ec.resource.script('component://mr-mantle/service/mantle/account/InvoiceSettlement.js')
-                    .requireChargeable({paymentId, organizationPartyId, direction})</script></if>
+                <set field="busyRefusal" from="ec.resource.script('component://mr-mantle/service/mantle/account/InvoiceSettlement.js')
+                    .busyOrChargeable({paymentId, organizationPartyId, direction})"/>
+                <if condition="busyRefusal"><set field="reasonCode" value="BILL_BUSY"/>
+                    <message type="warning">Not sending Payment ${paymentId} to the gateway: ${busyRefusal}</message><return/></if></if>
             <service-call name="${paymentGatewayConfig.captureServiceName}" out-map="captOut"
                     in-map="{paymentId:payment.paymentId, amount:amount, paymentGatewayConfigId:paymentGatewayConfig.paymentGatewayConfigId,
                         operationKey:operationKey, idempotencyKey:keyOut.idempotencyKey}"/>
@@ -2879,17 +2939,17 @@ along with this software (see the LICENSE.md file). If not, see
         </in-parameters>
         <out-parameters>
             <parameter name="previewId"/>
-            <parameter name="expiresDate" type="Timestamp"/>
+            <parameter name="expireDate" type="Timestamp"/>
         </out-parameters>
         <actions>
-            <set field="expiresDate" from="Number(ec.user.nowTimestamp) + expireMinutes * 60000"/>
+            <set field="expireDate" from="Number(ec.user.nowTimestamp) + expireMinutes * 60000"/>
             <service-call name="create#mantle.account.payment.PaymentReview" out-map="created" disable-authz="true"
                     in-map="{previewKindEnumId:previewKindEnumId, statusId:'PrvReview',
                         organizationPartyId:organizationPartyId, paymentId:paymentId, userId:ec.user.userId,
                         inputFingerprint:inputFingerprint, requestJson:JSON.stringify(request),
-                        payloadJson:JSON.stringify(payload), createdDate:ec.user.nowTimestamp, expiresDate:expiresDate,
+                        payloadJson:JSON.stringify(payload), createdDate:ec.user.nowTimestamp, expireDate:expireDate,
                         operationKey:operationKey}"/>
-            <set field="previewId" from="created.previewId"/>
+            <set field="previewId" from="created.paymentReviewId"/>
         </actions>
     </service>
     <service verb="get" noun="PaymentReview" allow-remote="false">
@@ -2907,7 +2967,7 @@ along with this software (see the LICENSE.md file). If not, see
         <out-parameters>
             <parameter name="review" type="Map"><description>previewId, previewKindEnumId, previewKind (the kind's
                 enumCode), organizationPartyId, paymentId, inputFingerprint, status (the status's statusCode: draft, review
-                or complete), operationKey, expiresDate and canConfirm</description></parameter>
+                or complete), operationKey, expireDate and canConfirm</description></parameter>
             <parameter name="request" type="Map"/>
             <parameter name="payload" type="Map"/>
             <parameter name="result" type="Map"/>
@@ -2916,11 +2976,15 @@ along with this software (see the LICENSE.md file). If not, see
             <if condition="forUpdate">
                 <then>
                     <entity-find-one entity-name="mantle.account.payment.PaymentReview" value-field="reviewRow"
-                            for-update="true" disable-authz="true"/>
+                            for-update="true" disable-authz="true">
+                        <field-map field-name="paymentReviewId" from="previewId"/>
+                    </entity-find-one>
                 </then>
                 <else>
                     <entity-find-one entity-name="mantle.account.payment.PaymentReview" value-field="reviewRow"
-                            disable-authz="true"/>
+                            disable-authz="true">
+                        <field-map field-name="paymentReviewId" from="previewId"/>
+                    </entity-find-one>
                 </else>
             </if>
             <entity-find-one entity-name="moqui.basic.Enumeration" value-field="askedKind" cache="true" disable-authz="true">
@@ -2940,12 +3004,12 @@ along with this software (see the LICENSE.md file). If not, see
             <entity-find-one entity-name="moqui.basic.StatusItem" value-field="status" cache="true" disable-authz="true">
                 <field-map field-name="statusId" from="reviewRow.statusId"/>
             </entity-find-one>
-            <set field="review" from="{previewId:reviewRow.previewId, previewKindEnumId:reviewRow.previewKindEnumId,
+            <set field="review" from="{previewId:reviewRow.paymentReviewId, previewKindEnumId:reviewRow.previewKindEnumId,
                     previewKind:kind?.enumCode, codePrefix:codePrefix, organizationPartyId:reviewRow.organizationPartyId,
                     paymentId:reviewRow.paymentId, inputFingerprint:reviewRow.inputFingerprint, statusId:reviewRow.statusId,
-                    status:status?.statusCode, operationKey:reviewRow.operationKey, expiresDate:reviewRow.expiresDate,
+                    status:status?.statusCode, operationKey:reviewRow.operationKey, expireDate:reviewRow.expireDate,
                     canConfirm:reviewRow.statusId == 'PrvReview' &amp;&amp;
-                        ec.resource.script('component://framework/service/org/moqui/OperationReceipt.js').current(reviewRow.expiresDate)}"/>
+                        ec.resource.script('component://framework/service/org/moqui/OperationReceipt.js').current(reviewRow.expireDate)}"/>
             <set field="request" from="reviewRow.requestJson ? JSON.parse(reviewRow.requestJson) : {}"/>
             <set field="payload" from="reviewRow.payloadJson ? JSON.parse(reviewRow.payloadJson) : {}"/>
             <set field="result" from="reviewRow.resultJson ? JSON.parse(reviewRow.resultJson) : null"/>
@@ -3003,7 +3067,7 @@ along with this software (see the LICENSE.md file). If not, see
             </if>
             <entity-find-count entity-name="mantle.account.payment.PaymentReview" count-field="keyCount" disable-authz="true">
                 <econdition field-name="operationKey"/>
-                <econdition field-name="previewId" operator="not-equals"/>
+                <econdition field-name="paymentReviewId" operator="not-equals" from="previewId"/>
             </entity-find-count>
             <if condition="keyCount &gt; 0">
                 <return error="true" message="OPERATION_KEY_CONFLICT: The operation key was used for another request"/>
@@ -3022,14 +3086,19 @@ along with this software (see the LICENSE.md file). If not, see
         </in-parameters>
         <actions>
             <entity-find-one entity-name="mantle.account.payment.PaymentReview" value-field="review"
-                    for-update="true" disable-authz="true"/>
+                    for-update="true" disable-authz="true">
+                <field-map field-name="paymentReviewId" from="previewId"/>
+            </entity-find-one>
             <if condition="!review || review.userId != ec.user.userId || review.statusId != 'PrvReview'">
                 <return error="true" message="PAYMENT_PREVIEW_UNAVAILABLE: The review is unavailable"/>
             </if>
+            <!-- the receipt takes the review as get#PaymentReview answers it (previewId) -->
             <script>ec.resource.script("component://mr-mantle/service/mantle/account/PaymentSettlement.js")
-                .receipt("complete", review, operationKey, result)</script>
+                .receipt("complete", {previewId:review.paymentReviewId, previewKindEnumId:review.previewKindEnumId,
+                    organizationPartyId:review.organizationPartyId, inputFingerprint:review.inputFingerprint},
+                    operationKey, result)</script>
             <service-call name="update#mantle.account.payment.PaymentReview" disable-authz="true"
-                    in-map="{previewId:previewId, statusId:'PrvComplete', operationKey:operationKey,
+                    in-map="{paymentReviewId:previewId, statusId:'PrvComplete', operationKey:operationKey,
                         resultJson:JSON.stringify(result)}"/>
         </actions>
     </service>
@@ -3191,7 +3260,7 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="capabilities" type="Map"/>
             <parameter name="canApply" type="Boolean"/>
             <parameter name="errors" type="List"/>
-            <parameter name="expiresDate" type="Timestamp"/>
+            <parameter name="expireDate" type="Timestamp"/>
             <parameter name="status"/>
             <parameter name="operationKey"/>
             <parameter name="results" type="Map"/>
@@ -3250,7 +3319,7 @@ along with this software (see the LICENSE.md file). If not, see
             <set field="direction" from="retained.request.direction"/>
             <set field="currencyUomId" from="retained.request.currencyUomId"/>
             <set field="inputFingerprint" from="retained.review.inputFingerprint"/>
-            <set field="expiresDate" from="retained.review.expiresDate"/>
+            <set field="expireDate" from="retained.review.expireDate"/>
             <set field="status" from="retained.review.status"/>
             <set field="operationKey" from="retained.review.operationKey"/>
             <set field="results" from="retained.result"/>
@@ -3296,22 +3365,22 @@ along with this software (see the LICENSE.md file). If not, see
                     previewKindEnumId:'PrkSettlementDraft', statusId:'PrvDraft',
                     requestJson:JSON.stringify({direction:direction}),
                     payloadJson:draftJson, createdDate:ec.user.nowTimestamp,
-                    expiresDate:Number(ec.user.nowTimestamp) + 86400000}"/>
+                    expireDate:Number(ec.user.nowTimestamp) + 86400000}"/>
             <entity-find-one entity-name="mantle.account.payment.PaymentReview" value-field="draftRow" for-update="true"
                     disable-authz="true">
-                <field-map field-name="previewId" from="draftId"/>
+                <field-map field-name="paymentReviewId" from="draftId"/>
             </entity-find-one>
             <set field="ownDraft" from="draftRow &amp;&amp; draftRow.userId == ec.user.userId &amp;&amp;
                     draftRow.previewKindEnumId == 'PrkSettlementDraft'"/>
             <if condition="draftId &amp;&amp; ownDraft">
                 <then>
                     <service-call name="update#mantle.account.payment.PaymentReview" disable-authz="true"
-                            in-map="Object.assign({previewId:draftId}, draftValues)"/>
+                            in-map="Object.assign({paymentReviewId:draftId}, draftValues)"/>
                 </then>
                 <else>
                     <service-call name="create#mantle.account.payment.PaymentReview" disable-authz="true"
                             in-map="draftValues" out-map="createdDraft"/>
-                    <set field="draftId" from="createdDraft.previewId"/>
+                    <set field="draftId" from="createdDraft.paymentReviewId"/>
                 </else>
             </if>
         </actions>
@@ -3326,11 +3395,11 @@ along with this software (see the LICENSE.md file). If not, see
         </out-parameters>
         <actions>
             <entity-find-one entity-name="mantle.account.payment.PaymentReview" value-field="draftRow" disable-authz="true">
-                <field-map field-name="previewId" from="draftId"/>
+                <field-map field-name="paymentReviewId" from="draftId"/>
             </entity-find-one>
             <if condition="draftRow == null || draftRow.userId != ec.user.userId ||
                     draftRow.previewKindEnumId != 'PrkSettlementDraft' ||
-                    Number(draftRow.expiresDate) &lt;= Number(ec.user.nowTimestamp)">
+                    Number(draftRow.expireDate) &lt;= Number(ec.user.nowTimestamp)">
                 <return/>
             </if>
             <set field="settlement" value="component://mr-mantle/service/mantle/account/PaymentSettlement.js"/>
@@ -3696,7 +3765,7 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="inputFingerprint"/>
             <parameter name="operationKey"/>
             <parameter name="expiresAt" type="Timestamp"/>
-            <parameter name="expiresDate" type="Timestamp"/>
+            <parameter name="expireDate" type="Timestamp"/>
             <parameter name="status"/>
             <parameter name="canApply" type="Boolean"/>
             <parameter name="action"/>
@@ -4287,7 +4356,7 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="inputFingerprint"/>
             <parameter name="status"><description>review, then complete</description></parameter>
             <parameter name="operationKey"/>
-            <parameter name="expiresDate" type="Timestamp"/>
+            <parameter name="expireDate" type="Timestamp"/>
             <parameter name="canApply" type="Boolean"/>
             <parameter name="organizationPartyId"/>
             <parameter name="paymentId"/>
@@ -4381,7 +4450,7 @@ along with this software (see the LICENSE.md file). If not, see
             <set field="inputFingerprint" from="retained.review.inputFingerprint"/>
             <set field="status" from="retained.review.status"/>
             <set field="operationKey" from="retained.review.operationKey"/>
-            <set field="expiresDate" from="retained.review.expiresDate"/>
+            <set field="expireDate" from="retained.review.expireDate"/>
             <set field="canApply" from="retained.review.canConfirm &amp;&amp; access.canChange"/>
             <set field="results" from="retained.result"/>
         </actions>
@@ -4541,7 +4610,7 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="inputFingerprint"/>
             <parameter name="status"><description>review, then complete</description></parameter>
             <parameter name="operationKey"/>
-            <parameter name="expiresDate" type="Timestamp"/>
+            <parameter name="expireDate" type="Timestamp"/>
             <parameter name="canApply" type="Boolean"/>
             <parameter name="organizationPartyId"/>
             <parameter name="paymentId"><description>The original payment</description></parameter>
@@ -4689,7 +4758,7 @@ along with this software (see the LICENSE.md file). If not, see
             <set field="inputFingerprint" from="retained.review.inputFingerprint"/>
             <set field="status" from="retained.review.status"/>
             <set field="operationKey" from="retained.review.operationKey"/>
-            <set field="expiresDate" from="retained.review.expiresDate"/>
+            <set field="expireDate" from="retained.review.expireDate"/>
             <set field="canApply" from="retained.review.canConfirm &amp;&amp; access.canChange"/>
             <set field="results" from="retained.result"/>
             <set field="workflow" value="component://mr-mantle/service/mantle/account/PaymentWorkflow.js"/>
@@ -5306,7 +5375,7 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="inputFingerprint"/>
             <parameter name="status"><description>review, then complete</description></parameter>
             <parameter name="operationKey"/>
-            <parameter name="expiresDate" type="Timestamp"/>
+            <parameter name="expireDate" type="Timestamp"/>
             <parameter name="canApply" type="Boolean"/>
             <parameter name="capabilities" type="Map"/>
             <parameter name="results" type="Map"><description>What create#InternalTransfer returned</description></parameter>
@@ -5365,7 +5434,7 @@ along with this software (see the LICENSE.md file). If not, see
             <set field="inputFingerprint" from="retained.review.inputFingerprint"/>
             <set field="status" from="retained.review.status"/>
             <set field="operationKey" from="retained.review.operationKey"/>
-            <set field="expiresDate" from="retained.review.expiresDate"/>
+            <set field="expireDate" from="retained.review.expireDate"/>
             <set field="canApply" from="retained.review.canConfirm"/>
             <set field="workflow" value="component://mr-mantle/service/mantle/account/PaymentWorkflow.js"/>
             <set field="canReadLedger" from="ec.resource.script(workflow).execute('readAuthority', {}).canReadLedger"/>
@@ -5609,9 +5678,19 @@ along with this software (see the LICENSE.md file). If not, see
             </if>
             <set field="requestHash" from="ec.user.singleUseCodeHash(JSON.stringify([paymentMethodId, paymentIdList,
                     referenceNumber || '']))"/>
+            <!-- M6: the key claimed as a scoped receipt under the bank's lock; the deposit's unique key still refuses another
+                user's key -->
+            <set field="keyedCreates" from="ec.resource.script('component://mr-mantle/service/mantle/ledger/KeyedCreates.js')"/>
+            <set field="claimed" from="keyedCreates.claim({receiptKind:'payment', operationType:'DepositSlipCreate',
+                    callerKey:operationKey, scopeKey:access.organizationPartyId, requestHash:requestHash})"/>
+            <!-- a completed claim of this request answers its deposit; a deposit under the key without one (another user's,
+                or one this claim now records) is checked below, and a new claim is completed before any answer -->
             <entity-find entity-name="mantle.account.payment.PaymentDeposit" list="earlierList" disable-authz="true">
+                <econdition field-name="paymentDepositId" from="claimed?.earlier?.resultRecordId" ignore="!claimed?.earlier"/>
                 <econdition field-name="operationKey"/>
             </entity-find>
+            <if condition="claimed?.earlier &amp;&amp; !earlierList.length">
+                <return error="true" message="OPERATION_KEY_CONFLICT: Operation key was used for another request"/></if>
             <if condition="earlierList.length">
                 <if condition="earlierList[0].requestHash != requestHash || earlierList[0].createdByUserId != ec.user.userId">
                     <return error="true" message="OPERATION_KEY_CONFLICT: Operation key was used for another request"/></if>
@@ -5620,6 +5699,8 @@ along with this software (see the LICENSE.md file). If not, see
                 <set field="currencyUomId" from="earlierList[0].currencyUomId"/>
                 <set field="paymentCount" from="earlierList[0].paymentCount"/>
                 <set field="alreadyCreated" from="true"/>
+                <script>keyedCreates.complete(claimed, 'mantle.account.payment.PaymentDeposit', paymentDepositId,
+                    {paymentDepositId, totalAmount: String(totalAmount), currencyUomId, paymentCount})</script>
                 <return/>
             </if>
             <entity-find entity-name="mantle.account.payment.Payment" list="receiptList" for-update="true" disable-authz="true">
@@ -5666,6 +5747,8 @@ along with this software (see the LICENSE.md file). If not, see
                     .setLeg({paymentLegId, paymentDepositId})</script>
             </iterate>
             <set field="alreadyCreated" from="false"/>
+            <script>keyedCreates.complete(claimed, 'mantle.account.payment.PaymentDeposit', paymentDepositId,
+                {paymentDepositId, totalAmount: String(totalAmount), currencyUomId, paymentCount})</script>
         </actions>
     </service>
     <service verb="refund" noun="OrderPayment" allow-remote="false">

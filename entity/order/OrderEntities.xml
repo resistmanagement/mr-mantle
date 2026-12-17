@@ -95,9 +95,7 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="enteredByPartyId" type="id"/>
 
         <field name="parentOrderId" type="id"><description>The original/parent order this is based on, used for all order clones including recurring orders</description></field>
-        <field name="recurCronExpression" type="text-medium"><description>If populated is a recurring order, automatically cloned if in Approved status</description></field>
-        <field name="lastOrderedDate" type="date-time"><description>For recurring orders the date/time of the most recent clone/recurrence</description></field>
-        <field name="recurAutoInvoice" type="text-indicator"><description>If Y and cloned recurring order successfully auto-approved then also invoice/bill the order immediately</description></field>
+        <!-- recurCronExpression, lastOrderedDate and recurAutoInvoice are a recurring base's: OrderRecurrence (K5) -->
 
         <field name="remainingSubTotal" type="currency-amount"/>
         <field name="grandTotal" type="currency-amount"/>
@@ -107,7 +105,6 @@ along with this software (see the LICENSE.md file). If not, see
             <key-map field-name="processingStatusId"/></relationship>
         <relationship type="one" title="Currency" related="moqui.basic.Uom" short-alias="currencyUom">
             <key-map field-name="currencyUomId"/></relationship>
-        <relationship type="one" related="mantle.account.billing.BillingAccount" short-alias="billingAccount"/>
         <relationship type="one" related="mantle.product.store.ProductStore" short-alias="productStore"/>
         <relationship type="one" title="SalesChannel" related="moqui.basic.Enumeration" short-alias="salesChannel">
             <key-map field-name="salesChannelEnumId"/></relationship>
@@ -154,25 +151,25 @@ along with this software (see the LICENSE.md file). If not, see
             <moqui.basic.StatusItem description="Being Changed" sequenceNum="0" statusId="OrderBeingChanged" statusTypeId="OrderHeader"/>
 
             <!-- An Open Order is like a shopping cart -->
-            <moqui.basic.StatusItem description="Open (Tentative)" sequenceNum="1" statusId="OrderOpen" statusTypeId="OrderHeader"/>
+            <moqui.basic.StatusItem description="Open (Tentative)" sequenceNum="1" statusId="OrderOpen" statusTypeId="OrderHeader" statusColor="grey-7"/>
             <!-- Request Quote done by Customer (or at Customer's request) -->
-            <moqui.basic.StatusItem description="Quote Requested by Customer" sequenceNum="2" statusId="OrderRequested" statusTypeId="OrderHeader"/>
+            <moqui.basic.StatusItem description="Quote Requested by Customer" sequenceNum="2" statusId="OrderRequested" statusTypeId="OrderHeader" statusColor="warning"/>
             <!-- Propose done by Vendor -->
-            <moqui.basic.StatusItem description="Quote Proposed by Vendor" sequenceNum="3" statusId="OrderProposed" statusTypeId="OrderHeader"/>
+            <moqui.basic.StatusItem description="Quote Proposed by Vendor" sequenceNum="3" statusId="OrderProposed" statusTypeId="OrderHeader" statusColor="primary"/>
             <!-- Place done by Customer (or at Customer's request) -->
-            <moqui.basic.StatusItem description="Placed by Customer" sequenceNum="4" statusId="OrderPlaced" statusTypeId="OrderHeader"/>
-            <moqui.basic.StatusItem description="Held" sequenceNum="5" statusId="OrderHold" statusTypeId="OrderHeader"/>
+            <moqui.basic.StatusItem description="Placed by Customer" sequenceNum="4" statusId="OrderPlaced" statusTypeId="OrderHeader" statusColor="warning"/>
+            <moqui.basic.StatusItem description="Held" sequenceNum="5" statusId="OrderHold" statusTypeId="OrderHeader" statusColor="negative"/>
 
-            <moqui.basic.StatusItem description="Processing" sequenceNum="11" statusId="OrderProcessing" statusTypeId="OrderHeader"/>
-            <moqui.basic.StatusItem description="Approved" sequenceNum="12" statusId="OrderApproved" statusTypeId="OrderHeader"/>
-            <moqui.basic.StatusItem description="Sent" sequenceNum="13" statusId="OrderSent" statusTypeId="OrderHeader"/>
+            <moqui.basic.StatusItem description="Processing" sequenceNum="11" statusId="OrderProcessing" statusTypeId="OrderHeader" statusColor="primary"/>
+            <moqui.basic.StatusItem description="Approved" sequenceNum="12" statusId="OrderApproved" statusTypeId="OrderHeader" statusColor="primary"/>
+            <moqui.basic.StatusItem description="Sent" sequenceNum="13" statusId="OrderSent" statusTypeId="OrderHeader" statusColor="positive"/>
 
-            <moqui.basic.StatusItem description="Completed" sequenceNum="21" statusId="OrderCompleted" statusTypeId="OrderHeader"/>
+            <moqui.basic.StatusItem description="Completed" sequenceNum="21" statusId="OrderCompleted" statusTypeId="OrderHeader" statusColor="positive"/>
 
             <!-- Reject done by Vendor -->
-            <moqui.basic.StatusItem description="Rejected by Vendor" sequenceNum="98" statusId="OrderRejected" statusTypeId="OrderHeader"/>
+            <moqui.basic.StatusItem description="Rejected by Vendor" sequenceNum="98" statusId="OrderRejected" statusTypeId="OrderHeader" statusColor="negative"/>
             <!-- Cancel done by Customer (or at Customer's request) -->
-            <moqui.basic.StatusItem description="Cancelled by Customer" sequenceNum="99" statusId="OrderCancelled" statusTypeId="OrderHeader"/>
+            <moqui.basic.StatusItem description="Cancelled by Customer" sequenceNum="99" statusId="OrderCancelled" statusTypeId="OrderHeader" statusColor="grey-7"/>
 
             <moqui.basic.StatusItem description="Wish List" sequenceNum="101" statusId="OrderWishList" statusTypeId="OrderHeader"/>
             <moqui.basic.StatusItem description="Gift Registry" sequenceNum="102" statusId="OrderGiftRegistry" statusTypeId="OrderHeader"/>
@@ -290,12 +287,14 @@ along with this software (see the LICENSE.md file). If not, see
         </master>
     </entity>
 
+    <!-- Retired under Data-Model-Review R2 (Unwritten-Legacy group A): nothing writes or reads it. Keep the Java table in the source snapshot.
     <entity entity-name="OrderServiceJobRun" package="mantle.order" cache="never">
         <field name="orderId" type="id" is-pk="true"/>
         <field name="jobRunId" type="id" is-pk="true"/>
         <relationship type="one" related="mantle.order.OrderHeader" short-alias="orderHeader"/>
         <relationship type="one" related="moqui.service.job.ServiceJobRun" short-alias="systemMessage"/>
     </entity>
+    -->
 
     <entity entity-name="OrderSystemMessage" package="mantle.order" cache="never">
         <field name="orderId" type="id" is-pk="true"/>
@@ -305,47 +304,6 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="displayId" type="text-short"/>
         <relationship type="one" related="mantle.order.OrderHeader" short-alias="orderHeader"/>
         <relationship type="one" related="moqui.service.message.SystemMessage" short-alias="systemMessage"/>
-    </entity>
-
-    <entity entity-name="OrderDecision" package="mantle.order" cache="never">
-        <field name="orderId" type="id" is-pk="true"/>
-        <field name="decisionDate" type="date-time" is-pk="true"/>
-        <field name="decisionByPartyId" type="id"/>
-        <field name="statusId" type="id"><description>OrderHeader status the decision is meant for</description></field>
-        <field name="invalidatedDate" type="date-time"/>
-        <field name="approvedAmount" type="number-decimal"/>
-        <relationship type="one" related="mantle.order.OrderHeader" short-alias="orderHeader"/>
-        <relationship type="one" title="DecisionBy" related="mantle.party.Party" short-alias="decisionByParty">
-            <key-map field-name="decisionByPartyId" related="partyId"/></relationship>
-        <!-- has title OrderHeader to use same statuses as OrderHeader -->
-        <relationship type="one" title="OrderHeader" related="moqui.basic.StatusItem" short-alias="status"/>
-        <relationship type="many" related="mantle.order.OrderDecisionReason" short-alias="decisionReasons">
-            <key-map field-name="orderId"/><key-map field-name="decisionDate"/></relationship>
-    </entity>
-
-    <entity entity-name="OrderDecisionReason" package="mantle.order" cache="never">
-        <field name="orderId" type="id" is-pk="true"/>
-        <field name="decisionDate" type="date-time" is-pk="true"/>
-        <field name="decisionReasonEnumId" type="id" is-pk="true"/>
-        <relationship type="one" related="mantle.order.OrderHeader" short-alias="orderHeader"/>
-        <relationship type="one" related="mantle.order.OrderDecision" short-alias="orderDecision"/>
-        <relationship type="one" title="OrderDecisionReason" related="moqui.basic.Enumeration">
-            <key-map field-name="decisionReasonEnumId"/></relationship>
-        <seed-data>
-            <moqui.basic.EnumerationType description="Order Decision Reason" enumTypeId="OrderDecisionReason"/>
-
-            <moqui.basic.Enumeration description="Fraud" enumId="OdrFraud" enumTypeId="OrderDecisionReason"/>
-            <moqui.basic.Enumeration description="Payment Not Received" enumId="OdrPayment" enumTypeId="OrderDecisionReason"/>
-            <moqui.basic.Enumeration description="Other" enumId="OdrOther" enumTypeId="OrderDecisionReason"/>
-
-            <moqui.basic.Enumeration description="Order Approved Reasons" enumId="EngOrderReasonApproved" enumTypeId="EnumGroup"/>
-            <moqui.basic.EnumGroupMember enumGroupEnumId="EngOrderReasonApproved" enumId="OdrOther"/>
-
-            <moqui.basic.Enumeration description="Order Rejected Reasons" enumId="EngOrderReasonRejected" enumTypeId="EnumGroup"/>
-            <moqui.basic.EnumGroupMember enumGroupEnumId="EngOrderReasonRejected" enumId="OdrFraud"/>
-            <moqui.basic.EnumGroupMember enumGroupEnumId="EngOrderReasonRejected" enumId="OdrPayment"/>
-            <moqui.basic.EnumGroupMember enumGroupEnumId="EngOrderReasonRejected" enumId="OdrOther"/>
-        </seed-data>
     </entity>
 
     <entity entity-name="OrderItem" package="mantle.order" short-alias="orderItems" cache="never">
@@ -387,8 +345,8 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="externalItemSeqId" type="id"/>
         <field name="fromAssetId" type="id"><description>Order for a particular Asset, not just any associated with the Product.</description></field>
         <field name="productPriceId" type="id" enable-audit-log="true"/>
-        <field name="priceListId" type="id" enable-audit-log="true"/>
-        <field name="priceRuleId" type="id" enable-audit-log="true"/>
+        <field name="productPriceListId" type="id" enable-audit-log="true"/>
+        <field name="productPriceRuleId" type="id" enable-audit-log="true"/>
         <field name="productCategoryId" type="id"/>
         <field name="isPromo" type="text-indicator"/>
         <field name="promoQuantity" type="number-decimal"><description>For promo items. The quantity of the parent order item
@@ -428,7 +386,6 @@ along with this software (see the LICENSE.md file). If not, see
         <relationship type="one" related="mantle.product.Product" short-alias="product"/>
         <!-- <relationship type="one" related="mantle.product.config.ProductConfigSaved"/> -->
         <relationship type="one" related="mantle.product.feature.ProductFeature" short-alias="feature"/>
-        <relationship type="one" related="mantle.product.ProductParameterSet" short-alias="productParameterSet"/>
         <relationship type="one" title="Quantity" related="moqui.basic.Uom" short-alias="quantityUom">
             <key-map field-name="quantityUomId"/></relationship>
 
@@ -685,7 +642,8 @@ along with this software (see the LICENSE.md file). If not, see
     never released by another app's decision (mantle.order.OrderServices.hold#Order, release#OrderHold). -->
     <entity entity-name="OrderHoldReason" package="mantle.order" cache="never">
         <description>Why an order (or one of its parts) is on hold: a credit, change, purchase or manual reason, the record that
-            caused it (sourceId: a credit check, a change request, a revision), who placed it and when, and who released it,
+            caused it (sourceId: a change request, a revision, a payment; a credit hold's release is an approval of the hold,
+            kind AakCreditHold), who placed it and when, and who released it,
             when and why. The order is on OrderHold while any reason is open; release#OrderHold releases one reason and moves
             the order back (to returnStatusId, Approved by default) only when no other reason is open.</description>
         <field name="orderHoldReasonId" type="id" is-pk="true"/>
@@ -741,7 +699,7 @@ along with this software (see the LICENSE.md file). If not, see
       last shopper activity and the expiry it extends, and retirement (revokedDate with its reason, and the cart a merge
       moved it into). merge#Parties moves customerPartyId and guestPartyId with the party; nothing moves a cart on an email
       address.</description>
-    <field name="cartAccessId" type="id" is-pk="true"/>
+    <field name="storeCartAccessId" type="id" is-pk="true"/>
     <field name="organizationPartyId" type="id" create-only="true" audit-identity="true"/>
     <field name="orderId" type="id" create-only="true"/>
     <field name="siteId" type="id"/>
@@ -763,7 +721,7 @@ along with this software (see the LICENSE.md file). If not, see
     <field name="rotatedDate" type="date-time"/>
     <field name="revokedDate" type="date-time"/>
     <field name="revokeReasonEnumId" type="id"/>
-    <field name="mergedToCartAccessId" type="id"/>
+    <field name="mergedToStoreCartAccessId" type="id"/>
     <field name="createdDate" type="date-time"/>
     <relationship type="one" title="Organization" related="mantle.party.Party">
         <key-map field-name="organizationPartyId" related="partyId"/></relationship>
@@ -779,7 +737,7 @@ along with this software (see the LICENSE.md file). If not, see
     <relationship type="one" title="StoreCartRevokeReason" related="moqui.basic.Enumeration">
       <key-map field-name="revokeReasonEnumId" related="enumId"/>
     </relationship>
-    <index name="ST_CART_ACCESS_ORG"><index-field name="organizationPartyId"/><index-field name="cartAccessId"/></index>
+    <index name="ST_CART_ACCESS_ORG"><index-field name="organizationPartyId"/><index-field name="storeCartAccessId"/></index>
     <index name="STORE_CART_DIGEST" unique="true">
       <index-field name="capabilityDigest"/>
     </index>
@@ -816,9 +774,9 @@ along with this software (see the LICENSE.md file). If not, see
       attempt, the return reference's key digest (the narrow capability a provider's return and a refreshed frontend use),
       the placement's intent and outcome, and the guest's order capability. One unresolved submission per frozen
       revision.</description>
-    <field name="checkoutId" type="id" is-pk="true"/>
+    <field name="storeCheckoutId" type="id" is-pk="true"/>
     <field name="organizationPartyId" type="id" create-only="true" audit-identity="true"/>
-    <field name="cartAccessId" type="id" create-only="true"/>
+    <field name="storeCartAccessId" type="id" create-only="true"/>
     <field name="orderId" type="id" create-only="true"/>
     <field name="siteId" type="id"/>
     <field name="appMountId" type="id"/>
@@ -828,7 +786,7 @@ along with this software (see the LICENSE.md file). If not, see
     <field name="customerPartyId" type="id"><description>The order part's customer: the signed-in account's party, else
       the cart's guest party.</description></field>
     <field name="accountCheckout" type="text-indicator"><description>Y when a signed-in account began it.</description></field>
-    <field name="policyJson" type="text-long"><description>The store's checkout policy (StoreCheckout.js checkoutPolicy)
+    <field name="policyJson" type="text-very-long"><description>The store's checkout policy (StoreCheckout.js checkoutPolicy)
       when the checkout began.</description></field>
     <field name="contactEmail" type="text-medium"/>
     <field name="contactName" type="text-medium"/>
@@ -851,7 +809,7 @@ along with this software (see the LICENSE.md file). If not, see
     <field name="termsVersion" type="id"/>
     <field name="termsAcceptedDate" type="date-time"/>
     <field name="frozenRevision" type="number-integer"/>
-    <field name="snapshotJson" type="text-long"><description>What is charged, frozen under the order's lock before any
+    <field name="snapshotJson" type="text-very-long"><description>What is charged, frozen under the order's lock before any
       provider call: lines, adjustments, delivery, tax and total.</description></field>
     <field name="snapshotHash" type="text-medium"/>
     <field name="frozenDate" type="date-time"/>
@@ -864,7 +822,7 @@ along with this software (see the LICENSE.md file). If not, see
       called; recovery reads the order's status.</description></field>
     <field name="placementTries" type="number-integer"/>
     <field name="placedDate" type="date-time"/>
-    <field name="reviewJson" type="text-long"><description>What changed at the last freeze (a price, a quote, the tax,
+    <field name="reviewJson" type="text-very-long"><description>What changed at the last freeze (a price, a quote, the tax,
       an item no longer offered, a promotion past its limit, the terms), which the shopper reviews before submitting
       again.</description></field>
     <field name="failureCode" type="id"/>
@@ -884,9 +842,9 @@ along with this software (see the LICENSE.md file). If not, see
     <relationship type="one" title="StoreCheckout" related="moqui.basic.StatusItem">
       <key-map field-name="statusId"/>
     </relationship>
-    <index name="ST_CHECKOUT_ORG"><index-field name="organizationPartyId"/><index-field name="checkoutId"/></index>
+    <index name="ST_CHECKOUT_ORG"><index-field name="organizationPartyId"/><index-field name="storeCheckoutId"/></index>
     <index name="STORE_CHECKOUT_CART">
-      <index-field name="cartAccessId"/>
+      <index-field name="storeCartAccessId"/>
       <index-field name="statusId"/>
     </index>
     <index name="STORE_CHECKOUT_ORDER">
@@ -914,7 +872,7 @@ along with this software (see the LICENSE.md file). If not, see
       <moqui.basic.StatusItem description="Placement pending" sequenceNum="5" statusId="ScoPlacementPending" statusTypeId="StoreCheckout"/>
       <moqui.basic.StatusItem description="Completed" sequenceNum="6" statusId="ScoCompleted" statusTypeId="StoreCheckout"/>
       <moqui.basic.StatusItem description="Expired" sequenceNum="7" statusId="ScoExpired" statusTypeId="StoreCheckout"/>
-      <moqui.basic.StatusItem description="Cancelled" sequenceNum="8" statusId="ScoCancelled" statusTypeId="StoreCheckout"/>
+      <moqui.basic.StatusItem description="Cancelled" sequenceNum="8" statusId="ScoCancelled" statusTypeId="StoreCheckout" statusColor="grey-7"/>
       <!-- a submitted checkout returns to Ready only when its attempt resolved without a payment; a placed one never moves -->
       <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="ScoEditing" toStatusId="ScoReady" transitionName="Ready"/>
       <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="ScoReady" toStatusId="ScoEditing" transitionName="Edit"/>
@@ -947,14 +905,14 @@ along with this software (see the LICENSE.md file). If not, see
             quote response's private draft (state draft) and the receipt of what was submitted (state submitted), an
             acknowledgement's or a drop-ship delivery report's receipt. A repeat of the operation, or a second submission
             of the same revision, answers its receipt.</description>
-        <field name="responseId" type="id" is-pk="true"/>
+        <field name="supplierPortalResponseId" type="id" is-pk="true"/>
         <field name="orderId" type="id"/>
         <field name="responseKind" type="id"><description>QuoteResponse, OrderAcknowledgement or DeliveryReport</description></field>
         <field name="recordRevision" type="number-integer"><description>The quote's RFQ revision (its time in
             milliseconds), or the purchase order's orderRevision, the response answers</description></field>
         <field name="state" type="id"><description>draft or submitted</description></field>
         <field name="operationId" type="id"/>
-        <field name="capabilityId" type="id"/>
+        <field name="externalAccessCapabilityId" type="id"/>
         <field name="contactPartyId" type="id"><description>The signed-in contact's party, for a response with no
             token</description></field>
         <field name="supplierPartyId" type="id"/>

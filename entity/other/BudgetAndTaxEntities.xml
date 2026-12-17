@@ -54,10 +54,10 @@ along with this software (see the LICENSE.md file). If not, see
 
             <!-- Budget Status -->
             <moqui.basic.StatusType description="Budget" statusTypeId="Budget"/>
-            <moqui.basic.StatusItem statusId="BudgetDraft" statusTypeId="Budget" description="Draft" sequenceNum="1"/>
-            <moqui.basic.StatusItem statusId="BudgetApproved" statusTypeId="Budget" description="Approved" sequenceNum="2"/>
-            <moqui.basic.StatusItem statusId="BudgetClosed" statusTypeId="Budget" description="Closed" sequenceNum="3"/>
-            <moqui.basic.StatusItem statusId="BudgetCancelled" statusTypeId="Budget" description="Cancelled" sequenceNum="4"/>
+            <moqui.basic.StatusItem statusId="BudgetDraft" statusTypeId="Budget" description="Draft" sequenceNum="1" statusColor="grey-7"/>
+            <moqui.basic.StatusItem statusId="BudgetApproved" statusTypeId="Budget" description="Approved" sequenceNum="2" statusColor="positive"/>
+            <moqui.basic.StatusItem statusId="BudgetClosed" statusTypeId="Budget" description="Closed" sequenceNum="3" statusColor="info"/>
+            <moqui.basic.StatusItem statusId="BudgetCancelled" statusTypeId="Budget" description="Cancelled" sequenceNum="4" statusColor="grey-7"/>
             <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="BudgetDraft" toStatusId="BudgetApproved"
                     transitionName="Approve" userPermissionId="BUDGET_APPROVE"/>
             <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="BudgetDraft" toStatusId="BudgetCancelled"
@@ -128,28 +128,21 @@ along with this software (see the LICENSE.md file). If not, see
         <index name="BUDGET_ITEM_DETAIL_ORG"><index-field name="organizationPartyId"/><index-field name="budgetId"/></index>
     </entity>
 
-    <entity entity-name="BudgetReview" package="mantle.other.budget">
-        <field name="budgetReviewId" type="id" is-pk="true"/>
-        <field name="budgetId" type="id"/>
-        <field name="organizationPartyId" type="id" create-only="true" audit-identity="true"/>
-        <field name="partyId" type="id"/>
-        <field name="budgetReviewResultEnumId" type="id"/>
-        <field name="reviewDate" type="date-time"/>
-        <field name="isSelfApproved" type="text-indicator"><description>Y when the approver drafted the budget, which the
-            organization's allowAccountingSelfApproval allows.</description></field>
-        <relationship type="one" title="Organization" related="mantle.party.Party">
-            <key-map field-name="organizationPartyId" related="partyId"/></relationship>
-        <relationship type="one" related="mantle.other.budget.Budget"/>
-        <relationship type="one" related="mantle.party.Party"/>
-        <relationship type="one" title="BudgetReviewResult" related="moqui.basic.Enumeration">
-            <key-map field-name="budgetReviewResultEnumId"/></relationship>
-        <index name="BUDGET_REVIEW_ORG"><index-field name="organizationPartyId"/><index-field name="budgetId"/></index>
+    <!-- A budget's approval is the one approval model's (plans/archive/Data-Model-Review.md M5, R14; entity/approval/ApprovalEntities.xml):
+        kind AakBudget, an Approval of the Budget with its decisions, in place of BudgetReview. Its revision is the budget's and
+        its items' and details' last change; whoever wrote the draft (its creator and every editor of its header, items and
+        details) is an ApprovalContributor and does not approve it unless the organization's allowAccountingSelfApproval says
+        so (plans §12 #39, fault S3). With no rule the step is one holder of BUDGET_APPROVE on the organization's staff;
+        an organization's ApprovalPolicy rows of the kind may ask for more. mantle/other/Budgets.js asks and decides it;
+        BudgetServices answer#ApprovalKind is its hook. -->
+    <extend-entity entity-name="ApprovalKind" package="mantle.approval">
         <seed-data>
-            <!-- Budget Review Result -->
-            <moqui.basic.EnumerationType description="Budget Review Result" enumTypeId="BudgetReviewResult"/>
-            <moqui.basic.Enumeration description="Approved" enumId="BrrApproved" enumTypeId="BudgetReviewResult"/>
+            <moqui.basic.Enumeration enumId="AakBudget" description="Budget" sequenceNum="30" enumTypeId="ApprovalKind"/>
+            <mantle.approval.ApprovalKind approvalKindEnumId="AakBudget" recordEntityName="mantle.other.budget.Budget"
+                    hookServiceName="mantle.other.BudgetServices.answer#ApprovalKind" decidePermissionId="BUDGET_APPROVE"
+                    defaultRoleEnumId="AprPermission" selfApprovalAllowed="N" separateApprover="N"/>
         </seed-data>
-    </entity>
+    </extend-entity>
 
     <entity entity-name="BudgetRevision" package="mantle.other.budget">
         <field name="budgetId" type="id" is-pk="true"/>
@@ -195,11 +188,14 @@ along with this software (see the LICENSE.md file). If not, see
         <index name="BUDGET_PARTY_ORG"><index-field name="organizationPartyId"/><index-field name="budgetId"/></index>
     </entity>
 
+    <!-- Retired under Data-Model-Review R2 (Unwritten-Legacy group B): named nowhere but here. Keep the Java table in the source snapshot.
     <entity entity-name="BudgetScenario" package="mantle.other.budget">
         <field name="budgetScenarioId" type="id" is-pk="true"/>
         <field name="description" type="text-medium"/>
     </entity>
+    -->
 
+    <!-- Retired under Data-Model-Review R2 (Unwritten-Legacy group B): named nowhere but here. Keep the Java table in the source snapshot.
     <entity entity-name="BudgetScenarioApplication" package="mantle.other.budget">
         <field name="budgetScenarioApplicId" type="id" is-pk="true"/>
         <field name="budgetScenarioId" type="id" is-pk="true"/>
@@ -216,7 +212,9 @@ along with this software (see the LICENSE.md file). If not, see
             <key-map field-name="budgetId"/><key-map field-name="budgetItemSeqId"/></relationship>
         <index name="BUDGET_SCENARIO_APPLICATION_ORG"><index-field name="organizationPartyId"/><index-field name="budgetId"/></index>
     </entity>
+    -->
 
+    <!-- Retired under Data-Model-Review R2 (Unwritten-Legacy group B): named nowhere but here. Keep the Java table in the source snapshot.
     <entity entity-name="BudgetScenarioRule" package="mantle.other.budget">
         <field name="budgetScenarioId" type="id" is-pk="true"/>
         <field name="budgetItemTypeEnumId" type="id" is-pk="true"/>
@@ -226,6 +224,7 @@ along with this software (see the LICENSE.md file). If not, see
         <relationship type="one" title="BudgetItemType" related="moqui.basic.Enumeration">
             <key-map field-name="budgetItemTypeEnumId"/></relationship>
     </entity>
+    -->
 
 <!-- Budget control (AC-14): the organization's control policy rows, the commitments its spending reserves against a budget
     and converts to actual, and the stored PDFs of an approved budget's revisions. mantle.other.BudgetServices writes
@@ -332,15 +331,15 @@ along with this software (see the LICENSE.md file). If not, see
         <seed-data>
             <moqui.basic.StatusType description="Budget Commitment" statusTypeId="BudgetCommitment"/>
             <moqui.basic.StatusItem statusId="BcReserved" statusTypeId="BudgetCommitment" description="Reserved"
-                    sequenceNum="1"/>
+                    sequenceNum="1" statusColor="info"/>
             <moqui.basic.StatusItem statusId="BcConverted" statusTypeId="BudgetCommitment" description="Converted"
-                    sequenceNum="2"/>
+                    sequenceNum="2" statusColor="grey-7"/>
             <moqui.basic.StatusItem statusId="BcActual" statusTypeId="BudgetCommitment" description="Actual"
-                    sequenceNum="3"/>
+                    sequenceNum="3" statusColor="positive"/>
             <moqui.basic.StatusItem statusId="BcReleased" statusTypeId="BudgetCommitment" description="Released"
-                    sequenceNum="4"/>
+                    sequenceNum="4" statusColor="grey-7"/>
             <moqui.basic.StatusItem statusId="BcBlocked" statusTypeId="BudgetCommitment" description="Blocked"
-                    sequenceNum="5"/>
+                    sequenceNum="5" statusColor="negative"/>
             <moqui.basic.StatusItem statusId="BcReversed" statusTypeId="BudgetCommitment" description="Reversed"
                     sequenceNum="6"/>
             <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="BcReserved" toStatusId="BcConverted"

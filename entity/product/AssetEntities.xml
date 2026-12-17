@@ -36,7 +36,7 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="assetGlAccountId" type="id" enable-audit-log="true"/>
         <field name="offsetGlAccountId" type="id" enable-audit-log="true"/>
         <field name="reversalOfAssetBookEventId" type="id" enable-audit-log="true"/>
-        <field name="operationKey" type="id" enable-audit-log="true"/>
+        <field name="operationKey" type="text-medium" enable-audit-log="true"/>
         <field name="postedByUserId" type="id" enable-audit-log="true"/>
         <field name="postedDate" type="date-time" enable-audit-log="true"/>
         <field name="changeReason" type="text-medium" enable-audit-log="true"/>
@@ -53,14 +53,14 @@ along with this software (see the LICENSE.md file). If not, see
 
     <entity entity-name="AssetRevaluationPreview" package="mantle.product.asset" cache="never">
         <description>The exact reviewed revaluation scope and input fingerprint. Posting recomputes and locks those inputs; the preview is not a second stock ledger.</description>
-        <field name="previewId" type="id" is-pk="true"/>
+        <field name="assetRevaluationPreviewId" type="id" is-pk="true"/>
         <field name="organizationPartyId" type="id" enable-audit-log="true"/>
         <field name="productId" type="id" enable-audit-log="true"/>
         <field name="facilityId" type="id" enable-audit-log="true"/>
         <field name="productStandardCostId" type="id" enable-audit-log="true"/>
         <field name="userId" type="id" enable-audit-log="true"/>
         <field name="createdDate" type="date-time" enable-audit-log="true"/>
-        <field name="expiresDate" type="date-time" enable-audit-log="true"/>
+        <field name="expireDate" type="date-time" enable-audit-log="true"/>
         <field name="requestJson" type="text-very-long" enable-audit-log="true"/>
         <field name="inputFingerprint" type="text-long" enable-audit-log="true"/>
         <field name="complete" type="text-indicator" enable-audit-log="true"/>
@@ -339,20 +339,20 @@ along with this software (see the LICENSE.md file). If not, see
             <!-- Asset Status -->
             <moqui.basic.StatusType description="Asset" statusTypeId="Asset"/>
             <moqui.basic.StatusItem description="Incoming" sequenceNum="1" statusId="AstIncoming" statusTypeId="Asset"/>
-            <moqui.basic.StatusItem description="Available" sequenceNum="2" statusId="AstAvailable" statusTypeId="Asset"/>
+            <moqui.basic.StatusItem description="Available" sequenceNum="2" statusId="AstAvailable" statusTypeId="Asset" statusColor="positive"/>
             <moqui.basic.StatusItem description="Promised" sequenceNum="3" statusId="AstPromised" statusTypeId="Asset"/>
             <moqui.basic.StatusItem description="Delivered" sequenceNum="4" statusId="AstDelivered" statusTypeId="Asset"/>
             <moqui.basic.StatusItem description="Activated" sequenceNum="5" statusId="AstActivated" statusTypeId="Asset"/>
             <moqui.basic.StatusItem description="Deactivated" sequenceNum="6" statusId="AstDeactivated" statusTypeId="Asset"/>
-            <moqui.basic.StatusItem description="On Hold" sequenceNum="7" statusId="AstOnHold" statusTypeId="Asset"/>
+            <moqui.basic.StatusItem description="On Hold" sequenceNum="7" statusId="AstOnHold" statusTypeId="Asset" statusColor="warning"/>
             <moqui.basic.StatusItem description="In Use" sequenceNum="8" statusId="AstInUse" statusTypeId="Asset"/>
             <moqui.basic.StatusItem description="In Storage" sequenceNum="9" statusId="AstInStorage" statusTypeId="Asset"/>
-            <moqui.basic.StatusItem description="In Transfer" sequenceNum="10" statusId="AstInTransfer" statusTypeId="Asset"/>
-            <moqui.basic.StatusItem description="In Transfer (Promised)" sequenceNum="11" statusId="AstInTransferPromise" statusTypeId="Asset"/>
+            <moqui.basic.StatusItem description="In Transfer" sequenceNum="10" statusId="AstInTransfer" statusTypeId="Asset" statusColor="info"/>
+            <moqui.basic.StatusItem description="In Transfer (Promised)" sequenceNum="11" statusId="AstInTransferPromise" statusTypeId="Asset" statusColor="info"/>
             <moqui.basic.StatusItem description="Returned" sequenceNum="20" statusId="AstReturned" statusTypeId="Asset"/>
-            <moqui.basic.StatusItem description="Defective" sequenceNum="21" statusId="AstDefective" statusTypeId="Asset"/>
-            <moqui.basic.StatusItem description="Quarantine" sequenceNum="30" statusId="AstQuarantine" statusTypeId="Asset"/>
-            <moqui.basic.StatusItem description="Morgue" sequenceNum="31" statusId="AstMorgue" statusTypeId="Asset"/>
+            <moqui.basic.StatusItem description="Defective" sequenceNum="21" statusId="AstDefective" statusTypeId="Asset" statusColor="negative"/>
+            <moqui.basic.StatusItem description="Quarantine" sequenceNum="30" statusId="AstQuarantine" statusTypeId="Asset" statusColor="negative"/>
+            <moqui.basic.StatusItem description="Morgue" sequenceNum="31" statusId="AstMorgue" statusTypeId="Asset" statusColor="grey-7"/>
 
             <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="AstIncoming" toStatusId="AstAvailable" transitionName="Arrived"/>
             <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="AstIncoming" toStatusId="AstOnHold" transitionName="Hold"/>
@@ -537,12 +537,19 @@ along with this software (see the LICENSE.md file). If not, see
     </entity>
 
     <entity entity-name="AssetIdentification" package="mantle.product.asset" cache="never">
-        <field name="assetId" type="id" is-pk="true"/>
-        <field name="identificationTypeEnumId" type="id" is-pk="true"/>
+        <description>An identifier of an asset, a row for each: a second tag of one type (a fleet number, a regulator's
+            number) is another row (plans/archive/Data-Model-Review.md K2, 12 #1). The maintenance import keeps one source key
+            (AitMntSourceKey) per asset itself.</description>
+        <field name="assetIdentificationId" type="id" is-pk="true"
+                default="ec.entity.sequencedIdPrimary('mantle.product.asset.AssetIdentification')"/>
+        <field name="assetId" type="id" not-null="true" create-only="true" audit-identity="true"/>
+        <field name="identificationTypeEnumId" type="id" not-null="true" create-only="true" audit-identity="true"/>
         <field name="idValue" type="text-medium"/>
         <relationship type="one" related="mantle.product.asset.Asset"/>
         <relationship type="one" title="AssetIdentificationType" related="moqui.basic.Enumeration">
             <key-map field-name="identificationTypeEnumId"/></relationship>
+        <index name="ASSET_ID_TYPE"><index-field name="assetId"/><index-field name="identificationTypeEnumId"/></index>
+        <index name="ASSET_ID_VALUE"><index-field name="idValue"/></index>
         <seed-data>
             <!-- Asset Identification Type -->
             <moqui.basic.EnumerationType description="Asset Identification Type" enumTypeId="AssetIdentificationType"/>
@@ -605,6 +612,7 @@ along with this software (see the LICENSE.md file). If not, see
         </seed-data>
     </entity>
     -->
+    <!-- Retired under Data-Model-Review R2 (Unwritten-Legacy group A): nothing writes or reads it. Keep the Java table in the source snapshot.
     <entity entity-name="AssetPaymentMethod" package="mantle.product.asset">
         <field name="assetId" type="id" is-pk="true"/>
         <field name="paymentMethodId" type="id" is-pk="true"/>
@@ -619,6 +627,7 @@ along with this software (see the LICENSE.md file). If not, see
             <moqui.basic.Enumeration enumId="ApmtSecuredLoan" description="Secured Loan" enumTypeId="AssetPaymentMethodType"/>
         </seed-data>
     </entity>
+    -->
 
     <entity entity-name="AssetPool" package="mantle.product.asset">
         <field name="assetPoolId" type="id" is-pk="true"/>
@@ -744,10 +753,10 @@ along with this software (see the LICENSE.md file). If not, see
         <index name="AST_PHYS_ORG_DATE"><index-field name="organizationPartyId"/><index-field name="physicalInventoryDate"/></index>
         <seed-data>
             <moqui.basic.StatusType description="Physical Inventory Status" statusTypeId="PhysicalInventory"/>
-            <moqui.basic.StatusItem description="In Planning" sequenceNum="1" statusId="PIInPlanning" statusTypeId="PhysicalInventory"/>
-            <moqui.basic.StatusItem description="In Progress" sequenceNum="2" statusId="PIInProgress" statusTypeId="PhysicalInventory"/>
-            <moqui.basic.StatusItem description="In Validation" sequenceNum="3" statusId="PIInValidation" statusTypeId="PhysicalInventory"/>
-            <moqui.basic.StatusItem description="Complete" sequenceNum="4" statusId="PIComplete" statusTypeId="PhysicalInventory"/>
+            <moqui.basic.StatusItem description="In Planning" sequenceNum="1" statusId="PIInPlanning" statusTypeId="PhysicalInventory" statusColor="grey-7"/>
+            <moqui.basic.StatusItem description="In Progress" sequenceNum="2" statusId="PIInProgress" statusTypeId="PhysicalInventory" statusColor="primary"/>
+            <moqui.basic.StatusItem description="In Validation" sequenceNum="3" statusId="PIInValidation" statusTypeId="PhysicalInventory" statusColor="warning"/>
+            <moqui.basic.StatusItem description="Complete" sequenceNum="4" statusId="PIComplete" statusTypeId="PhysicalInventory" statusColor="positive"/>
         </seed-data>
     </entity>
 

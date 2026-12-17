@@ -44,10 +44,16 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="isDefault" type="text-indicator"><description>Y on the owner's default personal calendar, where new
             events go</description></field>
         <field name="createdDate" type="date-time"/>
+        <field name="holidayCategoryId" type="id" enable-audit-log="true"><description>The People holiday calendar (a
+            WorkEffortCategory of type WcatHoliday, shared or of the calendar's organization) whose holidays a schedule calendar
+            follows: business time on it (a support team's hours, a work center's) stops on them beside the organization's own.
+            Empty follows none (mantle.work.CalendarServices.store#CalendarHolidays).</description></field>
         <relationship type="one" title="Owner" related="mantle.party.Party" short-alias="owner">
             <key-map field-name="ownerPartyId" related="partyId"/></relationship>
         <relationship type="one" title="CalendarKind" related="moqui.basic.Enumeration" short-alias="kind">
             <key-map field-name="calendarKindEnumId"/></relationship>
+        <relationship type="one-nofk" title="HolidayCalendar" related="mantle.work.effort.WorkEffortCategory" short-alias="holidayCalendar">
+            <key-map field-name="holidayCategoryId" related="workEffortCategoryId"/></relationship>
         <relationship type="many" related="mantle.work.calendar.CalendarWorkEffort" short-alias="workEfforts">
             <key-map field-name="calendarId"/></relationship>
         <relationship type="many" related="mantle.work.calendar.CalendarShare" short-alias="shares">
@@ -147,11 +153,11 @@ along with this software (see the LICENSE.md file). If not, see
 
     <entity entity-name="CalendarProjection" package="mantle.work.calendar" cache="never">
         <description>A projected CalDAV collection (mantle.work.CalendarDavServices; CX-SYNC, impl-people P12, F22, F67): a
-            read-only collection, collectionId projected-{projectionId}, answered by its owner's service
+            read-only collection, collectionId projected-{calendarProjectionId}, answered by its owner's service
             (ownerServiceName, implementing mantle.work.CalendarDavServices.define#ProjectionOwner), which decides who it admits
             and what each sees. The kind reads no record of the owner itself. Seeded by the owner's component; disabled Y leaves
             it out.</description>
-        <field name="projectionId" type="id" is-pk="true"/>
+        <field name="calendarProjectionId" type="id" is-pk="true"/>
         <field name="title" type="text-medium"/>
         <field name="description" type="text-medium"/>
         <field name="ownerServiceName" type="text-medium"/>
