@@ -80,6 +80,17 @@ function update(entityName, fields) {
     value.setFields(fields, true, null, null)
     value.update()
 }
+// The acceptance's own write of the invitation, with authorization off as its reads are: the token is the authority, and the
+// organization filters of the record that authorized the page leave its anonymous holder no row to update (an update that
+// matches no row is no error, so the token would stay open).
+function updateAccepted(fields) {
+    const wasDisabled = ec.artifactExecution.disableAuthz()
+    try {
+        update(INVITATION, fields)
+    } finally {
+        if (!wasDisabled) ec.artifactExecution.enableAuthz()
+    }
+}
 function requirePermission(permission) {
     if (!ec.user.userId) denied("SIGN_IN", "Sign in to administer invitations")
     if (!access.has(permission)) denied("PERMISSION_DENIED", permission + " is required")
@@ -259,21 +270,25 @@ function byToken(token) {
     if (!validToken(token)) return null
     return one(INVITATION, {tokenHash: ec.user.singleUseCodeHash(String(token))})
 }
+// The invitation's email template: the app's own (emailTemplateId, an EMT_ACCOUNT_INVITE template invite#User checked), else
+// Mantle's; and its acceptance route: the app's own token route (acceptRouteName), else Mantle's /i/.
+const templateOf = row => text(row?.emailTemplateId) || TEMPLATE
+const routeOf = row => text(row?.acceptRouteName) || "i"
 // The template's mail server can send: it has an SMTP host (Admin's first setup check reads the same).
-function canSendMail() {
-    const template = one("moqui.basic.email.EmailTemplate", {emailTemplateId: TEMPLATE})
+function canSendMail(row) {
+    const template = one("moqui.basic.email.EmailTemplate", {emailTemplateId: templateOf(row)})
     const server = template?.emailServerId ? one("moqui.basic.email.EmailServer", {emailServerId: template.emailServerId}) : null
     return !!text(server?.smtpHost)
 }
-function acceptUrl(token, baseUrl) {
+function acceptUrl(token, baseUrl, row) {
     let root = text(baseUrl)
     if (!root) {
-        const template = one("moqui.basic.email.EmailTemplate", {emailTemplateId: TEMPLATE})
+        const template = one("moqui.basic.email.EmailTemplate", {emailTemplateId: templateOf(row)})
         if (template?.webHostName) root = "https://" + template.webHostName
         else if (template?.emailServerId)
             root = text(one("moqui.basic.email.EmailServer", {emailServerId: template.emailServerId})?.webBaseUrl)
     }
-    return root.replace(/\/+$/, "") + "/i/" + token
+    return root.replace(/\/+$/, "") + "/" + routeOf(row) + "/" + token
 }
 // Mail the token's link; the outcome, never an error (a failed send leaves the invitation pending, to resend). No
 // EmailMessage record is made, so the link is not stored.
@@ -284,7 +299,7 @@ function sendMail(row, token, baseUrl) {
                 .sync()
                 .name("org.moqui.mail.EmailServices.send#EmailTemplate")
                 .parameters({
-                    emailTemplateId: TEMPLATE,
+                    emailTemplateId: templateOf(row),
                     toAddresses: row.emailAddress,
                     createEmailMessage: false,
                     bodyParameters: {
@@ -295,7 +310,7 @@ function sendMail(row, token, baseUrl) {
                             .join(", "),
                         message: row.message || null,
                         expiresText: new Date(ms(row.expiresDate)).toISOString().slice(0, 10),
-                        acceptUrl: acceptUrl(token, baseUrl)
+                        acceptUrl: acceptUrl(token, baseUrl, row)
                     }
                 })
                 .call() || {}
@@ -318,7 +333,7 @@ function issue(row, p) {
     const now = nowMs()
     const days = Math.min(Math.max(Number(p.expireDays || 7), 1), 30)
     const token = newToken()
-    const mail = canSendMail()
+    const mail = canSendMail(row)
     const fields = {
         invitationId: row.invitationId,
         tokenHash: ec.user.singleUseCodeHash(token),
@@ -366,6 +381,7 @@ function inviteUser(p) {
     const proposed = invitationProposal(p)
     if (proposed.refusal) return proposed.refusal
     const {emailAddress, partyId, organizationPartyId, relationshipTypeEnumId, ids} = proposed
+    const {acceptRouteName, emailTemplateId} = invitationDelivery(p)
     const value = ec.entity.makeValue(INVITATION)
     value.setSequencedIdPrimary()
     value.setFields(
@@ -383,7 +399,9 @@ function inviteUser(p) {
             tokenHash: ec.user.singleUseCodeHash(newToken()),
             inviterUserId: ec.user.userId,
             sendCount: 0,
-            operationKey
+            operationKey,
+            acceptRouteName,
+            emailTemplateId
         },
         true,
         null,
@@ -402,6 +420,21 @@ function inviteUser(p) {
             (sent.mailSent ? " by mail" : sent.linkPending ? ", the link to be shown" : ", mail failed")
     )
     return Object.assign({applied: true, reasonCode: null, reason: null, invitationId, state: "pending"}, sent)
+}
+// An app's own acceptance page and email for the invitation (invite#User's acceptRouteName and emailTemplateId): a route name
+// as the conf's token routes are named, and a template of the invitation email type (EMT_ACCOUNT_INVITE), so an invitation is
+// never mailed with another kind of template. Empty: Mantle's (/i/ and MANTLE_STAFF_INVITATION).
+function invitationDelivery(p) {
+    const acceptRouteName = text(p.acceptRouteName) || null
+    if (acceptRouteName && !/^[a-z][a-z0-9-]{0,39}$/.test(acceptRouteName))
+        throw new Error("An acceptance route is a token route's name: lowercase letters, digits and dashes")
+    const emailTemplateId = text(p.emailTemplateId) || null
+    if (emailTemplateId) {
+        const template = one("moqui.basic.email.EmailTemplate", {emailTemplateId})
+        if (!template || template.emailTypeEnumId !== "EMT_ACCOUNT_INVITE")
+            throw new Error("Email template " + emailTemplateId + " is not an invitation template")
+    }
+    return {acceptRouteName, emailTemplateId}
 }
 // What invite#User checks before it writes, as the caller and changing nothing: the organization in the caller's scope, the
 // relationship, the address, the person, no pending invitation of the address there, the identity's other organizations and
@@ -730,7 +763,7 @@ function revealInvitationLink(p) {
         linkShownDate: ec.user.nowTimestamp
     })
     ec.logger.info("Invitation " + row.invitationId + " link shown to " + ec.user.username)
-    return {applied: true, reasonCode: null, reason: null, acceptUrl: acceptUrl(token, p.baseUrl), emailAddress: row.emailAddress}
+    return {applied: true, reasonCode: null, reason: null, acceptUrl: acceptUrl(token, p.baseUrl, row), emailAddress: row.emailAddress}
 }
 
 // ===== the token holder: check#InvitationToken, get#InvitationSummary, accept#Invitation, confirm#InvitationFactor =====
@@ -948,7 +981,7 @@ function acceptInvitation(p) {
             needsValidation: "Y"
         }).factorId
     ec.context.putAll({statusId_changeReason: created ? "Accepted with a new account" : "Accepted by " + account.username})
-    update(INVITATION, {
+    updateAccepted({
         invitationId: row.invitationId,
         statusId: "UinvAccepted",
         acceptedDate: iso(now),

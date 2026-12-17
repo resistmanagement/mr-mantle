@@ -490,3 +490,70 @@ feature("a holder of a sealed permission (ADMIN) invites into a group that grant
         rows("moqui.security.UserGroupMember", {userId: accepted.userId, userGroupId: "SINV_SEALED"}).length == 1
     }
 })
+
+// An app's own acceptance page and email (UserInvitation acceptRouteName and emailTemplateId): the link is /<route>/<token>,
+// a resend keeps both, and a route that is not a token route's name or a template that is not an invitation email is refused
+feature("an app's own acceptance route and invitation email are kept on the invitation and shape its link", {
+    when() {
+        const template = (emailTemplateId, emailTypeEnumId) =>
+            rows("moqui.basic.email.EmailTemplate", {emailTemplateId}).length ||
+            call("create#moqui.basic.email.EmailTemplate", {
+                emailTemplateId,
+                description: "Spec " + emailTemplateId,
+                emailServerId: "SYSTEM",
+                emailTypeEnumId,
+                bodyScreenLocation: "component://mr-mantle/template/party/StaffInvitation.xml",
+                webappName: "webroot",
+                subject: "Spec"
+            })
+        template("SINV_APP_INVITE", "EMT_ACCOUNT_INVITE")
+        template("SINV_NOT_INVITE", "EMT_PWD_RESET")
+        const own = invite("route", {
+            firstName: "Rue",
+            lastName: "Route",
+            bundleGroupIdList: ["SINV_BUNDLE"],
+            acceptRouteName: "join",
+            emailTemplateId: "SINV_APP_INVITE"
+        })
+        const badRoute = as("sinv.operator." + run, () =>
+            result(S + "invite#User", {
+                emailAddress: email("badroute"),
+                firstName: "Bad",
+                lastName: "Delivery",
+                organizationPartyId: orgId,
+                bundleGroupIdList: ["SINV_BUNDLE"],
+                acceptRouteName: "Join/../x"
+            })
+        )
+        const badTemplate = as("sinv.operator." + run, () =>
+            result(S + "invite#User", {
+                emailAddress: email("badtemplate"),
+                firstName: "Bad",
+                lastName: "Delivery",
+                organizationPartyId: orgId,
+                bundleGroupIdList: ["SINV_BUNDLE"],
+                emailTemplateId: "SINV_NOT_INVITE"
+            })
+        )
+        const resent = as("sinv.operator." + run, () => {
+            const again = result(S + "resend#Invitation", {
+                invitationId: invitations.route,
+                expectedRevision: result(S + "find#Invitations", {text: email("route")}).invitationList[0].revision
+            })
+            const shown = result(S + "reveal#InvitationLink", {invitationId: invitations.route})
+            return {again, shown}
+        })
+        return {own, badRoute, badTemplate, resent, row: invitation(invitations.route)}
+    },
+    then({own, badRoute, badTemplate, resent, row}) {
+        own.sent.applied == true
+        own.shown.acceptUrl.includes("/join/") && !own.shown.acceptUrl.includes("/i/")
+        String(own.shown.acceptUrl).split("/join/")[1].length == 43
+        row.acceptRouteName == "join" && row.emailTemplateId == "SINV_APP_INVITE"
+        resent.again.applied == true && String(resent.shown.acceptUrl || "").includes("/join/")
+        badRoute.error.includes("token route")
+        badTemplate.error.includes("not an invitation template")
+        rows("mantle.party.UserInvitation", {emailAddress: email("badroute")}).length == 0
+        rows("mantle.party.UserInvitation", {emailAddress: email("badtemplate")}).length == 0
+    }
+})

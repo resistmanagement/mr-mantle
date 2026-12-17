@@ -340,6 +340,10 @@ along with this software (see the LICENSE.md file). If not, see
             signed in, sees the factor step and its key.</description></field>
         <field name="inviterUserId" type="id"/>
         <field name="revokedByUserId" type="id"/>
+        <field name="acceptRouteName" type="text-short"><description>The token route of the app's own acceptance page
+            (/&lt;route&gt;/&lt;token&gt;); empty for Mantle's /i/.</description></field>
+        <field name="emailTemplateId" type="id"><description>The app's own invitation email (an EMT_ACCOUNT_INVITE
+            template); empty for MANTLE_STAFF_INVITATION. Resends use it too.</description></field>
         <field name="operationKey" type="text-medium"><description>The caller's key of the request: a retry with the same
             key answers this invitation.</description></field>
         <relationship type="one" related="mantle.party.Party" short-alias="organization">

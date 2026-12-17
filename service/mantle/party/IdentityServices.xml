@@ -223,6 +223,10 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="operationKey"/>
             <parameter name="baseUrl"><description>The site root of the link, such as https://boss.example.com; else the
                 template's web host or its mail server's web base URL</description></parameter>
+            <parameter name="acceptRouteName"><description>An app's own acceptance page: the name of a token route of the conf
+                whose token service is check#InvitationToken (the link is /&lt;route&gt;/&lt;token&gt;); empty for /i/</description></parameter>
+            <parameter name="emailTemplateId"><description>An app's own invitation email: an EmailTemplate of type
+                EMT_ACCOUNT_INVITE, sent with the same body parameters; empty for MANTLE_STAFF_INVITATION</description></parameter>
         </in-parameters>
         <out-parameters>
             <parameter name="applied" type="Boolean"/>
