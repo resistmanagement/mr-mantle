@@ -363,7 +363,7 @@ function mailStateOf(row) {
 }
 // Whether the current send's mail did not go out (refused, waiting to be tried again, or not known), so whoever sent the
 // invitation may pass its link on by hand.
-const mailFailed = row => ["MdsRetry", "MdsFailed", "MdsUncertain"].includes(mailStateOf(row))
+const mailFailed = row => ["MdsRetry", "MdsFailed", "MdsUncertain", "MdsSuppressed"].includes(mailStateOf(row))
 // A new token for the invitation, its mail queued when the instance can send mail; else the issuer reveals its link once
 // (reveal#InvitationLink). Its expiry from now, expireDays (7 by default, 1 to 30). mailSent: the current send goes by mail
 // (queued on the ledger, which keeps its outcome).
