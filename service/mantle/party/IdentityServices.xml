@@ -227,6 +227,9 @@ along with this software (see the LICENSE.md file). If not, see
                 whose token service is check#InvitationToken (the link is /&lt;route&gt;/&lt;token&gt;); empty for /i/</description></parameter>
             <parameter name="emailTemplateId"><description>An app's own invitation email: an EmailTemplate of type
                 EMT_ACCOUNT_INVITE, sent with the same body parameters; empty for MANTLE_STAFF_INVITATION</description></parameter>
+            <parameter name="identityAtAcceptance" type="Boolean"><description>true: an address whose account is outside the
+                caller's organizations is invited as any other, the caller told nothing of it, and the acceptance refuses
+                it (IDENTITY_GLOBAL). For an app whose organizations may not learn of each other's people</description></parameter>
         </in-parameters>
         <out-parameters>
             <parameter name="applied" type="Boolean"/>
@@ -271,6 +274,9 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="expectedRevision" required="true"/>
             <parameter name="expireDays" type="Integer"/>
             <parameter name="baseUrl"/>
+            <parameter name="identityAtAcceptance" type="Boolean"><description>true: an address whose account is outside the
+                caller's organizations is invited as any other, the caller told nothing of it, and the acceptance refuses
+                it (IDENTITY_GLOBAL). For an app whose organizations may not learn of each other's people</description></parameter>
         </in-parameters>
         <out-parameters>
             <parameter name="applied" type="Boolean"/>
@@ -371,6 +377,9 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="userFullName"/>
             <parameter name="newPassword"/>
             <parameter name="newPasswordVerify"/>
+            <parameter name="forUserId"><description>For server code that keeps an account per organization for one person: the account
+                it made for the holder of the invited address, whom it has identified itself. It must have a person and no email
+                address of its own. Never pass a request's value.</description></parameter>
         </in-parameters>
         <out-parameters>
             <parameter name="applied" type="Boolean"/>

@@ -140,6 +140,9 @@ function identityRefusal(partyId, organizationIds, hasGlobal, reason) {
         )
     return null
 }
+// Whether the identity is checked at acceptance only (identityAtAcceptance), so that whoever invites an address is not told
+// that it has an account, nor whose. Never for a person chosen by partyId; acceptInvitation refuses as always.
+const atAcceptance = (p, partyId = p.partyId) => p.identityAtAcceptance === true && !text(partyId)
 // The existing person an invitation goes to: the one chosen, else the owner of the account with the address.
 const invitedParty = (partyId, emailAddress) => partyId || accountOfAddress(emailAddress)?.partyId || null
 const bundleIds = row => text(row.bundleGroupIds).split(",").map(text).filter(Boolean)
@@ -477,13 +480,15 @@ function invitationProposal(p) {
                     "Another person's account has " + emailAddress + ": invite that person instead"
                 )
             }
-    } else if (!text(p.firstName) && !text(p.lastName) && !accountOfAddress(emailAddress))
+    } else if (!text(p.firstName) && !text(p.lastName) && (atAcceptance(p) || !accountOfAddress(emailAddress)))
         throw new Error("Give the person's name, or choose a person")
     const pending = Array.from(
         find(INVITATION).condition({organizationPartyId, statusId: "UinvPending"}).condition("emailAddress", emailAddress).list()
     ).find(row => stateOf(row) === "pending")
     if (pending) return {refusal: refused("INVITATION_EXISTS", emailAddress + " already has a pending invitation: resend it")}
-    const outside = identityRefusal(invitedParty(partyId, emailAddress), userScope.organizationIds, ec.user.hasPermission(GLOBAL))
+    const outside = atAcceptance(p)
+        ? null
+        : identityRefusal(invitedParty(partyId, emailAddress), userScope.organizationIds, ec.user.hasPermission(GLOBAL))
     if (outside) return {refusal: outside}
     const blocked = invitationRefusal(ids, ec.user.userId)
     if (blocked) return {refusal: blocked}
@@ -700,11 +705,13 @@ function resendInvitation(p) {
     if (state !== "pending" && state !== "expired")
         return refused("INVITATION_CLOSED", "The invitation is " + stateNames[state].toLowerCase() + ": it cannot be resent")
     // the grant proposal and the identity it reaches are checked again as the one who resends it
-    const outside = identityRefusal(
-        invitedParty(row.partyId, row.emailAddress),
-        identityLib.scope().organizationIds,
-        ec.user.hasPermission(GLOBAL)
-    )
+    const outside = atAcceptance(p, row.partyId)
+        ? null
+        : identityRefusal(
+              invitedParty(row.partyId, row.emailAddress),
+              identityLib.scope().organizationIds,
+              ec.user.hasPermission(GLOBAL)
+          )
     if (outside) return outside
     const ids = bundleIds(row)
     const blocked = invitationRefusal(ids, ec.user.userId)
@@ -876,7 +883,16 @@ function acceptInvitation(p) {
     const now = nowMs()
     let account
     let created = false
-    if (ec.user.userId) {
+    if (text(p.forUserId)) {
+        // an account of this organization alone, made by the caller for the holder of the invited address
+        account = one(ACCOUNT, {userId: text(p.forUserId)})
+        if (!account?.partyId || text(account.emailAddress)) throw new Error("forUserId names an account with a person and no address")
+        // it is of no organization yet, so only a person who works for another one is refused
+        if (internalOrgIds(account.partyId).length) {
+            const held = outside(account.partyId)
+            if (held) return held
+        }
+    } else if (ec.user.userId) {
         account = one(ACCOUNT, {userId: ec.user.userId})
         if (!sameAddress(account?.emailAddress, row.emailAddress))
             return refused(
