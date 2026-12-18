@@ -357,7 +357,7 @@ function mailStateOf(row) {
             .limit(1)
             .list()
     )[0]
-    return delivery?.stateEnumId || null
+    return delivery?.statusId || null
 }
 // Whether the current send's mail did not go out (refused, waiting to be tried again, or not known), so whoever sent the
 // invitation may pass its link on by hand.
@@ -722,7 +722,7 @@ function findInvitations(p) {
             sendCount: Number(row.sendCount || 0),
             mailSent: row.mailSent === "Y",
             // the ledger's state of the current send's mail (queued, sent, waiting, failed, uncertain), when it went by mail
-            mailStateEnumId: row.mailSent === "Y" ? mailStateOf(row) : null,
+            mailStatusId: row.mailSent === "Y" ? mailStateOf(row) : null,
             mailFailed: row.mailSent === "Y" && mailFailed(row),
             linkShown: !!row.linkShownDate,
             acceptedDate: ms(row.acceptedDate),
