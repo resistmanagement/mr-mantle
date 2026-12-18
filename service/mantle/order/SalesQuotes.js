@@ -57,9 +57,7 @@ const addressPurposes = ["PostalShippingDest", "PostalBilling", "PostalPrimary"]
 const dayMs = 24 * 60 * 60 * 1000
 const expiringDays = 7
 
-const blank = value => value == null || String(value).trim() === ""
-const text = value => (blank(value) ? null : String(value).trim())
-const flag = value => value === true || value === "true" || value === "Y"
+const {blank, textOrNull: text, yes: flag} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const L = value => ec.l10n.localize(value)
 const dayText = value => (value == null || value === "" ? "" : ec.l10n.format(new Date(ms(value)), "d MMM yyyy"))
 const moneyText = (value, currencyUomId) =>
@@ -75,7 +73,6 @@ function totalsOf(orderId) {
     }
 }
 const quantityText = value => (value == null ? "" : String(Number(String(value))))
-const likeText = value => "%" + String(value).replace(/[\\%_]/g, character => "\\" + character) + "%"
 const partyName = partyId => (partyId ? lib.partyNames([partyId])[partyId] || partyId : "")
 // a quote's status in Sales' words (StatusLabels.js salesQuote): Draft, Requested, Proposed, Accepted, Declined or Withdrawn
 const statusLabels = () => ec.resource.script("component://mr-mantle/service/mantle/other/StatusLabels.js")
@@ -226,7 +223,7 @@ function findQuotes(p) {
     if (term)
         conditions.push(
             factory.makeCondition(
-                ["orderId", "orderName"].map(field => factory.makeCondition(field, "like", likeText(term)).ignoreCase()),
+                ["orderId", "orderName"].map(field => factory.makeCondition(field, "contains", term).ignoreCase()),
                 "or"
             )
         )

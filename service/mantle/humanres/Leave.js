@@ -62,9 +62,8 @@ const accrualLookBackMs = 366 * dayMs
 
 const ms = lib.ms
 const nowMs = () => ms(ec.user.nowTimestamp)
-const text = value => String(value ?? "").trim()
+const {text, yes: truthy} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const given = value => value != null
-const truthy = value => value === true || value === "true" || value === "Y"
 const stamp = millis => (millis == null ? null : new Date(Number(millis)))
 const unique = people.unique
 const stampOf = row => ms(row?.lastUpdatedStamp) ?? 0
@@ -72,7 +71,6 @@ const voided = row => row.thruDate != null && ms(row.thruDate) <= (ms(row.fromDa
 const openAt = lib.active
 const stateOf = (row, at) =>
     (ms(row.fromDate) ?? -Infinity) > at ? "future" : (ms(row.thruDate) ?? Infinity) <= at ? "ended" : "current"
-const likeText = value => "%" + String(value).replace(/[\\%_]/g, character => "\\" + character) + "%"
 // a decimal of an entity or a parameter as a number (a BigDecimal's valueOf throws), null when empty
 function num(value) {
     if (value == null || value === "") return null
@@ -342,7 +340,7 @@ function findPolicies(p) {
     if (term)
         query = query.condition(
             factory.makeCondition(
-                ["leavePolicyId", "policyName"].map(field => factory.makeCondition(field, "like", likeText(term)).ignoreCase()),
+                ["leavePolicyId", "policyName"].map(field => factory.makeCondition(field, "contains", term).ignoreCase()),
                 "or"
             )
         )
