@@ -1036,8 +1036,10 @@ along with this software (see the LICENSE.md file). If not, see
                     if (!ids.length) return
                     find = find.condition('workEffortId', 'in', ids)
                 }
-                const rows = Array.from(find.selectField('partyId').selectField('workEffortId').selectField('isTemplate').list()).filter((row) => row.isTemplate !== 'Y')
-                const partyIds = Array.from(new Set(rows.map((row) => row.partyId)))
+                // one row a person, templates left out in the query: a row for each person's role on each project does not fit in
+                // memory on a server with many projects
+                const partyIds = Array.from(find.condition(ec.entity.conditionFactory.makeCondition('isTemplate', 'not-equals', 'Y', true))
+                    .selectField('partyId').distinct(true).list()).map((row) => row.partyId).filter(Boolean)
                 if (!partyIds.length) return
                 for (const person of ec.entity.find('mantle.party.Person').condition('partyId', 'in', partyIds).selectField('partyId').list()) partyIdList.push(person.partyId)
                 partyIdList.sort()
