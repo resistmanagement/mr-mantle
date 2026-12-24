@@ -80,17 +80,6 @@ function update(entityName, fields) {
     value.setFields(fields, true, null, null)
     value.update()
 }
-// The acceptance's own write of the invitation, with authorization off as its reads are: the token is the authority, and the
-// organization filters of the record that authorized the page leave its anonymous holder no row to update (an update that
-// matches no row is no error, so the token would stay open).
-function updateAccepted(fields) {
-    const wasDisabled = ec.artifactExecution.disableAuthz()
-    try {
-        update(INVITATION, fields)
-    } finally {
-        if (!wasDisabled) ec.artifactExecution.enableAuthz()
-    }
-}
 function requirePermission(permission) {
     if (!ec.user.userId) denied("SIGN_IN", "Sign in to administer invitations")
     if (!access.has(permission)) denied("PERMISSION_DENIED", permission + " is required")
@@ -117,8 +106,9 @@ const locked = row => (row ? find(INVITATION, {userInvitationId: row.userInvitat
 const internalOrgIds = partyId =>
     partyId ? Array.from(callService("mantle.party.PartyServices.get#PartyInternalOrgIds", {partyId}).userOrgIds || []) : []
 // Bringing an existing person into an organization through an invitation: one with an account and no internal organization
-// (a site identity) or one who works for an organization outside organizationIds needs ADMIN_IDENTITY_GLOBAL (hasGlobal), as
-// store#OrganizationMembership asks it (impl-admin P4 R2, F-P5-8); the memberships an invitation gives are account-wide.
+// (a site identity), one who works for an organization outside organizationIds or one that none of organizationIds knows
+// (Identity.js knownTo) needs ADMIN_IDENTITY_GLOBAL (hasGlobal), as store#OrganizationMembership asks it (impl-admin P4 R2,
+// F-P5-8); the memberships an invitation gives are account-wide.
 function identityRefusal(partyId, organizationIds, hasGlobal, reason) {
     if (!partyId || hasGlobal) return null
     const owners = internalOrgIds(partyId)
@@ -132,6 +122,8 @@ function identityRefusal(partyId, organizationIds, hasGlobal, reason) {
             "IDENTITY_GLOBAL",
             reason || partyName(partyId) + " has an account of no organization: inviting it into an organization needs " + GLOBAL
         )
+    if (!owners.length && !identityLib.knownTo(partyId, organizationIds))
+        return reason ? refused("IDENTITY_GLOBAL", reason) : identityLib.unknownPerson(partyId)
     return null
 }
 // Whether the identity is checked at acceptance only (identityAtAcceptance), so that whoever invites an address is not told
@@ -1062,15 +1054,22 @@ function acceptInvitation(p) {
             needsValidation: "Y"
         }).factorId
     ec.context.putAll({statusId_changeReason: created ? "Accepted with a new account" : "Accepted by " + account.username})
-    updateAccepted({
-        userInvitationId: row.userInvitationId,
-        statusId: "UinvAccepted",
-        acceptedDate: iso(now),
-        userId: account.userId,
-        partyId: account.partyId,
-        factorId,
-        acceptVisitId: factorId ? currentVisitId() : null
-    })
+    // The invitation is the inviting organization's, which the entity filters of who accepts it do not reach: the token and
+    // the account are checked above, so this one write is made with authorization off.
+    const authzOff = ec.artifactExecution.disableAuthz()
+    try {
+        update(INVITATION, {
+            userInvitationId: row.userInvitationId,
+            statusId: "UinvAccepted",
+            acceptedDate: iso(now),
+            userId: account.userId,
+            partyId: account.partyId,
+            factorId,
+            acceptVisitId: factorId ? currentVisitId() : null
+        })
+    } finally {
+        if (!authzOff) ec.artifactExecution.enableAuthz()
+    }
     ec.logger.info("Invitation " + row.userInvitationId + " accepted by " + account.username + (created ? " (new account)" : ""))
     return {
         applied: true,
