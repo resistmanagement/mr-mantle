@@ -401,8 +401,8 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="token" required="true"/>
             <parameter name="username"/>
             <parameter name="userFullName"/>
-            <parameter name="newPassword"/>
-            <parameter name="newPasswordVerify"/>
+            <parameter name="newPassword" allow-html="any"/>
+            <parameter name="newPasswordVerify" allow-html="any"/>
             <parameter name="forUserId"><description>For server code that keeps an account per organization for one person: the account
                 it made for the holder of the invited address, whom it has identified itself. It must have a person and no email
                 address of its own. Never pass a request's value.</description></parameter>

@@ -39,6 +39,8 @@ const AGREEMENT = "mantle.party.agreement.Agreement",
     ORDER_ITEM = "mantle.order.OrderItem"
 const editableStatuses = ["AgmStDraft", "AgmStActive"]
 const readPermissions = ["PURCHASE_ORDER_EDIT", "PURCHASE_APPROVE", "PURCHASE_ORDER_APPROVE"]
+// who sees the prices of purchase documents: those, and a reader of supplier prices or of the books
+const pricePermissions = [...readPermissions, "SUPPLIER_PRICE_VIEW", "ACCOUNTING_VIEW"]
 // the statuses of an order whose release no longer uses the agreement
 const deadOrderStatuses = ["OrderCancelled", "OrderRejected"]
 const headerFields = ["otherPartyId", "fromDate", "thruDate", "currencyUomId"]
@@ -640,8 +642,8 @@ function storeItem(p) {
 // ===== releases and the balance =====
 const releasesOf = (agreementId, agreementItemSeqId) =>
     rows(RELEASE, agreementItemSeqId ? {agreementId, agreementItemSeqId} : {agreementId})
-// What a release still uses: its quantity less what its line cancelled (none once the order is cancelled or rejected), at
-// its unit amount; with the line's ordered, cancelled and received quantities.
+// What a release still uses: its quantity, or what its line still orders where that is less (none once the order is
+// cancelled or rejected), at its unit amount; with the line's ordered, cancelled and received quantities.
 function releaseUse(release) {
     const line = one(ORDER_ITEM, {orderId: release.orderId, orderItemSeqId: release.orderItemSeqId})
     const order = one(ORDER, {orderId: release.orderId})
@@ -649,8 +651,7 @@ function releaseUse(release) {
     const cancelled = dec(line?.quantityCancelled)
     const dead = !line || !order || deadOrderStatuses.includes(order.statusId)
     let quantity = dead ? toDecimal(0) : dec(release.quantity)
-    const open = ordered.subtract(cancelled)
-    if (quantity.compare(open) > 0) quantity = open.compare(0) > 0 ? open : toDecimal(0)
+    if (quantity.compare(ordered) > 0) quantity = ordered
     const received = rows("mantle.product.receipt.AssetReceipt", {
         orderId: release.orderId,
         orderItemSeqId: release.orderItemSeqId
@@ -1064,6 +1065,11 @@ function storeApprovedPdf(agreementId, revision) {
     )
 }
 
+const readsPrices = () => pricePermissions.some(access.has)
+// Whether the user, who sees the agreement, reads what is under name in its content folder (agreement/<agreementId>/<name>/...):
+// its approved PDF shows its prices.
+const readsFile = name => readsPrices() || !files.isTypeFolder(AGREEMENT, "AcntApprovedVersion", name)
+
 // ===== history and the print as of a time =====
 // The audit rows of the agreement, its items and its terms, oldest first.
 function auditRows(agreementId) {
@@ -1369,6 +1375,8 @@ const operations = {store, storeItem, balance, release, submit, decide, print, e
     historyOf,
     releaseRefusal,
     pending,
+    readsFile,
+    readsPrices,
     execute: (op, parameters) => {
         if (!operations[op]) throw new Error("Unknown purchase agreement operation " + op)
         return operations[op](parameters)

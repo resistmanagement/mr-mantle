@@ -147,6 +147,11 @@ gateway as those services do and the actions the user may review. `preview#Payme
 `create#RefundPayment` and `refund#SinglePayment` for it. An accepted capture delivers and posts; an accepted refund is
 delivered and applied to its original (`apply#RefundPayment`); a declined one is `PmntDeclined`; a pending one stays
 promised until `lookup#PaymentGatewayDetails` (over `get#SinglePaymentGatewayDetails`) finds the gateway's answer.
+An authorization is recorded before it is sent (`GatewaySends.js`, `PaymentGatewaySend`), and so is the gateway's answer, so a
+caller that fails afterwards loses neither: the next operation or lookup of the payment takes the answer. One whose answer is not
+known, or that the gateway holds for review, blocks every later operation, and a change of the payment's amount or method, until
+the lookup settles it. `record#PaymentGatewayOutcome` records by hand what the gateway did, at a gateway with no lookup or once a
+lookup made a day or more after the send could not tell. `poll#PaymentGatewayDetails` asks for all of them.
 `find#PaymentGatewayTransactions` and `find#PaymentGatewayProviders` search the responses. Real gateways (Braintree,
 PayTrace, Authorize.Net) implement the same interfaces. Only a payment shared by a group of orders is captured in parts,
 each shipment's invoice on its own, where its gateway allows several captures. One that allows a single capture is charged
@@ -210,6 +215,14 @@ pay run's third-party payee stays a supplier) and refuses an internal organizati
 organization, whose identifications and payroll bank accounts are People's (SEC-BOS-82: payroll changes them with
 `store#PayrollBankAccount`, and `store#CustomerBankAccount` refuses a `PmpPayroll` account); a supplier's
 identifications need `PAYABLE_EDIT`, and `store#CustomerIdentification` refuses the tax types.
+
+**Payment methods.** `mantle.account.PaymentMethodServices` called by a person (a screen, REST, an app's service) asks
+`account/PaymentMethodAccess.js`. A bank account needs `PAYMENT_EDIT` and `BANK_RECONCILE`, and is not an employee's; an
+internal organization's own needs `BANK_RECONCILE` in it; a payroll one is changed in People only. A card needs
+`PAYMENT_EDIT`, `RECEIVABLE_EDIT`, `CARD_NUMBER_EDIT`, `SALES_ORDER_EDIT` or `SALES_ACCOUNT_EDIT`. The party is one the
+user reads, with records in one of their organizations or in none yet; one's own methods are one's own to change. The
+trust level, ledger account, gateway profile and balances need `PAYMENT_EDIT`. Mantle's own services beneath have checked
+theirs.
 
 **Due date.** `checkSet#InvoiceDueDate` (the `InvoiceSetDueDate` EECA): the invoice's term, else the newest agreement
 term, else for a bill the supplier's term in effect on the invoice date, else for a receivable the organization's.
@@ -414,7 +427,10 @@ a `PaymentRunExclusion` reason, and at execution its payment and `PaymentRunResu
   `generate#RunFile` then writes the bank file once in its own transaction (`write#RunFile`): `generate#NachaFile` for
   ACH, which delivers the payments, or `generate#PositivePayFile` for checks when the bank account has a format, each
   with `paymentIdList` so the file holds the run's payments only; the delivered ACH payments are applied, each on its own
-  (`apply#RunPayment`). Asking again (`generate#RunFile`, `get#RunFile`) gives the same file. A run never locks its
+  (`apply#RunPayment`). Asking again (`generate#RunFile`, `get#RunFile`) gives the same file. A file with a payroll-origin
+  payment is read and sent with `PAYROLL_VIEW` (`PayrollOrigin.js` `requireFile`), the run's or the bank account's
+  (`get#PaymentMethodFileText`, `produce#PaymentMethodFileSystemMessage`); one a user makes from the bank account holds the
+  payments they read. A run never locks its
   organization: the postings and applications its payments make lock it in their own transactions.
 - A run's discount is a prompt-payment credit (`create#InvoiceCreditMemo` `promptDiscount`, above), applied to the bill
   (`apply#InvoiceToInvoice`) before the payment.
@@ -483,8 +499,11 @@ check `check#BankAccess` first; those services keep running for the statement me
 that caused it, who placed it and when, and who released it, when and why. `OrderServices.hold#Order` writes a reason and
 moves the order (or the part named; a part when the order has several) to OrderHold (reservations stay; a Credit reason is
 placed only by the credit policy, the other types need their type's permission); `release#OrderHold` (the type's
-permission and a comment) releases one reason and returns the order or its part to the status it had when held only when
-no other reason is open on it, so an order held before its approval is placed again and its approval runs its checks.
+permission and a comment) releases one reason and returns the order and its parts, or the reason's part, each to its own
+status before the hold (`holdReturnStatusId`), only when no other reason is open on it, so an order held before its
+approval is placed again and its approval runs its checks, and a part approved on its own stays approved. A hold of the whole
+order leaves its parts sent, completed or cancelled as they are, and so does its release; an order with no other part is not
+held (`ORDER_HOLD_STATE`).
 Neither checks the organization: their callers do. Nothing uses OrderBeingChanged.
 
 **Credit (AC-11).** `mantle.account.billing.CustomerCreditPolicy`: an organization's policy for a customer, or its default
@@ -500,8 +519,8 @@ Neither checks the organization: their callers do. Nothing uses OrderBeingChange
   (`CreditOpenOrderSum`, `CreditOrderBillingSum`, `CreditPaymentSum`); over the limit, or an invoice portion more days past
   due than allowed (its due schedule less what was applied, `ledger/Aging.js` `pastDue`), gives the policy's action; an
   order in another currency and an overdue check that could not read every unpaid invoice are reasons. A part released by
-  a credit decision that has not expired passes; an organization without any policy is answered by one count. With
-  `placeHold` a Hold result places a Credit hold and sends `CreditHoldRelease` to the organization's users holding
+  a credit decision that has not expired passes while the exposure is not above the decision's; an organization without any
+  policy is answered by one count. With `placeHold` a Hold result places a Credit hold and sends `CreditHoldRelease` to the organization's users holding
   `CREDIT_HOLD_RELEASE`. No policy, a purchase order or an order between internal organizations passes.
 - It runs inside `OrderServices.approve#Order` (a Hold result holds the order instead, `creditHeld`; a Warn result
   approves with `creditWarning`; an order with an open hold reason is refused, `ORDER_HOLD_OPEN`, which
@@ -512,7 +531,8 @@ Neither checks the organization: their callers do. Nothing uses OrderBeingChange
   and placer do not release it unless `allowAccountingSelfApproval`), its decision standing until `expireDate` (a past
   expiry refused) and `CreditHoldRelease` keeping the exposure and limit it was made on; then `release#OrderHold`; the
   notifications are marked read, and an order back in Placed goes through `autoApprove#Order`. The credit check passes
-  an order while a release of one of its holds still holds (`Approvals.js holds`).
+  an order while a release of one of its holds still holds (`Approvals.js holds`) and the customer's exposure is not above
+  the one it was made on, whoever asks: an approval, the automatic approval, an edit or a change.
 - `get#CustomerCreditStatus` (`CUSTOMER_CREDIT_VIEW`): the policy in effect and its history, the exposure by part, what is
   left, the open credit holds and the decisions.
 
@@ -592,6 +612,21 @@ sign, the last bucket from 4×periodDays+1 and no party role joins.
   pass the year's closed-period check (`post#AcctgTrans` `closingTimePeriodId`, checked against the closing run), never
   a lock, and FISCAL_CLOSE is asked of them; journal drafts, templates, instances and reversals refuse closing types
   (`CLOSING_ENTRY`), and `post#ReverseAcctgTrans` refuses to reverse a closing entry.
+- **In the background.** `start#PeriodClose` is what a page calls: it refuses at once what can be told at once
+  (`CLOSE_BLOCKED`, `PERIOD_CLOSED`, `CLOSE_RUNNING` while a close of the period, or for a year of a period in it, runs,
+  `YEAR_CLOSING` while its year's does), keeps a run in CrnRequested and
+  hands it to `run#PeriodClose`, which closes the period, or a whole year period by period, as the user who asked. A run
+  that did not close is CrnFailed with the reason (`failureMessage`); a notification on the topic `PeriodClose` tells the
+  user how it ended. The run names the server that has it: when that one has started again since, or is a member of the
+  cluster that is not live by the framework's own rule (three times `service-facade@scheduled-job-check-time` without a
+  heartbeat, by the database's clock; three minutes as shipped), the run is lost and the close may be asked for again. The
+  job `end_LostCloses` marks such a run failed every five minutes and tells the user. That another member started
+  again before that time was over, only that member can see: such a run ends when the job next runs there, else once it
+  has said nothing for 60 minutes, as any run does, and until then the period cannot be closed again from the others.
+  A run that has ended closes nothing more: a year's close locks
+  and checks its run before each period, and each period checks it again, and counts itself in it, in its own transaction,
+  so a server that was only silent stops there and the run says how many periods it had closed. `get#CloseState` says
+  whether a run has ended, for a page that waits for it.
 - **Reopen.** `reopen#Period` (FISCAL_REOPEN; a reason) calls `reopen#FinancialTimePeriod`, which refuses while the next
   or the parent period is closed, and marks the close run reopened with who, when and why.
 - **Invoice reconciliation.** `LedgerReportServices.run#InvoiceReconciliation` (report read; the organization's own
@@ -744,7 +779,8 @@ landed costs and repairs cost data. Every read checks Accounting's report read i
   inventory assets of a product (and facility) get the cost through `AssetServices.update#AssetAcquireCost`, which
   reposts their history, only when every posted transaction of those assets is in an open period and they have no
   revaluation or landed cost events (`BOOK_EVENTS`, naming the transactions to reverse first); each change is an
-  `AbeCostDataRepair` event. Mantle's `update#ProductAcquireCost` is not organization-scoped and is not called.
+  `AbeCostDataRepair` event. Mantle's `update#ProductAcquireCost`, which a person calls
+  with `ACCOUNTING_POSTED_EDIT` for the assets of their organizations, has none of these checks and is not called.
 - **Scrap by reason.** `post#PhysicalInventoryVariance` posts a count variance to the organization's
   `VarianceReasonGlAccount` for its reason, then, for a scrap reason (`enumCode` scrap: `InVrScrap`, `InVrExpired`), to
   the asset type's `scrapGlAccountId`, and otherwise to found or shrinkage by sign as before.
@@ -840,7 +876,20 @@ caller are scoped (F6), and answers `asOf` with `complete` and the reasons a fig
 - The postings before open periods are summed once per organization and carried forward by the postings between
   periods; `childOrgPeriods` reads only the organizations the user works in.
 - **`get#PeriodSeriesSummary`** totals the same rows by period and class; `get#AccountLedgerInfo` opens from the period's
-  summary row and reads its entries by book day.
+  summary row and reads its entries by book day; a reader without `PAYROLL_VIEW` gets payroll's as one "Payroll" line after
+  the opening balance, so the account adds up. `run#GeneralLedger` does the same for each account and currency
+  (`FinanceReports.js ledger`): the line comes before the account's other lines, whose running balances go on from it.
+- **What is stored is everyone's.** A balance, total or count that is stored, or that decides a change, is made from every
+  record, whatever its user is shown (payroll's, `PayrollOrigin.js`): the recalculations of an account's balances
+  (`recalculate#GlAccountOrgSummaries`, `recalculate#GlAccountOrgTimePeriodAmounts`), the unposted transactions a period or
+  a journal closes with, an invoice's and a payment's applied totals, the reversal of an application's postings, the refunds
+  and payments already made for a payment or invoice, a bank line's candidates and a payment method's open payments. Such a
+  read has authorization off, after the service's own check of the user. `disable-authz` on a `service-call` covers the
+  finds of the service it calls and no further: a service which that one calls reads as the user again, and needs it of its
+  own.
+- **A payment the user is not shown stays applied.** An invoice settled by one (an expense bill paid with net pay) is
+  cancelled or set back to unpaid by a holder of `PAYROLL_VIEW`; anyone else is told so before anything changes
+  (`PAYMENT_UNAVAILABLE`: `unpay#Invoice`, which `cancel#Invoice` calls first).
 - **`run#PostedAmountSummary`** answers each account's posted debits, credits, net and balance before and after, in one
   currency, by book day (`PostedAmountSummary` gained `accountingDate` and `isPosted` for its conditions); a fiscal period
   sets the days; without one the through date is included, as it always was.
@@ -968,7 +1017,11 @@ Accounting's customer and supplier pages are the PASS Billing and Supplier apps 
   invoice attempts, Shop's `reconcile_StoreCheckouts` only its own. `PaymentAttempts.js` is the coordinator the other
   purposes use (create, the due attempts with backoff, the payment's state, a lookup in its own transaction under the
   posting guard). `authorize#OrderPayments` skips a promised payment whose attempt is unsettled, so a placement never
-  authorizes a payment its provider is still deciding.
+  authorizes a payment its provider is still deciding. It sends none that would take the order's live payments over its
+  total: the log says so, and the order's page asks for a lower amount. For an order back from a hold (`afterHold`) it sends
+  only a payment whose authorization the gateway never approved or refused by its present method and for its present amount;
+  one expired since or declined is authorized again by a person. A part's one payment not sent yet, else its one declined, follows the part's total (`update#OrderPartTotal`):
+  it is for what the part's other live payments leave.
 - **Supplier bills.** `submit#SupplierBill` answers a repeat of the operation or of the supplier's bill number with the
   first `SupplierBillSubmission`, stages the file under `pass@media-root/bills`, checks its leading bytes are the PDF,
   PNG or JPEG it says (kept with that extension) and scans it (`pass@scanner-service`),

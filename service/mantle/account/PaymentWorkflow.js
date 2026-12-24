@@ -3,6 +3,7 @@ const lib = ec.resource.script("component://mr-mantle/service/mantle/account/Inv
 const books = ec.resource.script("component://mr-mantle/service/mantle/account/PaymentOrganizations.js")
 const zones = ec.resource.script("component://mr-mantle/service/mantle/party/TimeZones.js")
 const {find, one, rows, call, denied, has} = lib
+const {masked} = ec.resource.script("component://mr-mantle/service/mantle/ledger/EntityLib.js")
 const I = "mantle.account.invoice.Invoice",
     P = "mantle.account.payment.Payment",
     A = "mantle.account.payment.PaymentApplication"
@@ -664,6 +665,7 @@ function paymentCapabilities(scope, applicationRows = [], posted = false) {
         canGatewayRelease: false,
         canGatewayRefund: false,
         canGatewayLookup: false,
+        canRecordGatewayOutcome: false,
         canRefund: false,
         canPreviewRefund: false,
         canTransfer: Boolean(scope.broad && has("PAYMENT_EDIT")),
@@ -894,7 +896,7 @@ function methodRows(records) {
         const bank = banks.find(row => row.paymentMethodId === method.paymentMethodId),
             card = cards.find(row => row.paymentMethodId === method.paymentMethodId),
             number = bank?.accountNumber || card?.cardNumber,
-            lastFour = number ? String(number).slice(-4) : null,
+            maskedNumber = number ? masked(number) : null,
             typeDescription =
                 types.find(row => row.enumId === method.paymentMethodTypeEnumId)?.description || method.paymentMethodTypeEnumId
         return {
@@ -904,8 +906,8 @@ function methodRows(records) {
             typeDescription,
             description: method.description,
             currencyUomId: method.currencyUomId,
-            maskedNumber: lastFour ? "•••• " + lastFour : null,
-            label: [method.description || typeDescription, lastFour ? "•••• " + lastFour : null].filter(Boolean).join(" · "),
+            maskedNumber,
+            label: [method.description || typeDescription, maskedNumber].filter(Boolean).join(" · "),
             version: methodVersion(method, {bank, card}),
             gatewayManaged: Boolean(method.paymentGatewayConfigId)
         }
@@ -930,6 +932,12 @@ function contentQuery(scope) {
             )
         )
     return query
+}
+// Whether the user, who reads the payment, reads what is under name in its content folder (payment/<paymentId>/<name>/...): a
+// check image by the same rule as contentQuery.
+function readsFile(paymentId, name) {
+    const files = ec.resource.script("component://mr-mantle/service/mantle/record/RecordContent.js")
+    return !files.isTypeFolder(P, "PctCheckImage", name) || !!treasury(paymentScope({paymentId}))
 }
 // A payment the user may read, and what they may do with its files: add them (canChange), replace or remove them
 // (not once the payment is posted: contentLocked) and read check images (canReadCheck).
@@ -1011,9 +1019,9 @@ function paymentDetailRead(p) {
               )
             : []
     scope.gatewayManaged = maskedMethodRows.some(row => row.gatewayManaged)
-    scope.hasGatewayInstruction = Boolean(
-        find("mantle.account.method.PaymentGatewayResponse", {paymentId: p.paymentId}).limit(1).one()
-    )
+    scope.hasGatewayInstruction = ec.resource
+        .script("component://mr-mantle/service/mantle/account/GatewaySends.js")
+        .everSent(p.paymentId)
     scope.hasPriorFinancialHistory = apps.length > 0 || transactions.length > 0
     const visible = visibleApplications(scope, apps),
         capabilities = paymentCapabilities(scope, apps, posted),
@@ -1132,6 +1140,7 @@ function paymentDetailRead(p) {
         })
         const actions = Array.from(gateway.actionList || [])
         out.gatewayActions = lib.policy.pick(gateway, ["paymentGatewayConfigId", "gatewayDescription", "reasonCode"])
+        out.gatewayActions.openOperation = gateway.openOperation || null
         out.gatewayActions.actionList = actions
         out.refundSummary = gateway.refundSummary
         Object.assign(capabilities, {
@@ -1140,6 +1149,7 @@ function paymentDetailRead(p) {
             canGatewayRelease: actions.includes("release"),
             canGatewayRefund: actions.includes("refund"),
             canGatewayLookup: actions.includes("lookup"),
+            canRecordGatewayOutcome: actions.includes("record"),
             canRefund: gateway.canRefund === true,
             canPreviewRefund: gateway.canRefund === true,
             refundUnavailableReason: gateway.refundReasonCode || null
@@ -1187,6 +1197,7 @@ const paymentDetail = paymentDetailRead
     broadRead,
     ledgerRead,
     treasury,
+    readsFile,
     paymentContext,
     paymentQuery,
     paymentScope,

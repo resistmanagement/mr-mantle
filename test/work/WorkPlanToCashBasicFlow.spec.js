@@ -73,7 +73,7 @@ feature("create Vendor", {
         // vendor payment/ar rep
         const vendorRepResult = call("mantle.party.PartyServices.create#Account",
                 { firstName: 'Vendor', lastName: 'TestRep', emailAddress: 'vendor.rep@test.com',
-                    username: 'vendor.rep', newPassword: 'moqui1!!', newPasswordVerify: 'moqui1!!', loginAfterCreate: false })
+                    username: 'vendor.rep', newPassword: 'Lantern-quartz-41!', newPasswordVerify: 'Lantern-quartz-41!', loginAfterCreate: false })
         const repRelResult = call("create#mantle.party.PartyRelationship",
                 { relationshipTypeEnumId: 'PrtRepresentative', fromPartyId: vendorRepResult.partyId,
                     fromRoleTypeId: 'Manager', toPartyId: vendorResult.partyId, toRoleTypeId: 'Vendor',
@@ -149,7 +149,7 @@ feature("create Worker and Rates", {
         // worker
         workerResult = call("mantle.party.PartyServices.create#Account",
                 { firstName: 'Test', lastName: 'Worker', emailAddress: 'worker@test.com',
-                    username: 'worker', newPassword: 'moqui1!!', newPasswordVerify: 'moqui1!!', loginAfterCreate: false })
+                    username: 'worker', newPassword: 'Lantern-quartz-41!', newPasswordVerify: 'Lantern-quartz-41!', loginAfterCreate: false })
         const workerRelResult = call("create#mantle.party.PartyRelationship",
                 { relationshipTypeEnumId: 'PrtAgent', fromPartyId: workerResult.partyId,
                     fromRoleTypeId: 'Worker', toPartyId: vendorResult.partyId, toRoleTypeId: 'Vendor',
@@ -215,7 +215,7 @@ feature("create Client", {
 
         const clientRepResult = call("mantle.party.PartyServices.create#Account",
                 { firstName: 'Client', lastName: 'TestRep', emailAddress: 'client.rep@test.com',
-                    username: 'client.rep', newPassword: 'moqui1!!', newPasswordVerify: 'moqui1!!', loginAfterCreate: false })
+                    username: 'client.rep', newPassword: 'Lantern-quartz-41!', newPasswordVerify: 'Lantern-quartz-41!', loginAfterCreate: false })
         const repRelResult = call("create#mantle.party.PartyRelationship",
                 { relationshipTypeEnumId: 'PrtRepresentative', fromPartyId: clientRepResult.partyId,
                     fromRoleTypeId: 'ClientBilling', toPartyId: clientResult.partyId, toRoleTypeId: 'Customer',
@@ -421,10 +421,10 @@ feature("record TimeEntries and complete Tasks", {
                     hours: 4, fromDate: null, thruDate: null, breakHours: 1,
                     comments: "No charge for this one because we like you" })
 
-        // complete tasks
-        call("mantle.work.TaskServices.update#Task", { workEffortId: 'TEST-001', statusId: 'WeComplete', resolutionEnumId: 'WerCompleted' })
+        // complete tasks, the sub-items before their parent
         call("mantle.work.TaskServices.update#Task", { workEffortId: 'TEST-001A', statusId: 'WeComplete', resolutionEnumId: 'WerCompleted' })
         call("mantle.work.TaskServices.update#Task", { workEffortId: 'TEST-001B', statusId: 'WeComplete', resolutionEnumId: 'WerCompleted' })
+        call("mantle.work.TaskServices.update#Task", { workEffortId: 'TEST-001', statusId: 'WeComplete', resolutionEnumId: 'WerCompleted' })
 
         // NOTE: this has sequenced IDs so is sensitive to run order!
         const dataCheckErrors = check("record TimeEntries and complete Tasks", `<entity-facade-xml>

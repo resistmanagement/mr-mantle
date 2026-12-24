@@ -6,6 +6,7 @@ const guard = ec.resource.script("component://mr-mantle/service/mantle/ledger/Po
 const {find, one, rows, call, denied, has} = lib
 const books = ec.resource.script("component://mr-mantle/service/mantle/account/InvoiceOrganizations.js")
 const balances = ec.resource.script("component://mr-mantle/service/mantle/ledger/InvoiceBalances.js")
+const gatewaySends = () => ec.resource.script("component://mr-mantle/service/mantle/account/GatewaySends.js")
 // a book's approval on the one approval model (AakInvoice, AakPayable) and the invoice's contributors
 const approvals = ec.resource.script("component://mr-mantle/service/mantle/account/InvoiceApprovals.js")
 const I = lib.invoiceEntity
@@ -48,6 +49,73 @@ function legacyEdit(p) {
     if (p.lastUpdatedStamp != null) lib.revision(one(I, {invoiceId: p.invoiceId}), p.lastUpdatedStamp)
     if (!p.closed && (person || !p.personOnly) && livePosting(p.invoiceId))
         denied("INVOICE_POSTED", "Invoice " + p.invoiceId + " is posted; correct it with a linked credit")
+    return {}
+}
+// The status asked of an invoice made from an order part or a shipment (create#EntireOrderPartInvoice,
+// create#SalesShipmentInvoices, create#PurchaseShipmentInvoices). Called by a person: the side's edit permission in the
+// invoice's organization; a sale's invoice is finalized by changeState, with its approval, period and posting checks, and a
+// bill stays a draft for its approver (approve#Payable). A Mantle service's own status is set as given.
+function requestedState(p) {
+    const person = lib.entityLib.personCall()
+    const scope = person ? lib.writeInvoice({invoiceId: p.invoiceId}) : null
+    if (!p.statusId || p.statusId === one(I, {invoiceId: p.invoiceId}).statusId) return {}
+    if (!person) {
+        books.change({invoiceId: p.invoiceId, statusId: p.statusId})
+        return {}
+    }
+    if (!scope.receivable) denied("APPROVAL_REQUIRED", "A bill is made as a draft; a finance approver approves it")
+    if (p.statusId !== "InvoiceFinalized") denied("STATE_ACTION_INVALID", "An invoice is made as a draft or finalized")
+    const {invoiceId} = scope.record
+    changeState({invoiceId, organizationPartyId: scope.organizationPartyId, action: "finalize", sourceVersion: lib.fingerprint(scope.record)})
+    return {}
+}
+
+// adjust#Invoice as a person calls it (Edit Invoice's Adjust, REST): amount and quantity of an adjustment line of an issued
+// invoice or approved bill. The side's edit permission in an organization the user works in; a type of the adjustment group;
+// a named account active in the organization. A reduction clears a balance as a write-off does (SEC-BOS-127): INVOICE_APPROVE,
+// unless with the invoice's earlier reductions it is within the write-off tolerance. An increase of an approved bill changes
+// what its approver approved: where its organization's bills need an approval it is refused, unless the user is an approver
+// of an organization that allows self-approval.
+const lineTotal = row => toDecimal(row.amount ?? 0).multiply(row.quantity ?? 1)
+function adjustment(p) {
+    return checkAdjustment(p, lineTotal(p), p.itemTypeEnumId, p.overrideGlAccountId, p.itemDate)
+}
+// The same for a changed adjustment line (update#InvoiceItemAdjustment, and update#InvoiceItem before it calls that one).
+function adjustmentChange(p) {
+    const line = one("mantle.account.invoice.InvoiceItem", {invoiceId: p.invoiceId, invoiceItemSeqId: p.invoiceItemSeqId})
+    const added = lineTotal({amount: p.amount ?? line.amount, quantity: p.quantity ?? line.quantity}).subtract(lineTotal(line))
+    const changed = field => (p[field] && p[field] !== line[field] ? p[field] : null)
+    return checkAdjustment(p, added, changed("itemTypeEnumId"), changed("overrideGlAccountId"), p.itemDate || line.itemDate)
+}
+function checkAdjustment(p, added, itemTypeEnumId, overrideGlAccountId, itemDate) {
+    if (!lib.entityLib.personCall()) return {}
+    const scope = lib.writeInvoice({invoiceId: p.invoiceId, organizationPartyId: p.organizationPartyId || null})
+    const {record, organizationPartyId} = scope
+    if (
+        itemTypeEnumId &&
+        ![itemTypeEnumId, one("moqui.basic.Enumeration", {enumId: itemTypeEnumId})?.parentEnumId].includes("ItemInvAdjust") &&
+        !one("moqui.basic.EnumGroupMember", {enumGroupEnumId: "EngItemsAdjust", enumId: itemTypeEnumId})
+    )
+        denied("ADJUSTMENT_TYPE_INVALID", "Choose an adjustment type")
+    if (overrideGlAccountId) lib.policy.account(organizationPartyId, overrideGlAccountId, itemDate || record.invoiceDate)
+    if (added.compare(0) < 0) {
+        const earlier = rows("mantle.account.invoice.InvoiceItem", {invoiceId: record.invoiceId, isAdjustment: "Y"})
+            .map(lineTotal)
+            .filter(total => total.compare(0) < 0)
+            .reduce((sum, total) => sum.subtract(total), toDecimal(0))
+        if (
+            !has("INVOICE_APPROVE") &&
+            !lib.writeOffTolerated(organizationPartyId, added.negate(), record.currencyUomId, record.invoiceId, null, earlier)
+        )
+            denied("ADJUSTMENT_APPROVAL_REQUIRED", "A reduction of this invoice is a write-off; ask a user who approves invoices")
+    } else if (added.compare(0) > 0)
+        // an intercompany invoice's total is its buyer's bill too
+        for (const book of books.forInvoice(record.invoiceId)) {
+            if (book.direction !== "payable" || book.statusId !== "InvoiceApproved" || !approvals.approvalRequired(book, added)) continue
+            const own = book.organizationPartyId === organizationPartyId && has("INVOICE_APPROVE")
+            if (!own || lib.policy.preference(organizationPartyId).allowAccountingSelfApproval !== "Y")
+                denied("APPROVAL_REQUIRED", "This bill is approved at its total; enter the added charge as a bill of its own")
+        }
     return {}
 }
 function isPosted(invoiceId) {
@@ -370,6 +438,8 @@ function cancelWithPayments(scope, p) {
     if (record.statusId === "InvoiceCancelled") denied("STATE_TRANSITION_INVALID", "This invoice is already cancelled")
     if (!String(p.changeReason || "").trim()) denied("REASON_REQUIRED", "Give a reason for this invoice change")
     const paymentIds = invoicePaymentIds(record.invoiceId)
+    // one its gateway has not answered is not ended
+    for (const payment of endedPayments(paymentIds)) gatewaySends().requireAnswered(payment)
     const paymentPosted = paymentIds.some(paymentId => find(T, {paymentId, isPosted: "Y"}).count() > 0)
     if (isPosted(record.invoiceId) || paymentPosted) guard.requirePostedEdit("Cancelling a posted invoice with its payments")
     return "InvoiceCancelled"
@@ -377,17 +447,22 @@ function cancelWithPayments(scope, p) {
 // After the invoice is cancelled: each of its payments is cancelled, or voided once authorized or delivered. A payment
 // shared by a seller group (isGroupPayment) stays: the cancel's own rule (cancel#Invoice) has unapplied it from this
 // invoice, and the other sellers' orders and applications still stand on it.
+const endedPayments = paymentIds =>
+    paymentIds
+        .map(paymentId => one("mantle.account.payment.Payment", {paymentId}))
+        .filter(
+            payment =>
+                payment &&
+                !["PmntCancelled", "PmntVoid", "PmntDeclined"].includes(payment.statusId) &&
+                payment.isGroupPayment !== "Y"
+        )
 function endPayments(invoiceId, reason) {
-    for (const paymentId of invoicePaymentIds(invoiceId)) {
-        const payment = one("mantle.account.payment.Payment", {paymentId})
-        if (!payment || ["PmntCancelled", "PmntVoid", "PmntDeclined"].includes(payment.statusId)) continue
-        if (payment.isGroupPayment === "Y") continue
+    for (const {paymentId, statusId} of endedPayments(invoicePaymentIds(invoiceId)))
         call("update#mantle.account.payment.Payment", {
             paymentId,
-            statusId: ["PmntProposed", "PmntPromised"].includes(payment.statusId) ? "PmntCancelled" : "PmntVoid",
+            statusId: ["PmntProposed", "PmntPromised"].includes(statusId) ? "PmntCancelled" : "PmntVoid",
             statusId_changeReason: reason
         })
-    }
 }
 // A cancelled invoice back to its draft status (the InvoiceSpecial flow's Uncancel): a customer invoice to In Process, a
 // bill to Received, with a reason.
@@ -573,7 +648,7 @@ function cancelPaymentWithInvoices(p) {
     // gateway's instruction, a reconciled one
     if (record.refundForPaymentId || record.paymentTypeEnumId !== "PtInvoicePayment" || payment.tradeExcluded)
         denied("PAYMENT_SLICE_UNAVAILABLE", "This payment uses a later lifecycle workflow")
-    if (find("mantle.account.method.PaymentGatewayResponse", {paymentId: record.paymentId}).count() > 0)
+    if (gatewaySends().everSent(record.paymentId))
         denied("GATEWAY_PAYMENT_MANAGED", "Existing provider instructions require the gateway workflow")
     if (ec.resource.script("component://mr-mantle/service/mantle/account/PaymentOrganizations.js").hasMatch(record.paymentId))
         denied("PAYMENT_RECONCILED", "A reconciled payment needs a reconciliation correction first")
@@ -1004,6 +1079,9 @@ function batch(p) {
 const operations = {
     scope,
     legacyEdit,
+    requestedState,
+    adjustment,
+    adjustmentChange,
     // whether an invoice is a draft with no posting that stands (get#InvoiceBasicInfo's invoiceEditable)
     editable: p => draftStatuses.includes(p.statusId) && !livePosting(p.invoiceId),
     organization,
