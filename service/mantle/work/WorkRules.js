@@ -322,13 +322,26 @@ function otherWorkMoves(row, toStatusId) {
         )
     )
 }
+// Whether a task is another application's, by its own flow, whose statuses are of a type of its own (StatusFlow.statusTypeId), and stays
+// so: the moves of such a flow are that application's to rule, as the statuses are none a work item has. Not when the write gives
+// it another flow, or a status of another type.
+function isOthersFlow(original, row) {
+    const typeId = original.statusFlowId && find("moqui.basic.StatusFlow", {statusFlowId: original.statusFlowId}).useCache(true).one()?.statusTypeId
+    return (
+        !!typeId &&
+        typeId !== "WorkEffort" &&
+        !isWorkFlow(original.statusFlowId) &&
+        row.statusFlowId === original.statusFlowId &&
+        [original.statusId, row.statusId].every(statusId => blank(statusId) || statusItem(statusId)?.statusTypeId === typeId)
+    )
+}
 // Refuses a write that the rules do not allow: a status, or a type, project or flow that gives the item another flow. original is the
 // row as it was, and row what it will be.
 function guard(original, row) {
     if (!ec.user.userId) return
     const {workEffortId, statusId} = row
     const moved = changes(original, statusId) && !isAsked(workEffortId, statusId)
-    const isTask = original.workEffortTypeEnumId === "WetTask"
+    const isTask = original.workEffortTypeEnumId === "WetTask" && !isOthersFlow(original, row)
     if (isTask) {
         const why = refusal(original, {...withFlow(original, row), statusId: moved ? statusId : null})
         if (why) denied("STATUS_FLOW", why)

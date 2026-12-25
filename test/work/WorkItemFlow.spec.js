@@ -404,3 +404,26 @@ feature("the statuses that a kept move leads to are no first ones, nor offered t
         flow == "PF_GATE"
     },
 })
+
+feature("a task of another application's flow, whose statuses are of a type of its own, moves as that application says, and is no way round the flow of a work item", {
+    allowMessageErrors: true,
+    when() {
+        const make = (entity, values) => ec.entity.makeValue(entity).setAll(values).createOrUpdate()
+        make("moqui.basic.StatusType", { statusTypeId: "PfOther", description: "Another application's" })
+        for (const [statusId, sequenceNum] of [["PfoNew", 1], ["PfoDone", 2]]) make("moqui.basic.StatusItem", { statusId, statusTypeId: "PfOther", sequenceNum, description: statusId })
+        make("moqui.basic.StatusFlow", { statusFlowId: "PfOther", statusTypeId: "PfOther", description: "Another application's" })
+        make("moqui.basic.StatusFlowTransition", { statusFlowId: "PfOther", statusId: "PfoNew", toStatusId: "PfoDone", transitionName: "Done" })
+        const write = (workEffortId, values) => errorOf(() => call("update#" + WORK, Object.assign({ workEffortId }, values)))
+        const plain = item("PFD", "WeInPlanning")
+        make(WORK, { workEffortId: "PF_OTHER", workEffortTypeEnumId: "WetTask", workEffortName: "Other", statusFlowId: "PfOther", statusId: "PfoNew" })
+        return {
+            moved: write("PF_OTHER", { statusId: "PfoDone" }), now: statusOf("PF_OTHER"),
+            toWork: write("PF_OTHER", { statusId: "WeComplete" }),
+            round: write(plain, { statusFlowId: "PfOther", statusId: "WeComplete" }), plain: statusOf(plain)
+        }
+    },
+    then({ moved, now, toWork, round, plain }) {
+        moved === null && now === "PfoDone"
+        toWork !== null && round !== null && plain === "WeInPlanning"
+    },
+})
