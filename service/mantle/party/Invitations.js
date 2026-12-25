@@ -408,6 +408,9 @@ function inviteUser(p) {
     if (proposed.refusal) return proposed.refusal
     const {emailAddress, partyId, organizationPartyId, relationshipTypeEnumId, ids} = proposed
     const {acceptRouteName, emailTemplateId} = invitationDelivery(p)
+    // access given later, when it is accepted: whoever gives it confirms who they are now, as at any grant (mr-moqui
+    // docs/security/Recent-Auth.md); accepting it asks nobody
+    UserSecurityChecks.assertRecentAuth()
     const value = ec.entity.makeValue(INVITATION)
     value.setSequencedIdPrimary()
     value.setFields(
@@ -1079,7 +1082,8 @@ function acceptInvitation(p) {
             const create = () => {
                 const value = ec.entity.makeValue(MEMBER)
                 value.setFields({...principal, fromDate: iso(now), thruDate: iso(period.thruDate)}, true, null, null)
-                value.create()
+                // who invited confirmed who they are then (inviteUser); the person accepting gives nothing
+                UserSecurityChecks.recentAuthAnswered(() => value.create())
             }
             if (grantsSealed(groupId)) {
                 // A fresh context keeps the invitee's session intact. Only the stored proposal's
@@ -1101,8 +1105,7 @@ function acceptInvitation(p) {
     let factorId = null
     if (needsFactor)
         factorId = callService("org.moqui.impl.UserServices.create#UserAuthcFactorTotp", {
-            userId: account.userId,
-            needsValidation: "Y"
+            userId: account.userId
         }).factorId
     ec.context.putAll({statusId_changeReason: created ? "Accepted with a new account" : "Accepted by " + account.username})
     // The invitation is the inviting organization's, which the entity filters of who accepts it do not reach: the token and
