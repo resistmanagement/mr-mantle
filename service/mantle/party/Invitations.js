@@ -580,7 +580,7 @@ function inviteUser(p) {
             (sent.mailSent ? " by mail" : sent.linkPending ? ", the link to be shown" : ", mail failed")
     )
     const account = partyId ? one(ACCOUNT, {partyId}) : accountOfAddress(emailAddress)
-    if (account) ec.resource.script("component://mr-mantle/service/mantle/party/CustomerAccounts.js").tellStillOutside([account.userId])
+    if (account && !atAcceptance(p, partyId)) ec.resource.script("component://mr-mantle/service/mantle/party/CustomerAccounts.js").tellStillOutside([account.userId])
     return Object.assign({applied: true, reasonCode: null, reason: null, invitationId, state: "pending"}, sent)
 }
 // An app's own acceptance page and email for the invitation (invite#User's acceptRouteName and emailTemplateId): a route name
