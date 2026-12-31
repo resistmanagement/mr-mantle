@@ -104,8 +104,9 @@ function maintenanceWork() {
     const tests = []
     if (user.organizationPartyIds != null) tests.push({organizationPartyId: user.organizationPartyIds})
     if (!caps.view) {
-        const assigned = assignedWork(user.partyId)
-        tests.push(any({workEffortId: assigned}, {rootWorkEffortId: assigned}))
+        // a technician's: what is assigned to them, and what has no technician and is theirs to take
+        const own = assignedWork(user.partyId).concat(ec.resource.script(base + "work/MaintenanceAccess.js").freeWork(user))
+        tests.push(any({workEffortId: own}, {rootWorkEffortId: own}))
     }
     return tests.length ? any({workEffortId: null}, all(...tests)) : {}
 }
@@ -149,13 +150,16 @@ function booking(kind) {
     return any({[field]: null}, {[field]: Array.from(new Set(allowed))})
 }
 
+const visibleProjects = () =>
+    ec.service.sync().name("mantle.work.ProjectServices.get#VisibleProjectInfo").parameters({forFilter: true}).disableAuthz().call()
+
 // Project roles can cross organizations. Keep the project rule and the extra restrictions of individual tasks
 // together, so an ordinary project member cannot see a restricted task merely by seeing its parent.
 function projects() {
-    const info = ec.service.sync().name("mantle.work.ProjectServices.get#VisibleProjectInfo").disableAuthz().call()
+    const info = visibleProjects()
     if (!info || !ec.user.userId || info.isClient) return {workEffortId: []}
-    const hidden = Array.from(info.hiddenItemIds || [])
-    if (info.allProjects) return hidden.length ? except("workEffortId", hidden) : {}
+    const work = ec.resource.script(base + "work/WorkScope.js")
+    if (info.allProjects) return work.withoutHidden({})
     const visible = Array.from(info.visibleProjectIds || [])
     const organizations = Array.from(info.orgIds || [])
     const cf = ec.entity.conditionFactory
@@ -172,7 +176,7 @@ function projects() {
         cf.makeCondition("organizationPartyId", "in", organizations)) : involved)
     const rows = [
         {workEffortId: visible},
-        all({rootWorkEffortId: visible}, ec.resource.script(base + "work/WorkScope.js").itemsMap(info)),
+        all({rootWorkEffortId: visible}, work.itemsMap(info)),
         {workEffortId: ids(standalone, "workEffortId")}
     ]
     if (ec.user.hasPermission("PROJECT_MANAGE")) {
@@ -180,8 +184,7 @@ function projects() {
             .condition({workEffortTypeEnumId: "WetProject", isTemplate: "Y"}).condition(inScope), "workEffortId")
         rows.push({workEffortId: templates})
     }
-    const allowed = hidden.length ? all(any(...rows), except("workEffortId", hidden)) : any(...rows)
-    return any({workEffortId: null}, allowed)
+    return any({workEffortId: null}, work.withoutHidden(any(...rows)))
 }
 
 // What project staff may create, for the write map of projects(): new work is in none of its lists yet. As WorkAccess.js
@@ -189,7 +192,7 @@ function projects() {
 // task; and for one who manages projects, an item of any project they see, and a project or a task of no project of an
 // organization of theirs, but no maintenance work or production run, as in projects().
 function projectsNew() {
-    const info = ec.service.sync().name("mantle.work.ProjectServices.get#VisibleProjectInfo").disableAuthz().call()
+    const info = visibleProjects()
     const me = ec.user.userAccount?.partyId
     if (!info || !me || info.isClient) return {workEffortId: []}
     const organizations = {organizationPartyId: Array.from(info.orgIds || [])}

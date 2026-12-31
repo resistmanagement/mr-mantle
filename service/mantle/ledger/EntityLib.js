@@ -2,6 +2,7 @@
 // filters. Existing reads without authorization require an independent permission and organization check.
 const access = ec.resource.script("component://mr-mantle/service/mantle/product/ProductAccess.js")
 const zones = ec.resource.script("component://mr-mantle/service/mantle/party/TimeZones.js")
+const webAddress = () => ec.resource.script("component://mr-mantle/service/mantle/other/WebAddress.js")
 const {
     checkedFind,
     checkedOne,
@@ -70,6 +71,20 @@ function lockRevision(entity, key, expected, label, revisionOf = stampRevision) 
 // Check the caller's right to the row first.
 const asRead = (entity, key, stamp, label) =>
     stamp == null || String(stamp).trim() === "" ? null : lockRevision(entity, key, String(ms(stamp)), label)
+// A person's decision of a record is of what they read, so it names the revision that the page or the notice showed: with none it
+// is REVISION_REQUIRED, with another than the record has now (locked, in the decision's transaction) REVISION_CHANGED.
+// changedText names the record ("This week changed since it was read; open it again"). Check the caller's right to it first.
+function requireRevision(changedText, read, revision) {
+    requireRevisionNamed(read)
+    if (String(read).trim() !== revision) denied("REVISION_CHANGED", ec.l10n.localize(changedText))
+}
+// With none nothing is said of a change: nobody knows what was read, as in a notice from before the notices named the revision.
+function requireRevisionNamed(read) {
+    if (!String(read ?? "").trim()) denied("REVISION_REQUIRED", ec.l10n.localize("Open it to decide"))
+}
+// Whether a caller sent a parameter, empty or not: a change keeps the field of one left out and clears that of one sent empty. The
+// context a service hands on answers null for a name nothing set, so `p[field] !== undefined` alone takes each as sent.
+const given = (p, field) => Object.keys(p).includes(field) && p[field] !== undefined
 // The parameters of a save that replaces or changes a row, those the caller did not send taken from the row: a setting a form
 // does not show stays as it is, and only one sent empty is cleared. A create (no row) takes them as they are.
 function keepUnsent(p, row, fields) {
@@ -144,17 +159,34 @@ function denied(reason, message) {
     error.moquiRefusal = true
     throw error
 }
+// An organization, locked as its books change: a posting and each finance operation of it wait for each other. Not where the work is a
+// trial, in a transaction of its own, for a caller whose suspended transaction has it locked (withCallersLocks): that lock holds off
+// the others for the trial too, which would wait for its own caller.
+const CALLERS_LOCKS = "OrganizationsLockedByCaller"
+const lockedByCaller = partyId => String(ec.context.sharedMap[CALLERS_LOCKS] || "").split(" ").includes(partyId)
+const lockOrganization = partyId =>
+    lockedByCaller(partyId) ? null : find("mantle.party.Party", {partyId}).forNoKeyUpdate(true).one()
+function withCallersLocks(partyIds, action) {
+    const context = ec.context.sharedMap,
+        before = context[CALLERS_LOCKS]
+    context[CALLERS_LOCKS] = Array.from(partyIds).join(" ")
+    try {
+        return action()
+    } finally {
+        context[CALLERS_LOCKS] = before
+    }
+}
 // What the work answers. When the database ends its transaction for another one at the same moment (a deadlock or a serialization
-// failure, in the words of the entity layer's is_transaction_conflict), nothing of it is kept and the caller is told to try again,
-// never in the database's words.
+// failure, in the words of the entity layer's is_transaction_conflict), nothing of it is kept and the caller is told to try again
+// (message, localized: what was not done), never in the database's words.
 const conflictText = /deadlock detected|could not serialize access|Deadlock found when trying to get lock/
-function refuseConflict(work) {
+function refuseConflict(work, message = "Another change was saved at the same moment; reload the page and try again") {
     try {
         return work()
     } catch (error) {
         if (!conflictText.test(String(error?.message))) throw error
         ec.message.clearErrors()
-        return denied("REVISION_CHANGED", "Another change was saved at the same moment; reload the page and try again")
+        return denied("REVISION_CHANGED", message)
     }
 }
 // An amount rounded to its currency, as a decimal.
@@ -278,6 +310,8 @@ function internalOrganizationOf(record) {
 // has the row): it is shown as not readable, never by the placeholder's own characters.
 const isPlaceholder = value => String(value ?? "").startsWith("_DECRYPT_FAILED_")
 const notReadable = () => ec.l10n.localize("not readable")
+// The same of a value that is shown whole
+const readableText = value => (isPlaceholder(value) ? notReadable() : value)
 const isShort = text => text.length < 8
 function masked(value) {
     if (isPlaceholder(value)) return "•••• " + notReadable()
@@ -289,26 +323,26 @@ function maskedCard(value) {
     const text = String(value ?? "")
     return isShort(text) ? "*".repeat(text.length) : "*".repeat(text.length - 4) + text.slice(-4)
 }
-// Whether the user reads the owner's card, bank account and financial account numbers whole: the owner's own user, or a
-// holder of PAYMENT_NUMBER_VIEW. With no user, as in a job, nobody does.
+// Whether the user may ask for an owner's whole card, bank account and financial account number: the owner's own user, or a
+// holder of PAYMENT_NUMBER_VIEW. With no user, as in a job, nobody does. Every read answers the number masked, to them too:
+// the whole one comes only from a service of its own, which asks for a recent sign-in and by whose name the framework's
+// SecretAccessLog says who saw which record's number (ASVS 14.2.6): PaymentMethodServices.get#PaymentMethodNumber and
+// FinancialAccountServices.get#FinancialAccountNumber.
 function readsNumbers(ownerPartyId) {
     const partyId = ec.user.userAccount?.partyId
     return (!!partyId && partyId === ownerPartyId) || ec.user.hasPermission("PAYMENT_NUMBER_VIEW")
 }
-// What a page or a print shows as a financial account's number: its code, whole to a holder of PAYMENT_NUMBER_VIEW and to the
-// own user of the owner it was made for, masked to anyone else, an owner it was given to later (ownerChangedDate) among them;
-// null when the account has none. The account is its whole record, or its id where only an answer without the code is at hand
-// (withoutAccountCode).
+// The same of a financial account: its owner's own user is the one it was made for, not one it was given to later
+// (ownerChangedDate).
+const readsAccountCode = account => readsNumbers(account.ownerChangedDate ? null : account.ownerPartyId)
+// What a page or a print shows as a financial account's number: its code, masked, whoever asks; null when the account has none.
+// The account is its whole record, or its id where only an answer without the code is at hand (withoutAccountCode).
 const accountOf = account =>
     typeof account === "string" ? one("mantle.account.financial.FinancialAccount", {finAccountId: account}) : account
 function accountCodeText(account) {
     const row = accountOf(account)
-    if (!row?.finAccountCode) return null
-    const whole = !isPlaceholder(row.finAccountCode) && readsNumbers(row.ownerChangedDate ? null : row.ownerPartyId)
-    return whole ? row.finAccountCode : masked(row.finAccountCode)
+    return row?.finAccountCode ? masked(row.finAccountCode) : null
 }
-// The same for what leaves with others, as a check's stub does: masked, whoever prints it.
-const accountCodeMasked = account => (accountOf(account)?.finAccountCode ? masked(accountOf(account).finAccountCode) : null)
 // A financial account's record as a service answers it: without its code and PIN.
 const withoutAccountCode = account =>
     account
@@ -350,7 +384,7 @@ function partyVisible(partyId) {
     const row = partyId ? one("mantle.party.Party", {partyId}) : null
     return !!row && !privateToOther(row)
 }
-const {personName, displayName} = ec.resource.script("component://mr-mantle/service/mantle/party/PartyNames.js")
+const {personName, displayName, nameCondition} = ec.resource.script("component://mr-mantle/service/mantle/party/PartyNames.js")
 // Names of the parties the user may see, by party ID, read in one query; a party another user keeps private is left out.
 function partyNames(ids) {
     const unique = [...new Set(ids.filter(Boolean))]
@@ -578,8 +612,8 @@ function claimBatch(operationType, callerKey, scopeKey, request) {
 // A batch's handle as a path segment (a stored file's location): the receipt key without its namespace.
 const batchPath = operationKey => String(operationKey).replace(/^@scoped:/, "")
 // A link a customer's page writes to an href (a tracking link, an event's join link): an https address with no quote, space
-// or angle bracket, else null (SEC-PSF-84).
-const httpsUrl = value => (/^https:\/\/[^\s"'<>]+$/i.test(String(value || "")) ? String(value) : null)
+// or angle bracket and no user name, else null (SEC-PSF-84).
+const httpsUrl = value => (!String(value || "").includes("'") && webAddress().addressOf(value) ? String(value) : null)
 // Whether a state or province a customer entered for an address goes with its country: one of the country's own (its GAT_REGIONS
 // rows). A country with none on file takes any that is not another country's; a US territory entered as the country (PRI) takes
 // its own US state (USA_PR, the same two-letter code). Leave it out for an address without a state.
@@ -614,7 +648,10 @@ function previous(op) {
     rowInEffect,
     endRow,
     lockRevision,
+    requireRevision,
+    requireRevisionNamed,
     asRead,
+    given,
     keepUnsent,
     pick,
     selectedOption,
@@ -626,6 +663,9 @@ function previous(op) {
     ruleBeneath,
     inLogin,
     denied,
+    lockOrganization,
+    lockedByCaller,
+    withCallersLocks,
     refuseConflict,
     reasonCode,
     check,
@@ -648,15 +688,19 @@ function previous(op) {
     addDays,
     daysAgo,
     internalOrganizationOf,
+    isPlaceholder,
+    notReadable,
+    readableText,
     masked,
     maskedCard,
     readsNumbers,
+    readsAccountCode,
     accountCodeText,
-    accountCodeMasked,
     withoutAccountCode,
     lastFour,
     display,
     personName,
+    nameCondition,
     partyNames,
     partyName,
     partyVisible,

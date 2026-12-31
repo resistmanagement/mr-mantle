@@ -8,15 +8,14 @@ const E = "mantle.facility.",
 const periods = ec.resource.script("component://mr-mantle/service/mantle/PolicyPeriods.js")
 const lib = ec.resource.script("component://mr-mantle/service/mantle/ledger/EntityLib.js")
 const {denied, access} = lib
-const {find, one, rows} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
-const call = (n, p = {}) => {
-    const out = ec.service.sync().name(n).parameters(p).disableAuthz().call() || {}
-    if (ec.message.hasError()) throw new Error(ec.message.getErrorsString())
-    return out
-}
-const map = r => (r?.getMap ? r.getMap() : Object.assign({}, r || {})),
-    ms = v => (v == null || v === "" ? null : Number.isFinite(Number(String(v))) ? Number(String(v)) : Date.parse(String(v))),
-    iso = v => new Date(ms(v)).toISOString()
+const {
+    find,
+    one,
+    rows,
+    uncheckedCall: call,
+    map,
+    toMillis: ms
+} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const flags = ["lotRequired", "serialRequired", "expiryBlock", "inspectionRequired"],
     days = ["shelfLifeDays", "nearExpiryDays", "minimumRemainingShelfLifeDays"],
     trackingFields = [...flags, ...days, "serialPattern", "lotPattern"]
@@ -95,9 +94,8 @@ const pick = (p, fields) =>
     Object.fromEntries(fields.filter(k => Object.keys(p).includes(k)).map(k => [k, p[k] === "" ? null : p[k]]))
 // The organizations are FacilityScope.js's, as for every facility and stock guard.
 const facilityScope = ec.resource.script("component://mr-mantle/service/mantle/facility/FacilityScope.js")
-function guard(p, write = false) {
-    const s = facilityScope.scope(),
-        blocked = !s.systemAdmin && ec.user.hasPermission("PROJECT_CLIENT")
+function guard(p, write = false, s = facilityScope.scope()) {
+    const blocked = !s.systemAdmin && ec.user.hasPermission("PROJECT_CLIENT")
     if (!ec.user.userId || blocked) throw new Error("Warehouse policy is not available")
     const canPlan = s.systemAdmin || ec.user.hasPermission("STOCK_POLICY_PLAN") || ec.user.hasPermission("STOCK_POLICY_MANAGE")
     if (write && !canPlan) throw new Error("Warehouse stock-planner or manager authority is required")
@@ -124,11 +122,7 @@ function guard(p, write = false) {
     if (store && store.organizationPartyId !== organizationPartyId)
         throw new Error("Store is not in the available warehouse organization")
     const product = p.productId && p.productId !== "_NA_" ? one(P + "Product", {productId: p.productId}) : null
-    if (
-        p.productId &&
-        p.productId !== "_NA_" &&
-        (!product || (product.ownerPartyId !== "_NA_" && !facilityScope.owns(s, product.ownerPartyId)))
-    )
+    if (p.productId && p.productId !== "_NA_" && !facilityScope.ownsProduct(s, product))
         throw new Error("Product is not available")
     if (write && product && !["PtAsset", "PtDigitalAsset", "PtAssetUse", "PtPickAssembly"].includes(product.productTypeEnumId))
         throw new Error("This product does not carry stock")
@@ -255,8 +249,9 @@ function warningsOf(operationPolicy, g) {
         warnings.push({code: "NO_STAGING_LOCATION", field: "stagingLocationSeqId"})
     return warnings
 }
-function resolve(p) {
-    const g = guard(p),
+// userScope: the organizations of an entry point that asks another area's than Warehouse (StockPosting.js stockScope)
+function resolve(p, userScope) {
+    const g = guard(p, false, userScope),
         at = effectiveAt(p),
         type = families[p.policyType] ? p.policyType : "tracking"
     const all = rows(W, {organizationPartyId: g.organizationPartyId}),
@@ -609,12 +604,12 @@ function facilityValues(p, lock) {
         const snoozeChanged =
             Object.keys(changes).includes("snoozeThruDate") &&
             data.snoozeThruDate != null &&
-            ms(data.snoozeThruDate) !== ms(old?.snoozeThruDate)
+            (ms(data.snoozeThruDate) == null || ms(data.snoozeThruDate) !== ms(old?.snoozeThruDate))
         if (data.snoozeThruDate == null || data.snoozeThruDate === "") {
             data.snoozeThruDate = null
             data.snoozeReason = null
         } else if (snoozeChanged) {
-            if (!Number.isFinite(ms(data.snoozeThruDate)) || ms(data.snoozeThruDate) <= ms(ec.user.nowTimestamp))
+            if (ms(data.snoozeThruDate) == null || ms(data.snoozeThruDate) <= ms(ec.user.nowTimestamp))
                 denied("SNOOZE_INVALID", "A snooze ends after now")
             if (!String(data.snoozeReason || "").trim())
                 denied("SNOOZE_REASON_REQUIRED", "Give the reason for snoozing the reorder rule")
@@ -640,4 +635,4 @@ function execute(op, p) {
     if (!operations[op]) throw new Error("Unknown warehouse policy operation " + op)
     return operations[op](p)
 }
-;({execute})
+;({execute, resolveIn: (userScope, p) => resolve(p, userScope)})

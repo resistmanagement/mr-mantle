@@ -206,8 +206,10 @@
             "requireMergeRequest",
             "requiredApprovals",
             "dismissStaleApprovals",
+            "excludePusherApprovals",
             "requiredStatusContexts",
             "allowedMergeMethods",
+            "protectedPaths",
             "operationId"
         ]
     },

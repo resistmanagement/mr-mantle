@@ -4,6 +4,288 @@ The table check adds new tables and columns on start, but never changes a primar
 `docs/Run-Deploy.md`, Upgrading). A Mantle entity whose key changed needs its table rebuilt once on a database made
 before the change. A new database needs nothing.
 
+## The invoice line of a payroll payee has no identification number (December 2026)
+
+The line that payroll writes on the invoice of a garnishment or other payee (`PayrollServices.process#TimePeriodPay`) names the
+employee and the payee's own reference, and no longer their identification number: give the case or account number that the payee
+knows them by as the adjustment's `payeeReference`. The party setting `PayrollEmployeePartyIdType`, which chose the number, is gone.
+Lines already written keep their text. A `PayrollPayeeInvoiceItemDescription` of your own must not use `partySsn`, which is no longer
+there.
+
+A person who calls the payroll services of a pay period (`PayrollServices`, the approval of its invoices and its payments included) or
+the year's wage and tax services (`PayrollDocumentServices`) works for the period's employer in People: they need a People read
+permission, such as `PEOPLE_DIRECTORY_VIEW`, beside `PAYROLL_VIEW`, and `PAYROLL_EDIT` too for what changes the pay or its payments. With
+`PAYROLL_VIEW` alone the period is not available to them.
+
+## The message of a bank file has no foreign key to it (December 2026)
+
+A `SystemMessage` that carries a bank file is queued in a transaction of its own while the sender holds the `PaymentMethodFile`, so
+its relationship to the file is `one-nofk`. The table check never drops a key. A MySQL or MariaDB database made before the change still
+has it, and sending a file there waits until the lock times out: drop it once, by hand. Find its name:
+
+```sql
+SELECT constraint_name FROM information_schema.key_column_usage
+ WHERE table_schema = database() AND lower(table_name) = 'system_message'
+   AND lower(referenced_table_name) = 'payment_method_file';
+```
+
+Then drop it, with the name found:
+
+```sql
+ALTER TABLE system_message DROP FOREIGN KEY <name>;
+```
+
+On PostgreSQL the key does no harm and may stay. A new database needs nothing.
+
+## The task and event documents carry their organization and calendars: reindex them (December 2026)
+
+The `MantleTask` and `MantleEvent` data documents (`data/15-seed-initial/InventoryAndWorkDocuments.xml`) have a new field,
+`organizationPartyId`, and `MantleEvent` also the calendars that an event is in, by which a search in HOME finds the tasks and events
+of a household. The changed shape makes the first start after the upgrade drop and recreate the stores of these two documents empty,
+on the default Postgres search as on OpenSearch (`search store shape changed` or `search index shape changed ... must be
+reindexed` in the log), and until they are indexed again no search finds a task or an event, at work either. After the first start, index both
+once, as an administrator from Tools › Data › Documents › Index (feed `MantleSearch`), or by
+`org.moqui.search.SearchServices.index#DataFeedDocuments` with `dataFeedId` `MantleSearch` and each `dataDocumentId`. A new database needs nothing.
+
+## Depreciation years, and the last month of an asset (December 2026)
+
+Some fixed assets post other amounts from the next month on. Months already posted stay as they are. A depreciation year now
+runs between the anniversaries of the asset's expected end of life and is counted in months: twelve for each year, on whatever day of
+the month a run is dated. These change:
+
+- **The double declining balance**, for a life that ends in January or on one of the first two or the last few days of a month: the
+  year's rate never went down, so each month posted the first year's amount and the asset was at its residual value long before its
+  end. Each year now takes its own amount.
+- **The sum of the years' digits**, for a life that ends on the first of a month (or on the second, in some years): the last month of
+  each year took the next year's smaller amount, and the last month of all nothing. Each now takes its own year's.
+- **The sum of the years' digits after the end of life**: nothing is posted any more. An asset with a rest got negative months from a
+  year after its end on. Straight line and double declining still go on after the end of life, but only while the asset's
+  `yearBeginDepreciation` is below its cost less its residual value.
+- **Months posted on another day than the month's last**, for a life that ends on a later day of the month than the runs are dated: a
+  year could move a month late, or once more in the month acquired. A run of all assets
+  (`calculateAndPost#AllFixedAssetDepreciations`) is dated the day before the month's last for an organization behind UTC. The year now
+  moves with its own last month.
+- **The last month in dollars, euros and other currencies of two decimals** takes the few cents that the rounding of the months before
+  left, as in the other currencies.
+
+**An asset in service whose year never moved** is put right by itself: when it has posted months of an earlier depreciation year
+whose last month is not marked as one (`AssetDepreciation.isLastYearPeriod`), the year begins with what was posted before it, and the
+next month posted stores that as `Asset.yearBeginDepreciation`. By the double declining balance its months become smaller. What it posted
+too much before is not taken back, so it may still end early. An asset without posted months of an earlier year keeps the
+`yearBeginDepreciation` it was given: check it for assets that were imported. A year whose last month was not posted moves when that
+month is.
+
+**A depreciation run calculated before the upgrade** and not yet posted may have other amounts: calculate it again.
+
+**What a person does:**
+
+- *A rest that earlier months left* by the sum of the years' digits (the amounts missing in the years' last months) is not posted by
+  itself. Disposing of the asset takes it into the gain or loss, and no longer waits for months that post nothing. If the asset stays in
+  use, set its depreciation type to straight line at its end of life: the months after take this rest. A rest of a few cents stays until
+  the disposal.
+- *A rest from months never posted*, by any method, is mostly not posted after the last month: the years moved by their whole amounts, so
+  `yearBeginDepreciation` is the whole cost less the residual value and straight line has nothing to take either. The same is so for an
+  asset whose year moved in the month it was acquired, which stops a year early. Dispose of the asset, or correct it after its end of
+  life: have an administrator set `yearBeginDepreciation` to the asset's `depreciation`, and the type to straight line
+  (`update#Asset`). The months after take the rest in about a year.
+- *A negative month already posted* lowered the asset's accumulated depreciation, so the asset has more left than it should. Look for
+  rows of `AssetDepreciation` with a `monthlyDepreciation` below zero. A disposal takes that into the gain or loss too. To correct an asset that
+  stays, reverse the transaction of each such row (`post#ReverseAcctgTrans`), then have an administrator add what these rows took off
+  back to the asset's `depreciation` and set `yearBeginDepreciation` to the same amount (`update#Asset`).
+
+## Shipping quotes include the store's label markup (December 2026)
+
+A store that marks up its orders' shipping (`ProductStore.markupOrderShipLabels`) quoted some delivery options without the markup and then
+charged them with it: those of a gateway asked for one method at a time, such as the local rates. The quote is now what the order is
+charged, so customers of such a store see higher delivery prices at the checkout. The charges are the same as before. A caller of
+`get#OrderShippingRatesBulk` or `get#StoreShippingOptions` that added the markup to these quotes itself stops doing so.
+
+## BAI2 bank files in currencies without two decimals (December 2026)
+
+An amount in a BAI2 file has no decimal point, and the currency of the account's record says how many of its digits are
+decimals. Every amount was read as cents. In a bank account in yen or another currency without decimals the lines, balances and control
+totals came out a hundredth of what they are (5,000 yen as 50.00), and in Kuwaiti dinars or another of three decimals ten times as much
+(5.000 as 50.00). They are read by the currency now. A file whose currency is not the bank account's is refused, as an OFX file is
+(`STATEMENT_FILE_INVALID`): if your bank's files are refused so, set the bank account's currency right. The upgrade corrects nothing that is stored:
+
+- **The lines imported before** keep their wrong amounts. They keep their keys too (`fitId`, which begins with `B2`), so importing the file again
+  adds no line and corrects none. Correct them before the first import on the new version, when every line of such an account
+  (`mantle.account.method.PaymentMethodTrans`) whose `fitId` begins with `B2` is an old one. The right amount is the stored one times 100 without
+  decimals and divided by 10 with three: set it once with `update#PaymentMethodTrans` (`transAmount`), and note which lines you have
+  corrected. It refuses a line that a finished statement cleared: that one stays, so look through what it was agreed with.
+- **Lines imported since the upgrade** have the same kind of key and the right amount already: leave them as they are. After such an import, a line with a
+  `statementImportId` is an old one if that `StatementImport` has a `createdDate` before the upgrade. One without (from
+  `import#BaiVersion2`) is old if its `lastUpdatedStamp` is before the upgrade; a later stamp may also be of an old line that was reconciled or
+  corrected since, so compare its amount with the bank's file.
+- **What was made from such a line**, a fee, interest or a receipt recorded from it, has the wrong amount as well and is corrected as any
+  payment is.
+- **The balances** of the account (`PaymentMethod.ledgerBalance` and `availableBalance`) are right again with the next newer file.
+- **A file reviewed and not yet imported** keeps the amounts of its review: review it again instead of importing it.
+
+## Depreciation, markups and tax in currencies without two decimals (December 2026)
+
+In dollars, euros and other currencies of two decimals only a shipping charge marked up from an amount of more than two changes: the whole
+charge is rounded now, no longer the percentage alone. (Their depreciation changes too, by the section on depreciation years above.)
+
+**Depreciation.** A month's depreciation of a fixed asset has the digits of its cost's currency: whole yen, three decimals in dinars. The
+months posted before stay as they are. The last month of an asset's life also takes what the rounding of its months left, in every
+currency, so the asset ends at its residual value; that month may have a fraction of a yen from the months posted with decimals. A
+larger rest, from months that were never posted, is not taken, and an asset whose last month is already posted keeps what it had left.
+
+**Shipping markups.** A store's markup of a shipping charge has the digits of the charge's currency. Orders and labels from before keep what
+they have. A caller of `get#ShipLabelMarkup` with a `baseAmount` passes its `currencyUomId`; without one `markedUpAmount` has two decimals.
+
+**Tax, garnishments and claims.** The tax base of a line of an order without a store and a garnishment's limit have their currency's digits,
+and an expense claim's approval request names its total with them. Orders taxed, pay runs and requests from before keep what they have.
+
+## The Due filter of open items (December 2026)
+
+The **Due** filter of the settlement workbench (`find#OpenItems`, `dueBucket`) goes by the rule of the overdue queues: an invoice is
+**Overdue** also by an unpaid earlier instalment, or, with no due date, by its invoice day. Every other one is **Not overdue**, as every credit
+is: an old credit was listed as overdue. With more than 5,000 invoices of the counterparty to check, the answer is `incomplete`.
+
+## Ending a rule, a level or a policy with true (December 2026)
+
+`store#Rule` of the bank rules, `store#Level`, and `store#Policy` and `store#Defaults` of customer credit take `ended`, and `store#Promise` takes
+`cancel`, as true as well as `Y`. True was taken as not given, so the call was refused or saved a change instead of the end. Where a
+service of yours sent it, look at what is still in effect, and end it.
+
+## A shipped order by text, and which number a consent to texts is for (December 2026)
+
+A customer can be told by text that an order shipped, beside the store's email. It is off until the store's organization has a
+sending profile for text messages whose purpose is **Transactional**. **An organization that has a ready one already begins with
+the upgrade**, and each text costs money: before you upgrade, set the profile's quiet hours and throttle, or its purpose to Promotional. One
+with the purpose Promotional, or with none, sends no notices. Use another number than the system's (System, Voice, Fraud), which
+sends the sign-in codes. A text goes only to a mobile number whose holder agreed to texts from the organization (a consent for
+SMS). mr-moqui `docs/interfaces/SMS.md`, The system's texts, has the rest.
+
+A consent for SMS that was recorded with a number now counts for that number only, for notices and campaigns alike. Until now it
+let a text go to any number of the person. One recorded with no number counts for each of them, and a withdrawal for one number
+still stops all texts. Where a person's number changed since, record a consent for the new one if they gave it. To find the
+consents: in Tools, Data, `mantle.party.PartyConsent` with `purposeEnumId` `PcpSms` and `statusId` `PconGranted`, whose
+`contactMechId` is no longer a current `PhoneMobile` of the party in `mantle.party.contact.PartyContactMech`. BOSS put a consent
+recorded with no number chosen on the primary phone; it goes on the mobile phone now.
+
+A campaign's text goes to the mobile phone too, before the primary phone, for a person with both whose membership of the list names no
+number. It went to the one that was recorded first. So a person whose consent is for the primary phone is left out of campaigns (Needs
+evidence) until one for the mobile phone is recorded. A text send that was prepared before the upgrade skips the people whose number
+changes: prepare it again.
+
+An email or a text whose sending profile has ended, or is not ready, at its first try is tried five times in about half an hour, and
+then fails with the reason. Until now that first try ended in an error, and it was made again at each run until the profile was
+ready, perhaps weeks later. This needs a status change that is seed data, and so does the check that a shipment is still
+shipped when its text goes out after quiet hours. With the server stopped:
+
+```
+moqui load types=seed
+```
+
+`queue#NoticeText` of `mantle.party.MessageSmsServices` answers `NO_PROFILE` when the organization has no such profile, and
+`SMS_UNAVAILABLE` when it has one that is not ready. It no longer asks for the system's number.
+
+## A page tells a refusal in words (December 2026)
+
+A refused form of BOSS or Marble, in the browser and in the terminal, showed the refusal's code before its words ("Error: STATUS_FLOW_MISSING:
+A request does not move from ..."). It shows the words alone. REST, agents and their tools, the log and a script that catches the error have
+the code as before.
+
+A program of yours that posts to a page's transition and reads its JSON answer finds the codes in a new field, `reasonCodes` (a list), no longer in
+`errors`, `validationErrors` and `messageInfos`. A screen of yours that looks for a code in `ec.web.savedErrors` tests it in the transition instead (mr-moqui
+`docs/logic/Services.md`, A refusal's code in an answer).
+
+## A work order runs where its routing's release says (December 2026)
+
+An operation of a released work order may be scheduled at the work center of its routing's release, at an alternate of it, or
+where it already is. Where the release named none, the work center in the routing's draft was taken, though nobody had
+released it. Now the draft says nothing of an order. An operation without a work center is not on the schedule until a scheduler chooses
+one, any of the organization's: **Reschedule** on the work order's Operations, or `schedule#ProductionOperation` with a `facilityId`
+(`CENTER_REQUIRED` without one). One that was put on the draft's work center before the upgrade stays there.
+
+- **The orders:** in Tools, Data, find `mantle.work.production.WorkEffortAndProduction` with `workCenterFacilityId` empty,
+  `routingOperationWorkEffortId` not empty and `statusId` `WeApproved`. The Operations of each order say it too.
+- **The routings:** a routing is released only when each of its operations has a work center or the new mark **Needs no work
+  center** (`workCenterNotNeeded`), which is right for work a supplier does, or waiting. One with neither is refused at its next
+  release, and the refusal names the operations. To find them before, find `mantle.work.method.WorkEffortAndMethod` with
+  `purposeEnumId` `WepRoutingTask` and `workCenterFacilityId` empty, once with `workCenterNotNeeded` empty and once with `N` (an
+  operation saved or imported since the upgrade). `parentWorkEffortId` is the routing. A row without it is an operation template, whose copies have neither. Give each the one or the other in its form in BOSS, or with
+  `store#RoutingOperation` and `store#OperationTemplate` (`methodWorkCenterId` or `methodWorkCenterNotNeeded`), and release the routing. New
+  orders take it from there, a released one with an amendment.
+- **What is released stays:** no release and no order changes with the upgrade. A release from before says of an operation without a
+  work center neither that it needs one nor that it needs none, and its orders still name the operation.
+- **A release that waits for approval** is refused when it is approved, where an operation has neither. The request goes on
+  waiting. The approver tells the engineer, who gives the operation a work center or the mark in its form (**Edit standards**; the lanes
+  do not move while a release waits). That ends the request, and the engineer asks for the release again.
+- **An amendment** to a release that has the mark, from one that had not, takes away the work center that the order's operation had, and
+  its preview says so. Any other leaves the work center that a scheduler chose. Work that is started or done keeps its own.
+- **An import** (`import#RoutingCsv`) takes the mark in a new column, `workCenterNotNeeded` (`Y` or `N`).
+
+## The tenant subscription services are gone (December 2026)
+
+`mantle.product.TenantSubscriptionServices` called tenant services that MR Moqui does not have. A `SubscriptionResource` of yours that
+names one of them (`initServiceName`, `revokeAccessServiceName`, `restoreAccessServiceName`, `destroyServiceName`) needs a
+service of your own, or none.
+
+## Refunds of cancelled registrations (December 2026)
+
+Once an event, or a date of a series, is called off before it began, a buyer may cancel online at any time and gets all of it back,
+whatever the terms say. `cancel#Registration` and `change#Registrations` do the same when no `refundPercent` is named; an integration
+that relies on the terms there has to name the percentage. A full refund is now what was paid less what was refunded of the payment
+before: until now it was refused as more than is left, and waited for Accounting.
+
+A refund that its provider declined for certain, or that was never sent, can be sent again (`send#RefundsAgain`), for a holder of
+`MARKETING_EVENT_MANAGE`. `EventRegistration.refundTry` and `PaymentGatewayResponse.notSent` are new, and empty for what was before.
+So a refund that failed before the upgrade can be sent again only if the provider's answer says that it was declined; the others stay
+with Accounting, until Accounting refunds them by hand. Load the seed data for the new action `EraRefundAgain` and the new words of
+`ErfFailed` ("Refund not confirmed").
+
+A date of a series is called off for certain also when it was cancelled in the calendar with "this and following". The calendar keeps that
+now (`WorkEffortRecurrence.cancelledRule` and `ruleBeforeCancel`, both new), until the rule of the series is changed again. A series that
+was ended before the upgrade has none, so its later dates stay as they were: the terms count, and `cancel#EventRegistrations` takes such
+a date only when it is named. Where they were cancelled, name each date there, or enter 100 as the refund.
+
+An answer kept from a send that was not recorded (`PaymentGatewaySend`) is now the answer to a refund of a part of a payment only when it
+has the same operation key. An integration that asks `refund#SinglePayment` again for such a refund has to use its first key. Without one
+it goes by the amount, as before. Authorize.Net's HTTP 408 is now an answer that is not known, and is looked up.
+
+A place that is cancelled while the capture of its payment was declined now asks for its refund: the approval is released with the last
+place, or the place is refunded once the payment is captured. If the approval has expired, the place waits until Accounting has authorized
+and captured the payment again or released it, or the last place is cancelled. One cancelled so before the upgrade stays as it is, with no
+refund or "Nothing to refund": where its payment was captured since, refund it by hand.
+
+## The registrations of a cancelled event (December 2026)
+
+`cancel#EventOccurrence` still changes no registration. In a cancelled event, or a cancelled date of a recurring one,
+`complete#Registration`, `start#RegistrationPayment` and `confirm#Registration` are now refused, its waitlist waits, and no ticket or
+reminder goes out. A payment already under way, or an order Sales approves later, still confirms its place, which then counts as open.
+`cancel#EventRegistrations` cancels what is open and refunds it in full, for a holder of `MARKETING_EVENT_MANAGE`. It takes a date that had
+begun when it was cancelled only when that date is named, and leaves who was checked in to it. After the upgrade, Marketing's Home and Today show the
+events cancelled before they began that still have open registrations. `EventRegistration.eventCancelled` is new, and empty for those
+cancelled before.
+
+`WorkEffortRecurrence.exdates` and `rrule` now have an audit log, which says when a date was cancelled. Of a date cancelled before the upgrade
+the last change of its series stands in: one whose series was changed after the date began is taken only when it is named.
+
+## Who confirms for a mailing list, and its two notices (December 2026)
+
+Three settings of a list's subscription policy (`ContactListPolicy`) did nothing for the people whom staff add. Now they do:
+
+- `confirmationRequired`, where no value and a list with no policy count as on: staff accept nobody. `request#Subscriptions`, `preview#AudienceImport`,
+  `apply#AudienceImport`, `merge#Lists`, `subscribe#ContactListParty` and `add#ContactListParty` are refused with `CONFIRMATION_REQUIRED` for another person.
+  Set it to N on each list for which staff, or an integration of yours, accept with evidence. Who is accepted already stays so.
+- `confirmEmailTemplateId`: the people whom staff add to such a list get this message, with a link that works for seven days. Without it, or without a
+  ready sending profile for transactional email or a published site with the Marketing app, they wait and get nothing, and the list says why. Who waited
+  before the upgrade is not asked by it: a marketer asks one with `ask#Subscription`, or adds them again.
+- `noticeEmailTemplateId` and `unsubscribeNoticeEmailTemplateId`: a template chosen before the upgrade is sent from now on, to who joins and to who
+  leaves. Clear it where that is not wanted.
+
+`end#ContactListParty`, and with it `leave#ContactList` and `remove#ContactListParty`, now records the withdrawal from a Marketing list
+(`PartyConsent`), as an unsubscribe does, so nobody asks who left that way. `join#ContactList` by the person themselves takes it back,
+also as a request to join a private list.
+
+The messages of an import, a merge or any request for more than one person wait for the job `run_MessageDeliveries`: 200 messages a run, every two
+minutes, within the hourly limit and quiet hours of the sending profile. Load the seed data for the new source
+`MdsrcSubscriptionNotice`. `SubscriptionRequest.askCode` is new, and empty for the requests before.
+
 ## A work item's status goes along its own flow (December 2026)
 
 A status of a work item (a task of a project or of none, not a production run's, a work order's or a shipment's) changes only by a move that
@@ -16,7 +298,8 @@ write of the entity took a move that any flow had, so an item of the Development
   leads to, where it answered none; `update#Task` and `set#TaskStatus` make each of them.
 - An integration that sends a status an item may not go to gets a 400. Move the item step by step, or give the project a flow with the move.
 - A flow with a `WorkFlow` row is the projects' own (WorkEffortDevelopment is). Other work (a project itself, a run, a work order) does not make a
-  move that only such flows have, unless its record names the flow. Other flows of your own open their moves to it as before.
+  move that only such flows have, unless its record names the flow. A flow of a component of yours opens its moves to it as before once its
+  `StatusFlow` row has the component's name in `managedBy`; one with none is the instance's own, and opens them only to work that names it.
 - A move with rows in `WorkFlowMoveRole` is made by a holder of one of the roles on the project or the item, by the project's managers and by an
   administrator of Projects. The commit keyword and merge requests have the rights of who pushed, merged or opened.
 - A word in a commit (`Fixes PROJ-12`) completes an item only for who pushed it and may change the item: a member of one project
@@ -66,8 +349,9 @@ interviewer does there is as before: those pages decide by name who may see and 
   employment, as a contractor, is of `TIME_ENTRY_RATE` there. One that was in effect during it stays payroll's, so end it and add
   another for the contractor. Time is priced and billed with the rate that
   applies, whoever enters or bills it. Asked by a person or by REST, `get#TimeEntryAmount` answers what the worker is paid
-  (`RaprVendor`, its default) and `find#RateAmount` a person's worker rate only for who reads that person's pay (an employee's
-  `PAYROLL_VIEW` at their employer, a contractor's `TIME_ENTRY_RATE`). `get#TimeEntryRate` leaves the worker's rates out of its answer otherwise.
+  (`RaprVendor`, its default) and `find#RateAmount` and `find#TimeEntryRateAmount` a person's worker rate, also one named by their
+  employment, only for who reads that person's pay (an employee's `PAYROLL_VIEW` at their employer, a contractor's
+  `TIME_ENTRY_RATE`), and what a client pays only for who manages money (`TIME_ENTRY_RATE`). `get#TimeEntryRate` leaves the worker's rates out of its answer otherwise.
   `get#TimeEntryAmount` reads the stored entry then, not one
   given as `timeEntry`.
 - A job application is found by who sees the recruiting alone (`PEOPLE_RECRUIT_VIEW`).
@@ -211,6 +495,17 @@ billed beyond what was ordered, so a later shipment of the line bills nothing.
 `mantle.product.AssetServices.reserve#AssetForOrderItem` with `resetReservations` reserves all eight, less what is packed
 already, and says what is not available. It does nothing for a completed order, which needs nothing.
 
+## A case workflow is one that this component keeps (December 2026)
+
+`save#ServiceDefaults`, `save#ServiceRequestType`, `save#CaseWorkflow` and `save#CaseStatusMapping` take only a case workflow: a `StatusFlow` of type
+Request whose `managedBy` is mr-mantle, as `save#CaseWorkflow` makes it. Any other flow gets `WORKFLOW_UNKNOWN`. No data has to change:
+
+- A workflow made before `managedBy` was there is known by its moves or labels (`CaseTransition`, `CaseStatusMapping`), and gets its `managedBy` with
+  its next move.
+- A policy or a request type that names any other flow of requests keeps it, and may be saved with it. Its cases go on as before: the default
+  workflow's labels and moves, of which the engine allows those that the flow has. Customer Service's Status categories says so, and does not
+  change the flow.
+
 ## A support case's internal notes (December 2026)
 
 The internal notes and messages of a support case (a request with a `CaseProfile`) are read only by the people who may open the case
@@ -230,12 +525,23 @@ Everybody still reads their own notes, the messages they take part in and the po
   moved to another queue or assigned to somebody else, or the membership ends, it is as for any colleague. This is for reading the
   notes, and for the notices of them; opening, changing and answering the case need what they needed. Look at who is in your service
   teams: each member reads the internal notes of the team's cases in every app that shows the request.
-- **The search** (`MantleRequest`) no longer has the text of these notes, for anyone: a case is found by its name, description, parties and
-  what was said with the customer. Index the requests again once after the start, to take the earlier text out:
-  `org.moqui.search.SearchServices.index#DataFeedDocuments` with `dataFeedId` `MantleSearch` and `dataDocumentId` `MantleRequest`.
-  Until that has run, a search can still find a case by the text of its earlier notes.
+- **The search** (`MantleRequest`, `MantleTask`) no longer has the text of these notes, for anyone: a case is found by its name,
+  description, parties and what was said with the customer, and a task that such a note is also filed on by its other text. Index the
+  requests and the tasks again once after the start, to take the earlier text out:
+  `org.moqui.search.SearchServices.index#DataFeedDocuments` with `dataFeedId` `MantleSearch` and `dataDocumentId` `MantleRequest`,
+  then with `dataDocumentId` `MantleTask`.
+  Until that has run, a search can still find them by the text of the earlier notes.
+- **Received mail** on a case from an address of no known party counts as said with the customer, so a colleague reads it too.
+- **A queue that has ended** keeps its cases: its organization's service managers (`SUPPORT_CASE_MANAGE` or `SUPPORT_POLICY_EDIT`) open
+  them, find them and move them to another queue, and their assignees as before. The cases of a restricted queue stay closed to
+  everyone but their assignee, in every list, search, store and count, until the queue is current again.
 
-The type is seed data: `moqui load types=seed`, with the server stopped.
+The type is seed data: `moqui load types=seed`, with the server stopped. The task's search document is initial data, which a seed load
+leaves out:
+
+```sh
+moqui load location=runtime/components/addon/mr-mantle/data/15-seed-initial/InventoryAndWorkDocuments.xml
+```
 
 ## A second person for a payment above an amount (December 2026)
 
@@ -260,12 +566,40 @@ REST client too: keep it promised, ask with `request#PaymentApproval` and have a
 changed it call `approve#Payment`. A refund above the amount stays promised, asked for, and is delivered by `deliver#RefundPayment`. What
 the amount does not cover is in [AccountingImplementation](AccountingImplementation.md) (Payment approval).
 
+## A customer's invoice is sent for approval (December 2026)
+
+A customer's draft that another person approves is sent to who may approve it (`request#InvoiceApproval`). The topic of that notice,
+`InvoiceApproval`, is initial data. On a database made before it, the notice has no title and opens nothing until the topic is loaded, with
+the server stopped:
+
+```
+moqui load location=runtime/components/addon/mr-mantle/data/15-seed-initial/Accounting.xml
+```
+
+and with MR BOSS its `data/BossAccountingSetupData.xml` after it, which has the notice's link. Mantle's file writes its accounting
+topics, its accounting jobs and the payment reminder's email as shipped, so redo a deployment's own changes to them afterwards.
+
+## Who asked for a quote's approval hears the decision (December 2026)
+
+A refused quote, and one with nothing left to approve, is told to who asked and to the quote's owner. The topic of that notice,
+`SalesQuoteDecision`, is initial data. On a database made before it, load it with the server stopped:
+
+```
+moqui load location=runtime/components/addon/mr-mantle/data/15-seed-initial/Notifications.xml
+```
+
+and with MR BOSS its `data/BossSetupSalesData.xml` after it, which has the notice's link. Mantle's file writes its topics, its email
+templates (calendar, project, invoice and statement) and the job end_LostRuns as shipped, so redo a deployment's own changes to them
+afterwards.
+
 ## A person's orders by REST follow the discount rule (December 2026)
 
 An order that a person writes with `PUT /rest/s1/mantle/orders` (`OrderBulkServices.store#Order`), new or revised, is judged by the
 seller's approval rules as one typed on the screens (the owner's decision of December 2026): the unit prices it gives are entered
 prices, so one below the discount limit makes the order wait for an approval. A price that is the calculated one, and a revised line
-that keeps its price, are judged as they were.
+that keeps its price, are judged as they were. A product at a price of zero is a free line: the call is refused
+(`FREE_LINE_DENIED`) unless the person is a sales approver (`SALES_APPROVE`) or, with the seller's approval of sales orders on, one of
+its rules judges the line.
 
 **Which calls count as a person's:** every call of the service by a signed-in user, with a password, a login key or another credential,
 whatever the client. Not a person's are the call of an account that is the `receiveUserId` of a message connection
@@ -273,6 +607,16 @@ whatever the client. Not a person's are the call of an account that is the `rece
 their prices stay the external order's and go on as before. So before upgrading look which accounts your integrations use for it: an
 account of their own that no connection names yet is named as the `receiveUserId` of its partner's connection. Name one account for
 each partner, and never the account of a person who also enters orders.
+
+## A sales order is placed once its products are priced (December 2026)
+
+A product with no price set goes on a sales order as before, at no price, and its price may be entered after it. A person's placing
+or approval of the order (Sales, the order desk, Marble, or `place#Order`, `approve#Order` and `change#OrderPartsStatus` by REST)
+then asks for it: with a product line that nobody priced it is refused (`FREE_LINE_DENIED: Line 02 (PRODUCT) has no price; ...`),
+unless the user is a sales approver (`SALES_APPROVE`) or an approval rule of the seller judges the line (a free line or price floor
+rule; a discount rule has no price to hold such a line against). Orders placed by a Mantle
+service (the store's checkout, a sales channel, EDI, a return's replacement) go on as before. The lines of a channel's and an EDI
+order now say `external` as their `priceSource`, and a return's replacement `replacement`.
 
 ## A part of a case goes to another team's queue (December 2026)
 
@@ -326,8 +670,20 @@ to none.
 
 `create#Site` takes `ownerOrganizationId`; without it the site is the caller's active organization's, and with neither it is
 refused. A mount's new target has to be of an organization the operator is of, a mailbox is bound by who operates its
-organization's sites, and a support channel's forum route takes a site of the queue's organization only (a route that has
-another keeps it).
+organization's sites, and a support channel's forum route takes a site of the queue's organization, or of an organization above
+it (`PrtOrgRollup`) for a user who operates that one's sites (a route that has another keeps it). When a site gets another owner
+organization, the routes of its forum into the queues of organizations that are neither the new owner nor under it end, and the
+answer (`endedRouteCount`) and the site's page say how many; make new ones for its queues in Customer Service, Channels. The cases
+filed before stay the former organization's, open ones too: its agents go on with them, and answer in the forum only where they
+moderate it. In the same way the agents of a queue that takes in the forum of a site above their organization work its cases there,
+and answer in the forum only as its moderators. Who moderates a topic and does not find its case sees that there is one, without its
+name and status.
+
+A site that is not published is Not Found to everyone but its Owners and moderators, its operators, the internal staff of its
+organization and the internal members of its mailboxes, who work in them through Comms before the site is published. An
+internal person with a role in one of its Smithy groups or repositories opens the site, and in Smithy what the role is on. A site
+taken offline is the same: people from outside do not reach it, on its pages or in git, whatever their role. The staff of
+another internal organization no longer open it, so give each site its organization before its staff prepare it.
 
 The organization filters find a site and its settings the same way (`MANTLE_USER_ORG_PublicSite`, `MANTLE_ACTIVE_ORG_PublicSite`
 and those for `PublicSiteApp`, which also find a mount by the organization it serves). Load them before the new version starts:
@@ -454,6 +810,121 @@ Rules that change what some people can do from the day of the upgrade. No data h
 - A separation tells whoever may act on the leaver's account, the members of `ADMIN` too when it is an administrator's or the
   organization has no identity operator. An operator who may not act on that account is no longer told. The HR officer reads
   beside the separation that access is still open and whom it waits for.
+- A separation lists what the person owns as steps of its operation that wait for a new owner, as a disable does, once the app
+  names its lookup in `mantle@leaver-resources-service` (BOSS does; empty, nothing is listed). A separation of the last 90 days
+  recorded before the upgrade is looked up by the next run of the daily job `apply_EmploymentDueAssignments`, and its
+  operation goes back to Needs attention when something waits, which its operators are told. Schedules and alerts of the
+  person pause then too, once their access is ended.
+- A new kind of lifecycle operation, the hand-over (`UlkHandOver`), lists one organization's own things of a person and changes
+  nothing of the account. The daily job makes one for a fixed term that ended while the person works on for another internal
+  organization, and one for a third organization that owns something of a person who left all of them; that organization's
+  identity operators are told once. The first run after the upgrade looks at the terms and separations of the last 90 days, and
+  makes an operation and a notice only where something waits; of older ones nothing is made. `Employment.resourcesReadDate`
+  (new) says when a term was looked at. The employee's HR reads the kinds of what waits beside the employment
+  (`resourcesWaitText` of `get#Employee360`). An app's own `mantle@leaver-resources-service` answers the new
+  `otherOrganizationIdList`; without it no third organization is told of what the one asked may not hand on.
+- A calendar handed to a new owner (`transfer#CalendarOwner`) loses its publish link. The new owner makes a new one.
+- What waits for a new owner when a person leaves (`find#OwnedCalendars`, `service/mantle/work/CalendarOwners.js`) has their
+  personal calendars too that are shared with somebody else who can sign in, but for the default one; a calendar of the kind
+  `CalkShared` that nobody else has a share of waits no more. The new owner reads all of the events, also those private to the
+  people on them. A calendar handed on is a shared one from then on (`CalkShared`), so it never
+  becomes the new owner's main calendar or working hours. The calendar of the leaver's own working hours waits for nobody any more
+  unless it is shared, and a colleague's own calendar that the leaver managed stays the colleague's. The operation of a
+  separation of the last 90 days gets such a calendar with the next run of the daily job. For a person who left before, or whose
+  account was disabled in Admin, set `Calendar.ownerPartyId` to the new owner's party and `calendarKindEnumId` to `CalkShared`.
+- A disable asked for in Admin is looked at again by the daily job: one with a date on it, and each one while something waits in it,
+  up to 90 days after its date. What is not theirs to hand on any more ends as skipped (`NOT_THEIRS`), which it does too when its
+  hand-over fails; before, such a step stayed failed. The first run after the upgrade looks at the dated disables of the last 90
+  days, and may add steps and tell the identity operators. A restore ends what waits in the account's disables as skipped
+  (`RESTORED`).
+- A lookup of the owned-resource contract (`org.moqui.admin.IdentityServices.define#OwnedResourceLookup`) answers `ofPerson: true`
+  for what belongs to the person and not to the account. When one of a person's two accounts is disabled that stays with them. An
+  app's own lookup without it has its things wait, as before.
+- `CalendarLinks.merge` answers `{count, others}`, no number.
+- The publish links of a person's calendars end when the person's account is closed for good: disabled, or past its end date
+  (`service/mantle/work/CalendarLinks.js`). Those of accounts closed before the upgrade open nothing from then on. A lock after
+  failed sign-ins ends none, and neither does the closing of one of two accounts. The link of an organization's calendar goes
+  on. For a link that people outside still need, make one on a calendar that an organization owns. An app that reads
+  `CalendarShare.publishToken` itself asks `CalendarLinks.js` `read` instead.
+- A merge of two parties (`merge#Parties`) gives the kept one what the merged one's accounts need to go on: its calendars and
+  those shared with it by party, the work it owns (`WorkEffort.ownerPartyId`: the events it organizes, its tasks) with its labels,
+  and its changes of employment. A queue's fallback and team, an assignment rule's team, the team that follows up on feedback, a maintenance
+  team's default assignee and who is responsible for a request category follow too. Where both have working hours of their own,
+  the kept one's count. A merge done before the upgrade left all of these where they were:
+  - The calendars are those whose owner party has a `mergedToPartyId`, which names the party to set as `Calendar.ownerPartyId`.
+    Set it: until then a publish link of such a calendar does not end with the person's account, whatever the rule above says.
+    Where such a calendar is a `CalkResource` one and the kept party has one of its own that was made later, set
+    `calendarKindEnumId` to `CalkShared` with it, or it becomes the kept party's working hours.
+  - An event that a merged person organized has them as `WorkEffort.ownerPartyId` still, and nobody can change it as its
+    organizer. Set that field in the same way, of their tasks too, and `WorkEffortCategory.ownerPartyId`,
+    `CalendarShare.partyId` and `EmploymentChange.partyId`. Leave the working hours (`WetAvailable`) of a party whose kept one has
+    its own.
+  - Choose the fallback and the team of a queue, and the other settings named here, again on their pages.
+- A merge of two people also gives the kept one what the merged one has as an employee, a manager, an approver or a payee
+  (`service/mantle/humanres/PeopleMerge.js`), and `check#PartyMerge` refuses two who cannot be one, with a code of its own:
+  `EMPLOYMENT_OVERLAP`, `PAY_RUN_OPEN`, `PAYSLIP_PERIOD`, `RATE_CONFLICT`, `TAX_DETAILS_CONFLICT`, `PAY_ACCOUNT_CONFLICT`,
+  `TIMESHEET_CONFLICT`, `PEOPLE_LINE_CONFLICT`, `APPROVAL_RULE_CONFLICT` and `TRAINING_CONFLICT`. Of any two parties it now
+  refuses `PAYMENT_RUN_OPEN` (an approved payment run pays the one to be merged), `DEPARTMENT_PARTY` and `PAYEE_INVALID` (an
+  employer would be its own payee). An app that merges parties itself shows the text of the refusal.
+- Who may merge people changes. A party that is or was an employee is merged into another by HR of each of its employers
+  (`PEOPLE_HR_VIEW` and `PEOPLE_HR_EDIT`), and a payee of what is held back from pay by payroll of each employer that pays it
+  (`PAYROLL_CONFIGURE`), neither with a need for `CONTACT_ADMIN`. Anyone else, a contact administrator and a Sales manager too,
+  is refused with `PEOPLE_RIGHTS`; they go on merging everybody else, a mere contact into an employee too, where a conflict of the
+  two people's records is told to HR alone and to them as `PEOPLE_RIGHTS`. `check#PartyMerge` answers `admittedBy` `people` for HR and
+  payroll. Where a user account is one of the two, an account administrator is needed as before. The system's own merges and those
+  of an app that turns authorization off are not asked. Give a contact administrator who merged employees until now the
+  permissions of HR, or leave those merges to HR.
+- `TimeEntry` has two new fields that a merge alone writes, on the hours of days on which the other person was employed, so that
+  each hour is paid as it was before: `partyRelationshipId`, the employment that an hour is of, and `isOutsideEmployment`, `Y` for
+  what somebody did in no employment (it is on a worker's bill, or for an employer that does not employ the kept person). Payroll
+  reads both, and the time services take neither. Another person on the entry clears them, and a day on which that employment is
+  not open clears the first, whatever writes the entry.
+- `create#RateAmount` refuses the pay rate of an employee with several employers in its time that names none
+  (`ORGANIZATION_REQUIRED`), where the user sets the pay of more than one of them; of only one it takes that one. Pass
+  `organizationPartyId`. The rate of somebody with one employer is every organization's, as before.
+- What a step of a request remembers of an approval rule for one person (`ApprovalPolicy.subjectPartyId`) no longer says for whom, so that it holds after
+  a merge. A request that waits at the upgrade and was asked under such a rule before asks that rule's approver again, also where they
+  had approved it. Decide these requests before the upgrade, or tell their approvers.
+- With a cutoff, `prepare#Inputs` goes by when a week was approved (the audit log of its status) and by when a day of attendance
+  was corrected or last recorded, no longer by when the row changed last. A row with none of these still goes by its last change.
+- A merge done before the upgrade moved the employments of a person and left the rest. To find it:
+  - The merged people are the parties with a `mergedToPartyId`. The entities and fields to look in are the table `MOVED` of
+    `PeopleMerge.js`; look in `PartySkill`, `WorkEffortReminder`, `Employee` and `TimeEntry` by `partyId` too, and in
+    `TimeEntry` by `clientPartyId` and `vendorPartyId`, in `Timesheet` by `clientPartyId`, and in
+    `FormInvitation` by `partyId` and `contactPartyId`, there only in the rows with no `formPublicationId`: the link mailed for
+    one that has it opens only for the party it was mailed to. One of them in SQL:
+    `select a.* from employment_assignment a join party p on p.party_id = a.party_id where p.merged_to_party_id is not null`.
+  - Where the kept person was employed too, first write whose employment the hours and the pay rates are of, while their `partyId`
+    still tells the two people apart; payroll cannot tell it afterwards. The employments of the merged person are the
+    `partyRelationshipId` of the `EmploymentAssignment` rows that still name them.
+    - Time entries of the days on which both were employed: set `partyRelationshipId`, on those of the merged person to their
+      employment and on those of the kept person to theirs. Entries of a day on which their person had no employment and the other
+      had one: set `isOutsideEmployment` to `Y` where they are on a worker's bill or for an employer that does not employ the
+      other. Write it with the new `partyId` in one write, or in SQL, as a change of the person alone clears both.
+    - Pay rates (`RateAmount` with `ratePurposeEnumId` `RaprVendor`) with no `workEffortId` and no `organizationPartyId`: set the
+      employer as `organizationPartyId`, where the two worked for different ones.
+  - Set the field to the `mergedToPartyId`, and follow it further where that party was merged too. Change no amount and no date.
+    Begin with `EmploymentAssignment` (`partyId` and `managerPartyId`), which most People pages read, and
+    `PersonnelRecordHold`: until it is set, the purges do not see the hold for the kept person.
+  - The tables with the party in their key (`PartySkill`, `WorkEffortReminder`, `Employee`) take a new row for the kept party and
+    lose the old one. Where the kept party has a row, first fill its empty fields from the old one. Ask the person about a tax
+    field of `Employee` that differs. Of a skill keep the level that was evaluated before one that was declared, then the later
+    one.
+  - Of two timesheets of one week that are both open, move the entries of one to the other and delete the empty one. Where one is
+    submitted or approved and the other is open with time on it, submit the open one or return the other first: an entry counts as
+    approved by its week, so never move one to a week that is submitted or approved. Two that are submitted or approved stay two.
+  - A pay input keeps the person and the week of each time entry it took. For the entries you change, change both in
+    `PayrollInputSource.recordRevision` too (`recordEntityName` `mantle.work.time.TimeEntry`, `recordId` the entry), which ends
+    with `|<party>|<timesheet>`. Otherwise a paid hour looks changed since it was paid.
+  - Choose who takes confidential cases (`PeopleCaseIntake`) again in People's preferences where a merged person was named.
+  - Do it while no pay run of theirs is approved or being paid. Calculate a run in preparation again afterwards, and prepare
+    the inputs of its time again. A request that waits for approval has to be asked for again when the `lastUpdatedStamp` of its
+    record changes, as it does unless you write it in SQL.
+- `run#Vendor1099Statements` makes one statement a year for a party, and none for the rest once there is one. It now names among
+  its `failures` a party that was paid more than its statement reports (`STATEMENT_INCOMPLETE`), as after a merge or a later
+  payment; until now it was among those skipped. Where one of two duplicates has the year's statement and the other was paid too, delete the statement
+  if it was not exported and run the year again after the merge: one statement then has the payments of both. If it was exported,
+  run the year for the other before the merge, with a threshold (`amountThreshold`) no higher than what they were paid.
 - An approval of a merge request names the commit its reviewer read: `expectedHeadCommitId` of the code and Smithy services,
   `commit_id` of Smithy's Forgejo API (422 without it).
 - Tools › Data › Load, an entity sync, the generic REST, the entity tools and an ETL no longer write the tables that carry a
@@ -602,6 +1073,27 @@ In a currency of three digits (KWD, BHD, JOD, OMR, TND) or none (JPY, KRW), reco
 each currency whose digits are not two, the invoices with a posting (stored, recomputed and posted totals, the digits their
 lines keep) and the orders whose stored total is not their lines' total. Run it after the upgrade; review an order it
 names before changing its lines, and settle a difference against its payment by hand.
+
+## Adjustments, time in one line and project billing round as the invoice does (Big-Reviews1 3.6, December 2026)
+
+These amounts now round as the lines of the invoice do. Nothing stored is changed. In every currency, USD too:
+
+- **An adjustment is posted at the amount the invoice's total counts.** Its quantity times its amount was posted unrounded, so 3 at 0.335
+  put 1.005 in the receivable and 1.01 in the invoice's total. An adjustment of quantity 0 is posted nowhere; it was posted as one of
+  quantity 1, while the total counted nothing. An adjustment posted before keeps its entries until
+  `mantle.ledger.InvoiceAutoPostServices.repost#InvoiceAdjustment` is run for it.
+- **Time billed in one line, for all or for each worker, adds rounded entries.** Each entry is rounded and then added, as the unbilled list of
+  projects and the invoice's time detail add them; the unrounded amounts were added before, so a new invoice can differ by a cent or more
+  from what one of the same time came to. The approved time to bill by project and worker (`find#ApprovedTimeBilling`, Accounting's billing
+  queue) adds them so too.
+- **The two payments of a 50/50 split are halves in the order's currency.** An amount given as `101` was split into 51 and 50, not 50.50 twice.
+- **A project's order line counts its selected amount**, in its estimate and its milestones' shares, as the order does.
+- **A milestone's share already billed counts at what its invoice line says**, also after that line is edited, so a share billed before keeps
+  its amount and the rest of its order line can still be shared.
+
+In a currency of three digits or none, milestone shares, the project estimate, unbilled time, an invoice's time detail and the deposits,
+withdrawals and adjustments of a financial account round to its digits, where they rounded to two. The movements a financial account
+has keep their amounts.
 
 ## Data model review changes (December 2026)
 
@@ -956,6 +1448,9 @@ A person's or a REST client's own call of these older services needs a permissio
   pages, REST) changes or clears such a request's currency, facility and project by the same rule, keeps its type while it has lines
   (`REQUEST_TYPE_FIXED`), and cancels an approved one as `cancel#PurchaseRequest` does, with its demand and budget released; give
   the reason as `changeReason`.
+- `FacilityServices.update#FacilityLocation` (new), which `PATCH /rest/s1/mantle/facilities/{facilityId}/locations/{locationSeqId}`
+  calls: `FACILITY_EDIT` in the facility's organization, the location's `lastUpdatedStamp` as it was read, and a location that is
+  there (`LOCATION_UNAVAILABLE`); a new one is made with `POST`.
 - `EquipmentServices.create#AssetMaintenance` and `update#AssetMaintenance` (new, in place of the entity's own update):
   `MAINTENANCE_RESOURCE_EDIT`, and an asset of the user's maintenance scope.
 
@@ -988,10 +1483,12 @@ send `N` to keep it open. Load the seed data for the step's new state, `UlstSche
 (`data/10-seed/PartyAndIdentity.xml`). For a later date the job `apply_EmploymentDueAssignments` finishes it: keep it
 running. Somebody who works for another internal organization on the date keeps the account. A group membership that ended with
 the separation goes on only when the hire there gives that group; the identity operators there are told of the others. Of two
-employers' separations the last to take effect closes the account; the end of a fixed term, with no separation, does not. An
-account closed already for another reason stays closed, and the operators where the person works are told. An account restored before the date is not closed on it by itself: an identity operator is told, and decides. So are they of a step
-that fails on the date. Separations made before the upgrade, those waiting for approval too, end the group memberships only, as
-they did; disable such an account in Admin. A person hired again after their account closed needs it restored by an identity operator:
+employers' separations the last to take effect closes the account. The end of a fixed term that HR gives with the hire, kept as
+`Employment.termEndDate`, closes it too, after a notice to HR and the identity operators; an end given before the upgrade is
+none, so such an employment needs a separation. An account closed already for another reason stays closed, and the operators
+where the person works are told. An account restored before the date is not closed on it by itself: an identity operator is
+told, and decides. So are they of a step that fails on the date. Separations made before the upgrade, those waiting for
+approval too, end the group memberships only, as they did; disable such an account in Admin. A person hired again after their account closed needs it restored by an identity operator:
 the hire's account request waits for that and says so.
 
 ## A draft of release notes leaves out Restricted items (December 2026)
@@ -1061,7 +1558,8 @@ What some people notice:
   the task is given a project or an organization.
 - A request's or an opportunity's task that has an organization does not move into another organization's project.
 - An event or a task of no project marked for all users is shown to the people of its organization, and to everyone only when it
-  has none, as the holidays are. An event has an organization when an organization is its organizer.
+  has none, as the holidays are. An event has an organization when an organization is its organizer. In a household's request everyone's
+  are only those with no owner either, as the holidays: what somebody at work marks for all users is on no household's calendar.
 - A calendar shows the bookings of another organization's rooms and equipment, and another organization's bookings of one's own, as
   busy times, without their title and people. A Busy event has no type, status or answer in `get#FullCalendarData` either, and
   parties the user does not reach are left out of it.
@@ -1078,8 +1576,13 @@ What some people notice:
   Others make a label of their own organization: `create#Label` without `ownerPartyId`, or a project's, is refused to them.
 - `create#ProjectInvoiceItems`, `create#WorkerInvoiceItems` and `create#TimeEntryInvoiceItems` bill all of the time asked for,
   whether or not the user finds each item. A time entry named in `timeEntryIdList` that cannot be billed (on an invoice already, not
-  approved, of another vendor, with no rate in a line of several) is refused with its reason (`TIME_NOT_BILLED`); before, it was left
-  out.
+  approved, of another vendor, with no hours or no rate in a line of several) is refused with its reason (`TIME_NOT_BILLED`); before, it
+  was left out.
+- `get#InvoiceTimeDetail` answers all of an invoice's time, so its totals are the invoice's; an entry of a work item the user does
+  not see is "Other work", without its item, project, type of work and comment. A person who calls it has to find the invoice.
+  `wholeWork` answers every entry with its work, for the invoice as it is printed or sent, to who issues it: BOSS's printed and mailed
+  project invoice is the same whoever makes it. `get#UnbilledSummary` counts time that names another vendor than the project's in
+  `otherVendorHours`, not in `waitingHours`.
 - Called by a person, `process#TimePeriodPay`, `process#EmploymentPay` and `reopen#PayrollPeriod` ask for `PAYROLL_VIEW` and
   `PAYROLL_EDIT` with the employer in the user's People scope, and `get#EmploymentPayAmount`, `get#EmploymentPayDetail` and
   `get#TimePeriodTotalPayAmount` for `PAYROLL_VIEW` there. The scope takes a permission that reads People
@@ -1099,7 +1602,8 @@ checks, methods, production, time entries and more) are found as the work is (`r
 - projects of other organizations that they or one of their organizations are on, and the items of them they see there;
 - work they own or have a current part in, and the steps of a work order or run they are on;
 - work of no project marked for all users: of their organizations, or of none;
-- weeks of their organizations' people, their own, and those of who reports to them; a time entry by its work or its week.
+- weeks of their organizations' people, their own, and those of who reports to them; a time entry by its work or its week, and one
+  with neither when it is their own (`MUO_TimeEntry`, `MAO_TimeEntry`).
 
 What an application shows of these is still its services' to narrow. A report, a data document or a screen of your own that reads work
 directly finds less for a user limited to an organization. Read past the filters only after a check of the record
@@ -1112,7 +1616,9 @@ A user under `MANTLE_USER_ORG`, `MANTLE_ACTIVE_ORG` or `MANTLE_PRIVATE_CONTACT` 
 request (`relationship@filter-through`; `service/mantle/request/RequestScope.js`): its lines, people, messages, mail, work, records,
 pages, order lines and stock, its case profile, clocks and their events, warranty claim and decision, and the follow-up of its feedback.
 So a case in a restricted queue stays with its team in every list, and a confidential case with its people. A relation of two cases
-is found by who finds both.
+is found by who finds both. `get#OrderDisplayInfo` (`requestItemOrderList` and `requestIdSet`; by REST
+`orders/{orderId}/displayInfo`) names the requests an order's lines came from only to who finds them: not a purchase request of a
+project the user is not on.
 
 `MANTLE_USER_ORG` and `MANTLE_ACTIVE_ORG` have a rule of their own for `ServicePolicy`, `ServiceRequestType`, `ServiceRoute`,
 `ServiceAssignmentRule`, `ServiceKnowledgeSource`, `FeedbackDeliveryPolicy`, `ArticleFeedback`, `SupportAppSetting` and `SavedReply`: each is
@@ -1134,8 +1640,8 @@ orders, a contact list's members, policy and links, an audience import, a segmen
 receipts and reports, a message template's content, a deal's people, orders, work and competitors, a pipeline's stages, a forecast's
 lines, a sales policy's thresholds and approval rules, a store's promotions, feeds, approvals and themes, a review's images, and a
 proposed change of an order, which is found as its order is. The members of a mailbox are found by all, as the mailbox. The parties of a
-group of stores are its internal organization's, the one its `OrgInternal` row names; a group without such a row is found by no user
-limited to an organization.
+group of stores are its internal organization's, the one its current `OrgInternal` row names; a group without such a row is found by no
+user limited to an organization, and one that went to another organization no longer by the former one's.
 
 On a database made before, load `data/15-seed-initial/OrganizationFilters.xml` with the server stopped (Organization filters, above); until
 then the parties of a store group are found as before, and the other parts are held at once.
@@ -1146,6 +1652,41 @@ entities directly finds less for a user limited to an organization, and nothing 
 no organization. A person's own membership of a list is still theirs to end, and an unsubscribe link still works, whatever the
 list's organization.
 
+## A return's discounts and charges are worked out as they are billed (December 2026)
+
+- **The order's own discount** comes back in shares with the order's lines (`service/mantle/order/ReturnAdjustments.js`); before, a
+  return of all that was billed was refused (`CREDIT_EXCEEDS_INVOICE`). An invoice that billed more of a discount than goes with
+  its goods is credited for no more than its total: the rest of a credit is on another invoice of the order, as two lines of
+  the credit memo that name the invoices and come to nothing together.
+- **A supplier return** is credited with its line's discount, charge and tax, and has them as items of the return
+  (`add#ReceiptToReturn`, `settle#Return`), so a caller that adds them itself counts them twice.
+- **An amount given for freight** (`add#OrderItemToReturn` with `responseAmount`, a line that is no product) is the return item's
+  `returnPrice`, for a quantity of 1; `responseAmount` is empty until it is credited. Before, the credit memo was made for all of it.
+- **A piece that is replaced** has no share of the discounts and charges; before, it took one, and the pieces credited from other
+  returns were credited too much or too little.
+- **The shares are worked out again** at an item's first credit by `settle#Return`. `delete#ReturnItem` of a discount, charge or
+  tax that was worked out sets it to Cancelled, so that it does not come again; before, it was deleted.
+- `ReturnItem.proratedPrice` is new: what an adjustment's price was worked out as. A return made before has none, and its
+  adjustments are credited as they are.
+
+## One order of locks for an order's records (December 2026)
+
+`service/mantle/order/OrderLocks.js` has the order in which a transaction locks shipments, orders, returns, organizations, invoices and
+payments, and the functions that take them. A component's service that locks more than one of them in another order can deadlock with
+Mantle's: call `OrderLocks.js` `order(orderId)` or `shipment(shipmentId)` first. One that locks a payment and then
+captures, refunds or delivers it calls `GatewaySends.js` `organizationsFirst(paymentId, "capture")` before the lock.
+`OrderChanges.js` no longer has `lockShipmentsOf`.
+`ship#OrderPart` with nothing left to ship is refused as `NOTHING_TO_SHIP`, and `receive#ShipmentProduct` on a cancelled shipment as
+`SHIPMENT_CANCELLED`.
+
+## What was added to an order after its invoice is billed (December 2026)
+
+- `create#InvoiceFromSource` bills what was added to an order part after an invoice made from it; before, it was refused
+  (`SOURCE_ALREADY_INVOICED`), which now says that nothing is left to bill.
+- A shipment of a sale whose goods were all billed before makes an invoice (`create#SalesShipmentInvoices`) when charges were added
+  to the part since.
+- `create#PurchaseShipmentInvoices` bills nothing of a receipt matched to the supplier's bill.
+
 ## An order is approved by its approval alone (December 2026)
 
 A person's call that gives an order the status Approved runs `approve#Order`, whose checks (the approver's permission, the decisions the
@@ -1153,3 +1694,540 @@ rules ask for, open holds, the customer's credit) stand on every way there: `upd
 return to Approved before the approval, and a write or a new row of `OrderHeader` or `OrderPart` over the entity REST API with an approved
 status, are refused (`APPROVAL_REQUIRED`). Where the seller's or the buyer's approval setting is on, so is a move of an order not approved
 yet to Processing, which counts as approved there. Mantle's own services, the system and scripts with authorization off are not held to it.
+
+## Rejecting the last line rejects the part (December 2026)
+
+`reject#OrderItem` now reads its `checkRejectedPart` (true by default): once nothing is left open on a part, the part becomes Rejected, or
+Completed where lines of it were shipped, and the order with its last part. It left the part as it was before. A part that is
+Approved, Sent or on Hold with nothing shipped cannot become Rejected, as with `reject#OrderPart`: the call is refused, and
+`cancel#OrderItem` is the one to use.
+
+## Exchange rates of a pasted file are marked (December 2026)
+
+A rate proposed from a pasted file says so (`CurrencyRateProposal.isPasted`) and who pasted it, and the provider's own rate takes its
+place while it is proposed. Proposals pasted before have no mark and look like the provider's: look at the open ones in Currencies,
+and reject those whose source you do not know before you accept the rest.
+
+## An organization's bank account posts to one of its accounts (December 2026)
+
+The ledger account a user gives to a payment method of an internal organization is an active posting account assigned to it
+(`ACCOUNT_UNAVAILABLE`), as a posting default's is. One stored before stays until it is changed.
+
+## What waits for another person now (December 2026)
+
+- A payment made by a person is posted once it is delivered or confirmed (`post#Payment`), no longer while it is promised or
+  authorized.
+- A revision that raises an approved budget's total waits as a `BudgetRevisionRequest` until a holder of `BUDGET_APPROVE` who wrote
+  none of it approves it (`decide#BudgetRevision`); `revise#Budget` answers `waiting`. Amounts move within the total as before. A
+  budget has one line of an account and period; several made before count as their sum.
+- Who changed a submitted purchase request does not approve it.
+- An approval names the revision its approver read, and one that names none is refused (`REVISION_REQUIRED`), where it decided the
+  current one before: `orderRevision` for a purchase order and `agreementRevision` for an agreement in `decide#PurchaseApproval`,
+  `sourceRevision` in `decide#SupplierApproval` and `decide#ReturnException`. The pages of BOSS and Marble send it; a screen, a script
+  or an agent of your own has to.
+- One's own manager is set by another HR editor, and one's own pay rate, the bank account one's own pay goes to and the worker rate
+  of one's own time by another payroll editor. In a company with one such editor an administrator does it, or a second person is given the permission for a day.
+- A recurring invoice schedule whose template invoice was pointed to another customer or supplier makes no more drafts: each period
+  fails and its billers are told (`RecurringInvoiceFailed`). End the schedule and add a new one from an invoice of the other party. A
+  schedule keeps its side (`InvoiceSchedule.isPayable`) from when it is made; one made before has its template's.
+- A payment run's bank file leaves out a payment whose supplier's account is no more the one approved, and the run stays open.
+  `release#LeftOutPayments` (BOSS: Release the payments left out) cancels such payments and frees their bills; resume the run then.
+  Where the run's bank file was cancelled, only `write#NewRunFile` (BOSS: Write a new bank file) writes another, by who may both execute
+  and approve runs.
+  `generate#NachaFile` called for a bank account leaves out the payments of a run that is not finished, and both it and
+  `generate#PositivePayFile` (with `send#PositivePayJob`) those of a run whose bank file was cancelled, until the run's new file is written.
+  `generate#NachaFile` also leaves out a payment whose payee's bank account (the payer's for a debit) has ended or is another party's:
+  give the payment the current one, and it goes in the next file. An imported `PaymentMethod` with no `ownerPartyId` is no party's, so
+  record its owner. The account of an order part's bill-to party stays good for the order's payments and their refunds.
+- `cancel#PaymentMethodFile` refuses a file that the bank has: one with a payment that is confirmed, declined or answered by the bank.
+- A changed text or signer of a purchase agreement in force is a revision that waits for approval, as a changed amount is: the
+  agreement takes no release until it is approved.
+- An agreement with an item that has neither a quantity nor a value cap goes to the approvers of the highest band, and an item's
+  tolerance counts in the value approved.
+- A recruiter does not decide on their own application or their own offer: another recruiter does.
+- Who wrote any part of a campaign, an automation or an experiment does not release or activate it, not only its last writer. The
+  rule of a team of one stays.
+- In `update#Payment` a value sent empty is a change of it, refused where another value would be: leave out what you do not change.
+- `Budget`, `BudgetItem`, `BudgetItemDetail`, `BudgetParty`, `BudgetControlPolicy`, `BudgetRevision` and `BudgetRevisionImpact` are
+  written by their services only (`generic-access="read"`): the generic REST, Tools › Data › Load, an ETL and an entity sync leave
+  them out. `moqui load` takes them.
+
+Load `data/15-seed-initial/Accounting.xml` with the server stopped for the notices `BudgetRevisionApproval` and
+`BudgetRevisionEnded`; it writes its jobs and topics as shipped.
+
+## A holder of EXTERNAL_USER is no internal reader of a forum (December 2026)
+
+An account that holds `EXTERNAL_USER`, a project client's for example, reads a forum as the public or its membership does, also when it
+is in other groups. Its read marks correct themselves: the forum's job of each minute turns the account's message receipts into a mark for
+each topic, 100 people at a time, and there is nothing to run.
+
+## The service clock datasets go by the case's queue (December 2026)
+
+BOSS's datasets of cases' clocks (`boss-service-clocks`, `boss-service-breaches`) take their rows from `get#ClockRowFilter`: the viewer's
+organizations without a restricted queue whose team the viewer is not on. A new database needs nothing. On a database made before, with
+the server stopped, load the initial file with their scope policy (`MantleCaseClocks`) again:
+
+```sh
+moqui load location=runtime/components/addon/mr-mantle/data/15-seed-initial/SalesDocumentsAndReports.xml
+```
+
+Until then both datasets, and the panels and alerts that read them, answer that the dataset is not admitted. The index stays as it is.
+
+## Who hands over an approval rule of People (December 2026)
+
+A holder of `PEOPLE_APPROVAL_OWNER_CHANGE` hands over the approval rules and the job openings, and assigns the waiting steps, of the
+employers they work for; an administrator limited to no organization those of every one. `find#OwnedApprovals` lists another employer's
+rule or opening as not transferable, for an operator of that employer. The permission's description says so; to have it on a database made before, load
+`data/15-seed-initial/Access.xml` as for a new permission.
+
+## Pay records ask for the payroll right by entity too (December 2026)
+
+A user held to their organizations finds, in lists, reports, searches and by REST, these only with `PAYROLL_VIEW`, as the People pages
+show them: payroll's own records (`mantle.humanres.payroll.*`), payroll adjustments and their calculations, salaries, pay history, an
+employment's benefits with their cost, the salary of a pay change, the bands of a pay grade, and an employee's tax settings
+(`Employee`), which the person still finds of their own. `PEOPLE_HR_VIEW`, `PEOPLE_RECRUIT_VIEW`, `PEOPLE_DEVELOP_VIEW` and the edit rights find the other people's records as before. A job
+offer with pay terms, or an issued letter that holds them, is found by who reads payroll, one without by who reads people's records. An
+administrator with an organization chosen needs `PAYROLL_VIEW` too, and `PAYROLL_EDIT` alone finds none. A tax statement, the year's wage
+and tax records and their file (`PayrollDocumentServices`) are refused without `PAYROLL_VIEW`.
+
+The People and Payroll pages, an own payslip and a payroll run are as before. A report, a data document or an integration of your own
+that reads pay needs a user with `PAYROLL_VIEW`. On a database made before, with the server stopped, load
+`data/15-seed-initial/OrganizationFilters.xml` (Organization filters, above); until then these are found as before.
+
+## The taxpayer numbers of a W-2 and a 1099 (December 2026)
+
+The taxpayer numbers of both parties on a wage statement (W-2) and on a 1099 are stored encrypted, by a mark on the fields of the two
+forms (`DbFormField.isRestricted`). The forms are install data, which an upgrade does not load on its own:
+
+```sh
+./moqui load location=components/mr-mantle/data/20-install/TaxForms.xml
+```
+
+It writes the fields of the forms as shipped. A statement made before the load keeps its numbers unencrypted. One that was not
+exported can be deleted and made again after it; an exported one is kept as it is.
+
+## Whole card, account and identity numbers are asked for one at a time (December 2026)
+
+Every read answers these numbers masked, also to a user who may see them: `get#PartyPaymentMethodInfo` and its list, the REST resource
+`paymentMethods/info` among them, have `mayShowNumber` in place of `fullNumbers`, and no `cardNumber` or `accountNumber`. The whole number of one
+record is asked for by itself: `get#PaymentMethodNumber` (REST `paymentMethods/number`), `get#FinancialAccountNumber` or
+`get#QualificationNumber`. Each takes a sign-in of the last five minutes, which a login key or an API key never is (mr-moqui
+`docs/security/Recent-Auth.md`), so an integration that reads whole numbers with a key gets none.
+
+`GET /rest/s1/mantle/lookup` answers the id of each record found and the few fields that name and place it (name or subject, type,
+status, date), no longer the whole row. Read an amount, a note or the like from the record's own services. `lookup#ById`, for
+screens and scripts, is as before.
+
+## Who works for an organization and for its child (December 2026)
+
+A user finds the records of the organizations they work for and of those one level below them. Somebody who works for an organization and
+also for its child now has the child's own children too; before, that depended on the order in which the relationships were read. To see
+whom it concerns, look for a person with a current `PrtEmployee`, `PrtAgent` or `PrtMember` relationship to both.
+
+## A held message is decided by who may work in its queue (December 2026)
+
+`review#HeldRequest` asks for the queue, as every change of a case does: what is held for review in a restricted queue is accepted or
+dismissed by its team alone. A service manager or an administrator who is not on the team no longer has Accept and Dismiss for it in
+BOSS's Channel routing, and sees there only that it waits and for which team. Look that each restricted queue has someone on its team who
+can sign in and holds `SUPPORT_CASE_EDIT`. `heldRequests` of `request/Channels.js` takes the ids of the queues, not of organizations.
+
+## An administrator's REST calls keep private records private (December 2026)
+
+The grant of the Mantle REST API to `ADMIN` (`MANTLE_API_ADMIN`) now has the filter set `MANTLE_PRIVATE_CONTACT`, as the
+administrators of the IronStone apps have. A call no longer finds another user's personal contacts, the private notes of work items,
+the confidential HR cases and tax or government numbers its user has no part in or right to, and a request that has neither an
+organization nor a type which the user's areas take in. Give such a request its `organizationPartyId` when an integration makes it.
+The set also keeps the records of households out (`service/mantle/party/Households.js`). A grant of your own with an organization
+filter set needs this set beside it.
+
+These are seed data, which a seed load brings to an existing database. The grant itself is seed data now too (it was initial
+data): a seed load gives `ADMIN` the REST API again on a server that had taken it away or narrowed it. Take it away once more after
+the load. Two rows are initial data, which it leaves out: the set on the
+simple warehouse screens' grant of mr-marble (`SimpleHhWh_ADMIN`), and on the village's bundle of mr-three. A server with those
+components loads them once (a grant of these two files that was changed gets its shipped values again):
+
+```
+moqui load location=runtime/components/addon/mr-marble/data/SimpleScreensSetupData.xml
+moqui load location=runtime/components/addon/mr-three/data/ThreeSetupInitialData.xml
+```
+
+## The end of somebody's work leaves what their household gives (December 2026)
+
+A household is no employer. When the last work of a person ends, by a separation, a fixed term's end or a removal from the
+organization, their groups end as for anybody, also when they are in a household on the server. Their account stays open then, whatever
+`closeAccount` says, and what the household gave stays. No step or notice names the household. An operator's disable still closes
+the account. A server with no household answers as before.
+
+`UserGroupMember` has a new field, `byHousehold`, which the table check adds: Y for a membership that an account has by being in a
+household. The end of somebody's work leaves such a one, in a household's audience group and in the groups that
+`mantle@household-account-groups` names, and ends every other.
+
+`mantle@household-staff-groups` (`ADMIN` as it ships) names the groups whose members are of the staff also with no relationship to a
+business. Who lives in a household and is neither in one nor works for a business is here only at home: they have no public rooms and no
+mailboxes, and their mail goes on no record by itself. An installation that gives access by other groups adds them.
+
+`merge#Parties` moves the merged party's places in households, with their apps, permissions and what it was chosen to read. It refuses
+two parties with a place in the same one (`HOUSEHOLD_PLACE_CONFLICT`). A person whom a household owns is not available to a
+contact administrator of a business (`check#PartyMerge`, `merge#Parties`).
+
+A permission in a household keeps whose account it was, in `OrganizationPermission.partyId`, which the table check adds empty. What a
+person has there is read by it, so a database that has a household already needs it filled. Without it a person's next account, or
+those of two parties that are merged, get what their bundle starts with: also what an organizer had taken from them, and not what one
+had given beside it. Run this once the new version has started, before an account is made or moved or parties are merged. It changes
+nothing when it is run again (Postgres):
+
+```sql
+UPDATE organization_permission p SET party_id = u.party_id
+  FROM user_account u WHERE u.user_id = p.user_id AND p.party_id IS NULL;
+```
+
+MySQL (names as the database has them):
+
+```sql
+UPDATE ORGANIZATION_PERMISSION p JOIN USER_ACCOUNT u ON u.USER_ID = p.USER_ID
+   SET p.PARTY_ID = u.PARTY_ID WHERE p.PARTY_ID IS NULL;
+```
+
+## The day a deal is expected to close (December 2026)
+
+`SalesOpportunity.estimatedCloseDate` is a day now and was a time: midnight of that day where the user was. The table check never
+changes a column's type, so a database made before keeps the time. A deal of a user behind UTC that closes on the last day of a
+period is then missing from that period in the forecast and in Opportunities, and one of a user ahead of UTC shows the day before.
+Look whether it is so (Postgres and MySQL):
+
+```sql
+SELECT data_type FROM information_schema.columns
+ WHERE lower(table_name) = 'sales_opportunity' AND lower(column_name) = 'estimated_close_date';
+```
+
+`date` needs nothing. For `timestamp with time zone` (`datetime` in MySQL), stop the server, take a backup
+([Upgrading](https://github.com/moqui/mr-moqui/blob/master/docs/Run-Deploy.md#upgrading) in mr-moqui) and change the column before the
+new version starts: a deal that is saved by it meanwhile is a day in UTC already. Name the zone in which the deals were entered in
+place of `America/Chicago`. A plain change to a date takes the day in UTC, the wrong one for a zone ahead of it.
+
+PostgreSQL:
+
+```sql
+ALTER TABLE sales_opportunity ALTER COLUMN estimated_close_date TYPE DATE
+  USING (estimated_close_date AT TIME ZONE 'America/Chicago')::date;
+```
+
+Where users of several zones entered deals, take the day twelve hours later in UTC, which is the right one for each zone from eleven
+hours behind UTC to twelve ahead:
+
+```sql
+ALTER TABLE sales_opportunity ALTER COLUMN estimated_close_date TYPE DATE
+  USING ((estimated_close_date + INTERVAL '12 hours') AT TIME ZONE 'UTC')::date;
+```
+
+MySQL keeps the times in UTC (names as the database has them; run the first statement once only, as a second time would move the days
+again, and restore the backup if anything fails between the two). `CONVERT_TZ` answers null without the server's time zone tables
+(`mysql_tzinfo_to_sql`) and would empty the column, so look first that this gives `2026-12-31 00:00:00`:
+
+```sql
+SELECT CONVERT_TZ('2026-12-31 06:00:00', '+00:00', 'America/Chicago');
+```
+
+```sql
+UPDATE SALES_OPPORTUNITY SET ESTIMATED_CLOSE_DATE = DATE(CONVERT_TZ(ESTIMATED_CLOSE_DATE, '+00:00', 'America/Chicago'))
+ WHERE ESTIMATED_CLOSE_DATE IS NOT NULL;
+ALTER TABLE SALES_OPPORTUNITY MODIFY ESTIMATED_CLOSE_DATE DATE;
+```
+
+For several zones, `DATE(ESTIMATED_CLOSE_DATE + INTERVAL 12 HOUR)` in place of the `DATE(CONVERT_TZ(...))`.
+
+The audit log keeps the times of before, by which the pipeline report as of an earlier day may show such a deal's close a day early.
+
+## A page's review is approved where its change is shown (December 2026)
+
+A landing page's review (`MarketingPageReview`) and a wiki page's (`WikiPageReview`) are approved on the page, beside what the
+version changes, and no longer from a list of notifications (`NotificationTopic.approveAtLink`). The mark is seed data: until
+`moqui load types=seed` has run, the lists still offer Approve, and a landing page is approved there without its change being shown.
+A wiki page's review is refused there.
+
+With MR BOSS, the notice of a landing page's review opens the change by itself once this initial-data file is loaded too, which gives
+its changed rows their shipped values again. Without it the notice opens the page, which has the button See the change:
+
+```
+moqui load location=runtime/components/addon/mr-boss/data/BossSetupMarketingData.xml
+```
+
+## Invitations to a household (December 2026)
+
+`HouseholdInvitation` and `HouseholdInvitationShare` are new, and the table check makes their tables. Their statuses, mail source, mail
+template (`MANTLE_HOME_INVITATION`) and row filters are seed data: load it (`moqui load types=seed`) before a household invites
+somebody. The filters of `MANTLE_PRIVATE_CONTACT` now also keep the outbound mail of a household (`MessageDelivery`) out of a business's lists.
+The mail goes by the server's system mail server; without one an invitation is handed over as a link.
+
+## What a household shares, and its settings (December 2026)
+
+`HouseholdMember` has four new fields, which the table check adds: `signInOfferedDate` and `signInOfferedByUserId` (the help for a child to
+sign in, offered to their other household), `showsBirthday` and `showsContact`. The notification topics `HouseholdJoined` and
+`HouseholdInvitation` are seed data: load it (`moqui load types=seed`), or nobody is told that somebody joined or that an answer is waited for.
+
+A household has a drive, a calendar, a contact book, a chat room and a space for pages, made as its first organizer comes in. One that
+has an organizer already gets them from Household, Settings, Set up what is missing (mr-home), or by
+`mantle.party.HouseholdServices.make#SharedThings` as an organizer. From then on they follow who is in the household.
+
+The own record of a household, its address and its place on a map are changed by who has `HOUSEHOLD_SETTINGS_MANAGE` in it.
+`ADMIN_SETTINGS_MANAGE` counts for a business's record, as before, and no longer for a household's. A household's time zone is
+kept in the setting `OrganizationTimeZone` too.
+
+In a request of a household its people read no more of each other's contacts than each lets the others see there
+(`party/PersonPrivacy.js`): the contact services, the party search and the duplicates check leave out the rest, and birth date and
+gender always. The party document (`MantleParty`) has no contact of a person whom a household owns. On a database that has a household
+already, index the parties again as [above](#an-employees-private-contacts-leave-the-party-index-december-2026).
+
+`get#UserCalendars` says of a calendar whether an organization owns it that the request is not of (`isElsewhere`). BOSS's calendar has a
+household's off until its person turns it on there.
+
+## What a guest is invited to (December 2026)
+
+An invitation of a guest names chat rooms, drives, folders, files, calendars, events and tasks (`invite#Person` `thingList`, by the keys of
+`find#InvitationThings`; `party/HouseholdInvited.js`), and may have a last day (`untilDay`). The table check adds `HouseholdInvitationShare.path` and
+`givenDate`, and `untilDate` of `HouseholdInvitation` and `HouseholdMember`. The job `end_PastHouseholdGuests`, which ends the place of a guest after
+their last day, is seed data: load it (`moqui load types=seed`), or no such place ends by itself.
+
+As a guest's place ends, the rooms the household's people took them into, their part in its events and the location shares between them and
+its people end too, but between two who also work for one business or are in another household together. A room, a drive, a
+calendar, a contact book or an event of no organization that somebody is on who never was of the household stays: it may be of work. A folder or file of the household's own drive ends for
+everybody. Whoever leaves sees no more
+where its people are. `org.moqui.chat.ChatServices.keep#RoomMember` with no role takes somebody out of an archived room too.
+
+`mantle.party.HouseholdOutsideServices` answers, in a household's own request, what its people share outside (`find#OutsideShares`, `end#OutsideShare`) and
+what each guest reaches there (`find#GuestThings`, `end#GuestThing`), and sets a guest's last day (`store#GuestLastDay`). It adds no entity.
+
+Who organizes a household gives others what they hold there or what their own starting bundle lists. So a permission that a bundle starts with later on,
+in a household that is there already, keeps nobody from inviting. The extra bundles (the money) keep their rule.
+
+## Households that a household trusts (December 2026)
+
+A household's organizers name others that it trusts (`mantle.party.HouseholdServices.get#TrustedHouseholds`, `add#TrustedHousehold`, `end#TrustedHousehold`). It is
+a `PartyRelationship` of the new type `PrtTrustedHousehold`, from the household that trusts to the one it trusts, `OrgHousehold` on both sides. `add#` asks for a recent sign-in. The type
+is seed data: load it (`moqui load types=seed`) before anybody names one. With none named, the rules around a child below hold.
+
+- No find of a user has such a row, in a business's request nor in a household's (`limitRelationship` of `party/Households.js`), and `create#` and `update#PartyRelationship` refuse
+  the type. A service of your own that reads `PartyRelationship` with authorization disabled, for whatever type, leaves it out.
+- A rule of your own that asks whether a household trusts another asks `trust()` of `party/Households.js`: `trustedBy(householdPartyId)`, a Set of ids; `forChild(childPartyId,
+  householdPartyId)`; and `comesTo(childPartyId, partyId)`, whether somebody lives in a household that the child's trusts. Make one for a piece of work, as it keeps what it read.
+- `HouseholdProfile` has a new field, `childWritesTrustedOnly` (`HouseholdServices.store#ChildWriting`), empty for the households there are: their children write first to every guest.
+- **What a child loses at the upgrade, with no trust named.** All of it is asked as it is read, nothing is ended or deleted, and it is there again once a household of the child's trusts the other one:
+  - A child who lives in one household and is a guest in another: files, folders, drives, calendars, events, tasks, contact books, saved views of the map and live locations that the people there gave them by name, also by an invitation, and those that the child gave them.
+    A chat whose only people are the two, a direct one or a private room that the others have left, stays to be read, and nobody writes or calls in it. Rooms with others in them go on, and open no other room or call.
+  - What a child shared by name with a guest of their own household does not open for that guest any more, unless the guest lives in a trusted household or the child holds `HOUSEHOLD_GUEST_INVITE`: a tutor
+    who lives in no household here loses the child's files, folders, calendars, events, contact books and live location. An adult of the household shares the same thing with the tutor, or puts them on the event, and that stands. So look before the upgrade
+    at what children share with guests.
+  - A guest with a child's account (`GUARDED_ACCOUNT`) who lives in no household here is such a child, whom no trust covers.
+- `party/HouseholdReach.js` has the rules: `reachOf(partyId)`, the parties that somebody may write to first by the households they are in, which an application's `chat-target` asks; `keptApart(partyId)`, those with whom a room counts for itself alone; `apartFrom(partyId)`,
+  whose things by name do not reach a person; and `mayGive(partyId)`, whether the user, as a child, may give that person something. A share of your own kind with a person by name asks the last as it is made and `apartFrom` as it is read, and sends its notice to `reachedUsers(userIds)`.
+- Who gave a thing is kept from now on, as somebody else may own it: `WorkEffortParty.addedByUserId`, `CalendarShare.sharedByUserId`, `ContactBookShare.sharedByUserId` and `moqui.resource.ResourceDriveMember.addedByUserId`. They are empty in rows of before, which count as given by the owner.
+- `org.moqui.chat.ChatServices.get#RoomAccess` may answer `canPost` false for a member who may read: `send#Message` refuses there too.
+- `HouseholdInvitation.trustedPartyId`, `HouseholdMember.trustedPartyId` and `HouseholdInvitationShare.thruDate` are new: an invitation that a child made by sharing something of their own with somebody of a household that theirs trusts (`party/TrustedGuests.js`,
+  `find#OwnInvitations` and `answer#OwnInvitation`). It has no link. A page of your own that lists invitations offers no new link for one with `isByTrust`.
+
+## Suites of apps (December 2026)
+
+An app root says which suite it is of (`<shell-providers suite="...">`, mr-moqui `docs/ui/Qvt-Client.md`, "Suites"); BOSS's say `business`. Nothing changes for apps that say
+none, or on a server with one suite. For code of your own:
+
+- What a shell provider, a nested render or a screen run as an agent's tool sets in `ec.user.context` ends with it. Code that relied on finding it afterwards sets it itself.
+- Whom `chat-target` and `call-target` refuse is `refusedUserIdList` of `org.moqui.ui.ShellServices.call#Providers`. Adding up `results` refuses too many where there are two suites.
+- `count#UserNotifications` leaves out the topics found only in another suite's shell, as `get#UserNotifications` of the framework does.
+- On a page of a suite `sri.getShellData()` and `sri.getShellProviders(kind)` have that suite's apps and those of none. A screen that lets a user choose among all of
+  their apps asks `sri.getShellProviders(kind, true)`.
+
+## Links by app (December 2026)
+
+A record of a household opens in a page of the household's suite, by the framework's `moqui.maps.MapRoute` rows with `routeApp` `home`
+(mr-home seeds them: `moqui load types=seed`). `mantle.record.RecordRouteServices.get#RecordRoute` says where, for the person and the household in use, and
+`open#Record` where a stored link of a household's record leads. Neither says whether a record is there. A business's links are as they were. For code of your own:
+
+- The addresses of Commons' and Comms' pages in BOSS's services are in `mr-boss/service/ironstone/shared/AppPaths.js`. A service that a household's app calls too takes them
+  from there: `path` for a page to go to now, which may be null, and `stored` for the link of a mail or a notice.
+- A notice of a record that people of a household get too is sent with `noticeLinks` of `mantle/record/RecordRoutes.js`: the business's link and HOME's, of which
+  each recipient gets the first they may open (`link` of `ec.makeNotificationMessage()` takes an array).
+- `ironstone.commons.PaletteServices.get#RecordLink`, and the `url` that BOSS's services answer, may be null in a household's request. Show the name as plain text.
+- `ironstone.shared.ChatterServices.check#RecordUrl` needs `recordEntityName` and `recordId`.
+- `Access.js` has `inBusiness(body)`, the other way of `inHousehold`.
+
+## Tasks of a household, and a change of status taken back (December 2026)
+
+A task of no project that a household owns is for the household's people, in a request of the household: a member or child makes, takes, gives, changes and
+finishes it, and a guest one that is given to them. To everybody else, an administrator and the person's own business request among them, `get#TaskAccess`
+answers that it is not available. Nothing changes for a business's tasks, or on a server with no household. For code of your own:
+
+- `get#TaskAccess` answers `canDelete` (the owner and who manages the project, as before; of a household's task who made it and an organizer) and
+  `householdPartyId`. Ask these in place of comparing the owner. `delete#WorkEffort` asks for the first.
+- Who sees a task is chosen as it is made: another owner, or a parent of the other audience, is refused with `AUDIENCE_FIXED`, whatever writes the row. A
+  household's task has the household as its owner, also when a service names another. Make a sub-task with its parent (`create#SimpleTask`), and not beside it to move it there.
+- Only somebody of the household is put on its task, with an account or without (`PARTY_UNAVAILABLE`), also by a write of `WorkEffortParty`.
+- `mantle.work.TaskServices.undo#TaskStatus` takes back the user's own last change of a task's status within ten minutes, a business's too. For it the audit log
+  has the changes of a work item's `percentComplete`, which no history shows.
+- A task that a phone adds by CalDAV has the person as its owner, as one made on the screens has, so they may delete it.
+- In a household's request a copy of a household's task (`clone#WorkEffort`) is allowed to who may make one there, and nobody but its owner is put on a private task.
+- `WorkItemChanged` tells nobody of a change of status of a household's work, and of its other changes those who follow it with changes on.
+- The feed of all changes (`mantle.party.PartyServices.send#DataDocumentNotifications`, topic `MantleTask`) tells nobody of a household's task any more, nor
+  subscribers of the topic. Notices it has sent already stay. For your own notice of such a task follow it with changes on, or ask `get#UserTodayItems`.
+- `nameHere` of `HouseholdTasks.js` and the history of a task name who left the household too, to its members and children. A guest reads "Someone".
+- The words of a status for a person come from `mantle/work/StatusWords.js`: a home's (To do, Working on it, Waiting, Done, Skipped) in a household's request or for
+  its record, and the description of the status otherwise.
+
+## Today of a household (December 2026)
+
+In a household's request `mantle.work.WorkEffortServices.get#UserTodayItems` answers the day of a home: its service description has the scope and the fields. A business's
+answer has the fields it had, and nothing changes on a server with no household. With one, for a business:
+
+- An event of no organization that is in a household's calendar is the household's. It is not on the business's Today or in its badge, also for who is on it, unless
+  it is in a calendar of the business or of the person's own too.
+- Tasks of the purposes in the enumeration group `EngTaskOwnService` are left out of Today everywhere, and `undo#TaskStatus` takes back none. The group is seed data and empty. If
+  your component works tasks of a purpose by its own service and shows them by its own today-source, add an `EnumGroupMember` for it.
+
+For code of your own:
+
+- A today-source is given `householdPartyId` in a household's request alone. Answer the household's items then, with `itemKey` (`<entity>:<id>`), `group` and `actions`. Your version
+  of a thing takes the place of Mantle's by its `itemKey`, with all of its occurrences when it is an event (`instanceStart`). Whoever calls the service for a home gives with each
+  source the `appKey` of its app, which the shell data has on the app.
+- `mantle/work/WorkScope.js` has the condition of what is on Today (`onToday`, `eventsElsewhere`). Use it in a count of your own, as a count with authorization off has no filters.
+- Which calendars a person has turned off is read by `mantle/work/CalendarRail.js`, which was in `mr-boss/service/ironstone/commons`.
+- `snooze#UserTodayItem` puts off for a person, in a home's request, also what they have no part in: a private task of theirs that nobody is on, an event of the household's
+  calendar, a task that anyone can do. It is kept in the new entity `mantle.work.effort.WorkEffortSnooze`, whose table is made at the next start, and not as a row of `WorkEffortParty`.
+  A query of your own that leaves out what is snoozed reads both, this one only for work the person has no part in.
+- With `wholeHousehold` the service gives a member or child the household's tasks that others have too, and each item says `inHousehold`.
+- `get#ShellCounts` takes `withToday` false, for a counts service of your own that counts the day of the household its page is in. Of who is in several households a push cannot
+  know it: name the counts in a list `byPage` in place of a number, and the page asks. A count that is null is one that could not be counted.
+- A private task that is made or changed with nobody on it publishes the counts of its owner.
+- The photo of a user is at `/apps/userPhoto?userId=` for every app, and the address under Commons' settings is gone. An existing database needs the row `STRT_AVATAR_URL` of
+  mr-boss's `BossSetupData03CommonsAndPermissions.xml` loaded, or avatars show initials. Who is shown whose photo is `Photos.js` of `ironstone.commons`: a client of a project sees their own alone.
+
+## Tasks, pages and contacts in a household's request (December 2026)
+
+HOME mounts BOSS's Tasks, Notes, Knowledge and Contacts. Load the seed data (`moqui load types=seed`): it has a changed row filter of `MANTLE_PRIVATE_CONTACT`, and mr-home's link pages and
+grants. The table check adds `RecordLinkScreen.forHouseholds`. Nothing changes for a business's request or on a server with no household. For code of your own:
+
+- **Relationships.** In a household's request a person finds the relationships of the types Contact, Friend, Spouse and Child between people and contacts they see there, and gives no other type
+  (`limitRelationship` of `party/Households.js`). A view of your own with `PartyRelationship` in it needs aliases for `fromPartyId`, `toPartyId` and `relationshipTypeEnumId`, or its
+  find is refused; `OrganizationRules.spec.js` names the views that lack one.
+- **Contacts.** `party/HouseholdContacts.js` says what a contact is to who asks: their own (`mine`), one the household shares (`household`), or somebody of the household. A shared one is a party
+  that the household owns, in its contact book until it is deleted, and is changed, merged and deleted by `HOUSEHOLD_CONTACTS_EDIT`; `CONTACT_ADMIN` counts for nothing there. `share` puts a copy of one's own among them,
+  or answers the one that is there; one's own is not merged into a shared one.
+- **What is kept with a contact.** Notes, messages, history and files are on the page of the household's contacts and of one's own, and on nobody's page who is of the household (`keepsRecords`). Pass `withRecords` to
+  `get#RecordLinkInfo` where your code reads or writes what is kept with a record. Of messages each person has those they take part in, of whatever type. `get#FullCalendarData` leaves out an event that is there only
+  by somebody else's calendar and that the user may not open; a business has it as Busy.
+- **Pages.** A request of a household knows the household's space and the person's own notes, whatever other space they may read at work (`party/HouseholdPages.js`, by service ECAs on the framework's
+  `get#WikiPageAccess` and `get#WikiViewScope`, so for every service that asks them). Reviews, publishing and spaces of one's own are refused there.
+- **Tasks.** `HouseholdTasks.js` has whom a task may be given to (`choices`) and who sees it in words (`seenByText`). A refusal in a household's request names a task and has no id: take the words of
+  `StatusWords.js` (`refOf`, `missing`). A guest reads the comments of a task they are on.
+- **Who is told of a change.** An app of households has its row of `RecordLinkScreen` with `forHouseholds` Y. It is asked about a household's records alone, so it makes nobody a reader of a business's.
+- `HouseholdServices.rename#Member` changes the name of a person of the household who has no account.
+- Ask `Access.js` (`holds`, `projectClient`) and not `ec.user.hasPermission` in a service or a screen that a household's app may call: a permission from work counts for nothing there.
+
+## Calendars and files where households are (December 2026)
+
+HOME mounts BOSS's Calendar, Files and their settings. Load the seed data (`moqui load types=seed`) for the links to them. Nothing changes on a server with no household. With one, for a business:
+
+- What a household owns (its calendar, its drive, its contact book) is shared with somebody of that household alone, whichever suite asks (`party/HouseholdShares.js`). The members of its drive are its
+  people: `add#DriveMember` and `remove#DriveMember` are refused there. A business shares its own things with no household's group: the framework's services that list the groups to share a report with
+  or to send one to leave it out, and those that save a definition or a schedule refuse it (`service/ReportHousehold.secas.xml`).
+- Who leaves a household loses what its people shared with them by name (drives, files, calendars, contact books), but between two who also work for one business or are in another household together, and
+  on the drives of a business (`party/HouseholdThings.js`).
+- A link of a household's file or calendar is given by who has `HOUSEHOLD_LINK_SHARE` in it, after a [recent sign-in](https://github.com/moqui/mr-moqui/blob/master/docs/security/Recent-Auth.md#a-household). A child gives none of
+  their own things either, unless a household of theirs lets them. The same is asked for a link into a call (`create#CallLink`) or a chat room (`create#InviteLink`) and to a live location (`create#Share`, `update#Share`), in a
+  household's request and of a household's room in any (`service/LinkHousehold.secas.xml`). A guest from outside makes none. So is a later end of a live location's link, and
+  `find#InviteLinks` leaves out the address of a room's link (`pathWaits` where `get#InviteQr` gives it after a recent sign-in). For a child with a guarded account the account's policy (`allowLinks`) counts in every household.
+- The upcoming events of Commons' home page and the meetings of Comms' leave out what is in a household's calendar alone, also for who is on it, as Today does.
+
+For code of your own:
+
+- **Files in a household's request.** The framework's `get#DriveAccess`, `get#Shares`, `create#Drive` and `share#Resource` ask `party/HouseholdFiles.js` by service ECAs (`service/FileHousehold.secas.xml`), so every service that asks them
+  does. A request of a household knows its drive, the person's own files, a shared drive that only its people are on, and what they shared. A drive of the person's own stays there when somebody on it left the household. The drive of the records, mirrors, drives kept in git and
+  a business's drives are not there. A read of drives past these services has to ask `limitAccess` itself. A new drive is a plain folder.
+- **Whom something may be shared with.** Ask `mayShareWith` before a share of your own is written, `offered()` for a list of user groups to choose from, `groupName` for the name of a household's
+  group, whose description says none, and `givesLink` before a link is made or its address is shown. `checkLink` is for a service that its pages call with authorization disabled, which `givesLink` lets through.
+- **Events.** `get#FullCalendarData` answers `organizationPartyId` with each event. `WorkScope.js` `eventsHere(events, partyId)` keeps those that belong on a page of the request. `book#Resource` is refused in a household's request.
+- `Households.groupIds()` has the groups of all households.
+- **Searches of people at work.** `PartyReach.js` `reached(rows or ids)` leaves out who is here by a household alone and who is only an applicant; `search#Person` asks it. Ask it in a search or
+  a page of your own that names people. On a server with no household it leaves out only the applicants, as `withoutApplicants` does.
+
+## A new time of an event checks its rooms and equipment everywhere (December 2026)
+
+`update#WorkEffort`, so a PATCH of `/workEfforts/{workEffortId}` by REST too, is refused (`... is booked then: ...`) for an event whose new time clashes with another booking of its room or equipment, and
+`restore#EventOccurrence` or a status that sets a cancelled event back is refused where one was taken meanwhile. A client that moves events shows the text or tries another time;
+`update#EventOccurrence` with `allowConflicts` keeps both bookings. Mantle's own calls, tasks and production runs are as before.
+
+## Libraries of photos, music, videos and books (December 2026)
+
+The package `mantle.media` is new: libraries, their sources, items, editions and files, collections, shares, and what a person did with an item. The table check makes the tables. Their
+enumerations, statuses and the permissions `MEDIA_LIBRARY_ADD`, `MEDIA_SOURCE_USE` and `MEDIA_SHARE_OUTSIDE` are seed data, and so are the row filters (`data/10-seed/MediaFilters.xml`): load them
+(`moqui load types=seed`) before anybody makes a library, or a grant with an organization filter set finds everybody's. Nothing changes on a server with no library.
+A server that has Media from an earlier build of this release loads them again too: the filters of a kept place (`MediaProgressKept`), the notices, the jobs and the map adapter `homePhotos` came later. The services of that adapter are allowed by
+`data/15-seed-initial/Access.xml`, which a seed load leaves out: load it once by its location, or no photo is on a map for who has no wider grant.
+
+- **Who has what** is one rule, `media/MediaAccess.js`: a person's own library, and what a `MediaShare` gives them or a group of theirs; of a household's, in its own request alone. Ask
+  `MediaAccessServices.get#MediaAccess` for one thing or a list of items, and in a service's own find take `condition` of `media/MediaScope.js`. Where a photo was taken is `MediaItemPlace`,
+  which no find of a user has: `MediaItemServices.get#MediaPlaces` answers it. `MediaFile` and `MediaSource`, with their paths and messages, are found by who contributes to the library, and a creator, a series or
+  a tag by who sees an item with it.
+- **A source counts while who connected it may** (`MediaSource.connectedByUserId`): they own its drive, or may edit in the drive or in the source's folder; or while its `MediaSourceOffer` is in effect. For a household's library they live there too. Otherwise
+  its files are there for nobody, and its items (`MediaItem.mediaSourceId`) for who manages the library. A service that makes a source or an item writes these fields.
+- **`get#DriveAccess` answers more.** Where it gives a user nothing at a path, and a file of a library is there that is shared with them with the right to download and with its place, it gives level 1, in a
+  business's request too (`settleAccess` of `party/HouseholdFiles.js`, by the service ECA `DriveAccessAtHome`). It gives nothing for the drive or a folder. A service ECA of your own on that
+  service runs before or after this one, so let it take away and not add.
+- **A drive with no owner and no members** is one of a household's library (`MediaLibraryServices.create#LibraryDrive`). `get#DriveAccess` gives every user level 0 there, also with authorization disabled; a service that has
+  checked its caller works in it with `ec.artifactExecution.runAsSystem`.
+- **Scans and jobs** ([Media](Media.md)). `data/10-seed/MediaJobs.xml` has four new jobs, which start with the seed data: `scan_MediaSources_frequent` and `drain_MediaWork_frequent` each minute,
+  `hash_MediaFiles_daily` and `clean_MediaCatalog_daily` at night. With no library each costs a find. Their limits are the new element `media-library` within `mantle` in `MoquiConf.xml`.
+- **Files on a disk open after the first scan.** The tag of a file on a `disk://` drive has another form now, and what is sent is compared with it. After the upgrade such a file opens for nobody it is shared with, nor in the
+  library, until its folder was scanned. That starts by itself within a minute of the server's start (`after-startup` calls `ask#DiskScans`), `scans-at-once` folders at a time, and reads the first and last 64 KiB of each file. A server that runs no
+  jobs scans nothing: there who manages the library asks for one (`scan#MediaSource`). Items, shares and pictures stay.
+- **Rules on Files.** `index#DriveFiles`, `move#DriveMetadata`, `remove#DriveMetadata`, `trash#Resource` and `trash#Location` have a service ECA each (`service/Media.secas.xml`), and a push to a drive's repository a git ECA. On a server with no
+  library they cost one look into the cache. Code of your own that writes into a drive past `FileServices` calls `index#DriveFiles` after it, or its files wait for the daily scan.
+- **The data tools** (Tools › Data, REST, exports that are not whole) have no entity of the package. An administrator can still read the names of files there, in `DbResource`, as of any file that is kept in the database. The drive of a
+  library is named by the library's id and not by its name; `clean_MediaCatalog_daily` renames those there are.
+- **People who leave** take what is theirs out of the household's Media ([Media](Media.md#people-who-come-and-go)). `data/10-seed/MediaNotices.xml` has two notification topics, whose links an application adds. An application's own leaving calls `copy#LeavingFolder` in no transaction.
+- **New fields.** `MediaItem` has `takenLocal`, `placeholder`, `groupKey`, `fromItemId` and `missingDate`, `MediaFile` has `nameHash`, `trashId`, `insteadOfFileId` and `keptDate`, and `MediaSource` has the scan's claim and problems, and `emptyPaths`. The index
+  `MEDIA_ITEM_TAKEN` is on `takenLocal` in place of `takenDate`, and `MEDIA_FILE_WORK` on the step and the file's date: on a database with the earlier ones drop both, and the table check makes them again.
+  `MediaItemFormer` is new, and `MediaFile.trackOrder`: what an album or a book was before somebody said that it is the other, and the order of an audiobook's parts. `MediaProgress` has `savedMillis` and `priorMillis` for `savedAt` and `priorAt`,
+  and the index `MEDIA_PROGRESS_KEPT_DATE` for `MEDIA_PROGRESS_KEPT`, which had the name of its table; a database with these of an earlier build of this release may drop them.
+
+## Renewals stop where a gateway may not be used (December 2026)
+
+A renewal of a shop subscription is no longer charged through a payment gateway that is disabled for the organization or whose
+binding (`PaymentGatewayOrganization`) has ended, nor through one that the organization has no binding for and none of its stores
+names. The subscription is then Renewal payment due and the customer is asked for another card. Before the upgrade, look for contracts
+in effect whose card (`PaymentMethod.paymentGatewayConfigId`) is kept at such a gateway, and permit it again in Admin, Connections, if
+their renewals are to go on. Once a gateway is permitted again, staff retry each waiting renewal in Commerce.
+
+A renewal that was charged although a refund cancelled the subscription, its payment being sent before, is told to the staff who look
+after the store's subscriptions. The topic of that notice, `SubscriptionChargedAfterCancel`, is initial data. On a database made
+before it, nothing is kept of the notice, and the log says so, until the topic is loaded, with the server stopped:
+
+```
+moqui load location=runtime/components/addon/mr-mantle/data/15-seed-initial/CommerceAndShipping.xml
+```
+
+and with MR BOSS its `data/BossSetupData06CommerceAndAdmin.xml` after it, which has the notice's link. Mantle's file writes its jobs,
+topics and permissions as shipped, so redo a deployment's own changes to them afterwards. The parameters of the subscription
+renewal email have a new one, `note`, which says so to the customer and is empty for any other renewal.
+
+## The limit on release files is the namespace's (December 2026)
+
+The files of releases count over all the repositories of an account or a group, against its Git LFS limit; they counted for each
+repository alone. Nothing stored is removed: a namespace that is over the limit adds no release file until some are removed or its limit
+is raised. Its usage page shows what they take. A deleted repository now takes the files of its releases with it. Where the
+database has the foreign key from `SmithyReleaseAsset` to `SmithyRepository`, such a deletion was refused before, so nothing was left;
+where it does not, the files of repositories deleted earlier stay stored, and count nowhere.
+
+## A decision names what was read, also from a notice (December 2026)
+
+An approval, a refusal or a return of a timesheet, an allocation, an attendance correction, a pay adjustment or a budget's draft names
+the revision that the person read (`recordRevision`), and is refused when the record changed since: with `REVISION_CHANGED`, or with
+`REVISION_REQUIRED` when it names none. The pages of BOSS and Marble send it.
+
+The notices Timesheet to Approve (`TimesheetApproval`) and Allocation to Approve (`AllocationRequest`) that were sent before the upgrade
+do not have it. Approve and Refuse on such a notice answer "Open it to decide", and nothing is decided: the approver opens the notice's
+link and decides on the page, which marks the notice read. Nothing is to be loaded or changed, and no request is lost. The notices of
+the other kinds had the revision already.
+
+A program of yours that calls these services as a person (`approve#Timesheet`, `return#Timesheet`, `approve#`, `reject#` and
+`staff#Allocation`, `decide#Correction`, `decide#Adjustment`, `change#BudgetState` to approve) reads the record first and sends its
+`recordRevision`: `get#TimesheetAccess` or `find#Timesheets`, `find#Allocations` or `get#TeamPlan`, `find#Attendance` or `get#Day`,
+`find#Adjustments` (its `revision`), `get#BudgetAmounts`.

@@ -19,6 +19,7 @@
 //   scope (FacilityScope.js). AssetServices.move#Asset makes a new asset for a move to another facility (a stock rule), so the
 //   move writes the asset's facility and location directly, both audit-logged, after the checks.
 const lib = ec.resource.script("component://mr-mantle/service/mantle/ledger/EntityLib.js")
+const partyNotes = () => ec.resource.script("component://mr-mantle/service/mantle/party/PartyNotes.js")
 const maintenanceAccess = ec.resource.script("component://mr-mantle/service/mantle/work/MaintenanceAccess.js")
 const facilityScope = ec.resource.script("component://mr-mantle/service/mantle/facility/FacilityScope.js")
 const zones = ec.resource.script("component://mr-mantle/service/mantle/party/TimeZones.js")
@@ -49,9 +50,9 @@ const {blank, textOrNull: text, yes: flag, statusText, enumText} = ec.resource.s
     "component://framework/service/org/moqui/ScriptLib.js"
 )
 const factory = () => ec.entity.conditionFactory
-const like = (field, term) =>
+const containsText = (field, term) =>
     factory()
-        .makeCondition(field, "like", "%" + String(term).replace(/[\\%_]/g, c => "\\" + c) + "%")
+        .makeCondition(field, "contains", String(term))
         .ignoreCase()
 const anyOf = conditions => factory().makeCondition(conditions, "or")
 const today = () => ec.l10n.format(ec.user.nowTimestamp, "yyyy-MM-dd")
@@ -171,6 +172,33 @@ function equipmentOf(userScope, assetId, lock = false) {
 function requirePersonAsset(assetId) {
     if (lib.personCall()) maintenanceAccess.requireAsset(scopeWith("resourceEdit"), assetId)
 }
+// Whether the user may, for a page that offers it: the change of a file of the equipment (StockScope.js changesFiles) or
+// of its maintenance record (AssetMaintenanceContent) is asked the same
+function changesAsset(assetId) {
+    try {
+        maintenanceAccess.requireAsset(scopeWith("resourceEdit"), assetId)
+        return true
+    } catch (error) {
+        return false
+    }
+}
+// The model of equipment: a product of the scope's organizations, or one with no owner
+function requireModel(userScope, productId) {
+    if (!blank(productId) && !facilityScope.ownsProduct(userScope, one("mantle.product.Product", {productId})))
+        denied("VALUE_INVALID", "Choose a valid product")
+}
+// The same of a person's own create#Equipment (REST): of an owner, a facility, a product and a parent of their maintenance scope,
+// and no stock
+function requirePersonEquipment({ownerPartyId, facilityId, assetTypeEnumId, productId, parentAssetId}) {
+    if (!lib.personCall()) return
+    const userScope = scopeWith("resourceEdit")
+    if (!maintenanceAccess.covers(userScope, ownerPartyId))
+        denied("OWNER_UNAVAILABLE", "Organization " + (ownerPartyId || "") + " is not available")
+    if (stockTypes.includes(assetTypeEnumId)) denied("TYPE_INVALID", "Equipment is not stock")
+    if (!blank(facilityId)) maintenanceAccess.requireFacility(userScope, facilityId)
+    requireModel(userScope, productId)
+    if (!blank(parentAssetId)) equipmentOf(userScope, parentAssetId)
+}
 // A maintenance plan or meter (key: its id) for equipment the caller has checked: one of its own product, whichever organization
 // has the product; another product's only as the user finds it.
 function modelRow(entityName, key, asset) {
@@ -203,10 +231,12 @@ function findEquipment(p) {
                 ])
             )
         if (!blank(p.text)) {
-            const alternatives = ["assetId", "assetName", "serialNumber", "softIdentifier"].map(field => like(field, p.text))
+            const alternatives = ["assetId", "assetName", "serialNumber", "softIdentifier"].map(field =>
+                containsText(field, p.text)
+            )
             const registered = Array.from(
                 find(REGISTRATION)
-                    .condition(anyOf([like("registrationNumber", p.text), like("licenseNumber", p.text)]))
+                    .condition(anyOf([containsText("registrationNumber", p.text), containsText("licenseNumber", p.text)]))
                     .selectField("assetId")
                     .limit(100)
                     .list()
@@ -335,7 +365,8 @@ function findFacilities(p) {
     const filtered = () => {
         let query = scoped(find(FACILITY))
         if (!blank(p.facilityId)) query = query.condition("facilityId", p.facilityId)
-        if (!blank(p.text)) query = query.condition(anyOf([like("facilityId", p.text), like("facilityName", p.text)]))
+        if (!blank(p.text))
+            query = query.condition(anyOf([containsText("facilityId", p.text), containsText("facilityName", p.text)]))
         if (!blank(p.facilityTypeEnumId)) query = query.condition("facilityTypeEnumId", p.facilityTypeEnumId)
         if (flag(p.bookable)) query = query.condition("bookable", "Y")
         if (!blank(p.minCapacity)) query = query.condition("capacity", "greater-equals", toDecimal(p.minCapacity))
@@ -484,7 +515,8 @@ function storeEquipment(p) {
     for (const name of identityFields) if (has(name)) values[name] = blank(p[name]) ? null : p[name]
     if (has("assetName") && blank(p.assetName)) denied("NAME_REQUIRED", "Give the equipment a name")
     if (!blank(p.classEnumId)) enumOf(p.classEnumId, "AssetClass", "asset class")
-    if (!blank(p.warrantyPartyId) && !one("mantle.party.Party", {partyId: p.warrantyPartyId}))
+    // a warrantor is a party the user reads, or the one the equipment has
+    if (!blank(p.warrantyPartyId) && p.warrantyPartyId !== existing?.warrantyPartyId && !partyNotes().reads(p.warrantyPartyId))
         denied("VALUE_INVALID", "Choose a valid warrantor")
     if (has("parentAssetId")) {
         values.parentAssetId = blank(p.parentAssetId) ? null : p.parentAssetId
@@ -510,7 +542,7 @@ function storeEquipment(p) {
     if (stockTypes.includes(assetTypeEnumId)) denied("TYPE_INVALID", "Equipment is not stock")
     enumOf(assetTypeEnumId, "AssetType", "asset type")
     if (!blank(p.facilityId)) maintenanceAccess.requireFacility(userScope, p.facilityId)
-    if (!blank(p.productId) && !one("mantle.product.Product", {productId: p.productId})) denied("VALUE_INVALID", "Choose a valid product")
+    requireModel(userScope, p.productId)
     const created = call(
         "mantle.product.EquipmentServices.create#Equipment",
         Object.assign({}, values, {
@@ -673,13 +705,14 @@ function storeRegistration(p) {
     if (!blank(p.assetRegSeqId) && !existing) denied("RECORD_UNAVAILABLE", "That registration is not available")
     const values = {}
     for (const name of ["fromDate", "thruDate", "registrationDate", "govAgencyPartyId", "registrationNumber", "licenseNumber"])
-        if (p[name] !== undefined) values[name] = blank(p[name]) ? null : p[name]
+        if (lib.given(p, name)) values[name] = blank(p[name]) ? null : p[name]
     const merged = Object.assign({}, existing ? lib.map(existing) : {}, values)
     if (blank(merged.registrationNumber) && blank(merged.licenseNumber))
         denied("NUMBER_REQUIRED", "Give the registration or license number")
     if (merged.fromDate != null && merged.thruDate != null && ms(merged.thruDate) < ms(merged.fromDate))
         denied("DATES_INVALID", "The registration cannot end before it starts")
-    if (!blank(values.govAgencyPartyId) && !one("mantle.party.Party", {partyId: values.govAgencyPartyId}))
+    const agencyPartyId = values.govAgencyPartyId
+    if (!blank(agencyPartyId) && agencyPartyId !== existing?.govAgencyPartyId && !partyNotes().reads(agencyPartyId))
         denied("VALUE_INVALID", "Choose a valid agency")
     if (existing) {
         call("update#" + REGISTRATION, Object.assign({assetId: asset.assetId, assetRegSeqId: existing.assetRegSeqId}, values))
@@ -910,4 +943,4 @@ function run(op, p) {
     if (!Object.hasOwn(operations, op)) throw new Error("Unknown maintenance resource operation " + op)
     return operations[op](p || {})
 }
-;({execute: run, requirePersonAsset, modelRow, facilityTimeZone, facilityIdsOf, equipmentFind, subtreeIds, stockTypes})
+;({execute: run, requirePersonAsset, changesAsset, requirePersonEquipment, modelRow, facilityTimeZone, facilityIdsOf, equipmentFind, subtreeIds, stockTypes})

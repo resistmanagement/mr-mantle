@@ -46,8 +46,7 @@ const stateRank = {failed: 0, pending: 1, required: 2, passed: 3}
 const stateText = {required: "Inspection required", pending: "Pending", failed: "Failed", passed: "Passed"}
 
 const zero = () => toDecimal(0)
-const dec = value => toDecimal(value ?? 0)
-const {blank, statusText, enumText} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {blank, statusText, enumText, dec} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const str = value => (blank(value) ? null : String(value).trim())
 const text = value => (value == null ? null : dec(value).compare(0) === 0 ? "0" : String(dec(value).toNumber()))
 const production = () => ec.resource.script("component://mr-mantle/service/mantle/work/Production.js")
@@ -518,7 +517,7 @@ function sourceStatus(p) {
         "QUALITY_VERIFY",
         "QUALITY_DISPOSE"
     ])
-    const userScope = posting.scope()
+    const userScope = posting.scope("MANUFACTURING")
     let runId = str(p.workEffortId)
     const operation = blank(p.operationWorkEffortId) ? null : one(RUN_WORK, {workEffortId: p.operationWorkEffortId})
     const line = blank(p.productionRunLineId) ? null : one(LINE, {productionRunLineId: p.productionRunLineId})
@@ -561,7 +560,7 @@ function sourceStatus(p) {
 // receipt (GATE_FINAL); a passed gate needs no other (GATE_PASSED).
 function createInspection(p) {
     requireAny(["QUALITY_INSPECT"])
-    const userScope = posting.scope()
+    const userScope = posting.scope("MANUFACTURING")
     const run = production().runOf(userScope, p.workEffortId, true)
     if (!openRunStatuses.includes(run.statusId))
         denied("RUN_NOT_OPEN", "Work order " + run.workEffortId + " is " + runText(run.statusId))

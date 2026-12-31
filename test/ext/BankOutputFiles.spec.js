@@ -21,6 +21,13 @@ function errorOf(name, params) {
     return null
 }
 
+/** A person with one name, as Mantle makes of who joins a site or checks out as a guest. */
+function oneName(firstName) {
+    const { partyId } = call("create#mantle.party.Party", { partyTypeEnumId: "PtyPerson" })
+    call("create#mantle.party.Person", { partyId, firstName })
+    return partyId
+}
+
 feature("set up a company bank account with NACHA settings, a payee and ACH payments", {
     when() {
         payeeId = call("mantle.party.PartyServices.create#Person", { firstName: "Pat", lastName: "Payee" }).partyId
@@ -88,7 +95,7 @@ feature("a second NACHA run has nothing to send, and bad configuration is refuse
 })
 
 // SEC-BOS-123: a payee's name with a line break or a letter whose upper case is longer (ß) neither splits nor lengthens a
-// record: NACHA's name is upper case printable ASCII cut to its 22 columns, Positive Pay's printable ASCII
+// record; nor does a person with one name have "null" for a last one (Community member, a checkout's Guest). NACHA's name is upper case printable ASCII cut to its 22 columns, Positive Pay's printable ASCII
 feature("a payee's name with a line break stays one field of one record in NACHA and Positive Pay", {
     when() {
         const oddId = call("mantle.party.PartyServices.create#Person", { firstName: "Pat\nEvil", lastName: "Straße" }).partyId
@@ -97,6 +104,15 @@ feature("a payee's name with a line break stays one field of one record in NACHA
         call("mantle.account.PaymentServices.create#Payment", { fromPartyId: organizationPartyId, toPartyId: oddId, amount: "12.00",
                 amountUomId: "USD", paymentMethodId: companyBankId, toPaymentMethodId: oddBankId, paymentInstrumentEnumId: "PiAch",
                 statusId: "PmntAuthorized", effectiveDate: effectiveTime - 3600000 })
+        // the name of the person, and that on the account
+        for (const [accountNumber, onAccount] of [["777888999", {}], ["777888000", { firstNameOnAccount: "Ola" }]]) {
+            const toPartyId = oneName("Rosa")
+            const toPaymentMethodId = call("mantle.account.PaymentMethodServices.create#BankAccount", { ownerPartyId: toPartyId, bankName: "Payee Bank",
+                routingNumber: "011000015", accountNumber, typeEnumId: "BatChecking", ...onAccount }).paymentMethodId
+            call("mantle.account.PaymentServices.create#Payment", { fromPartyId: organizationPartyId, toPartyId, amount: "13.00", amountUomId: "USD",
+                paymentMethodId: companyBankId, toPaymentMethodId, paymentInstrumentEnumId: "PiAch", statusId: "PmntAuthorized",
+                effectiveDate: effectiveTime - 3600000 })
+        }
         const nacha = call("mantle.ext.account.NachaServices.generate#NachaFile", { paymentMethodId: companyBankId, addNewLine: true,
                 effectiveEntryDate: "2026-12-16" }).fileText.split("\n").filter(l => l.length)
         const checkBankId = call("mantle.account.PaymentMethodServices.create#BankAccount", { ownerPartyId: organizationPartyId,
@@ -113,8 +129,92 @@ feature("a payee's name with a line break stays one field of one record in NACHA
         nacha.length == 10
         nacha.every(l => l.length == 94 && !/[^\x20-\x7E]/.test(l))
         nacha[2].includes("PAT EVIL STRASSE")
+        assert.deepEqual(nacha.slice(3, 5).map(l => l.substring(54, 76).trim()).sort(), ["OLA", "ROSA"])
         posPay.length == 1
         posPay[0].length == 87 && posPay[0].includes("Pat Evil Straße".normalize("NFKD").replace(/[^\x20-\x7E]/g, " "))
+    },
+})
+
+feature("a payment whose payee's or payer's account ended, is another party's or no one's, is left out of the file, and given the current one is in the next", {
+    when() {
+        const NACHA = "mantle.ext.account.NachaServices.generate#NachaFile"
+        const account = (ownerPartyId, accountNumber) => call("mantle.account.PaymentMethodServices.create#BankAccount", { ownerPartyId,
+                bankName: "Other Bank", routingNumber: "011000015", accountNumber, typeEnumId: "BatChecking" }).paymentMethodId
+        // the second pays by debit, the others are paid
+        const parties = ["Ended", "Debited", "Moved", "Ending", "Ownerless"].map(lastName =>
+                call("mantle.party.PartyServices.create#Person", { firstName: "Pat", lastName }).partyId)
+        const [ended, debited, moved, ending, ownerless] = parties.map((partyId, index) => account(partyId, "60000" + index))
+        const company = { party: organizationPartyId, method: companyBankId }
+        const ids = [ended, debited, moved, ending, ownerless].map((method, index) => {
+            const other = { party: parties[index], method }
+            const [from, to] = index === 1 ? [other, company] : [company, other]
+            return call("mantle.account.PaymentServices.create#Payment", { fromPartyId: from.party, toPartyId: to.party, amount: "21.00",
+                    amountUomId: "USD", paymentMethodId: from.method, toPaymentMethodId: to.method, paymentInstrumentEnumId: "PiAch",
+                    statusId: "PmntAuthorized", effectiveDate: effectiveTime - 3600000 }).paymentId
+        })
+        const set = (paymentMethodId, fields) =>
+            ec.entity.find("mantle.account.method.PaymentMethod").condition("paymentMethodId", paymentMethodId).updateAll(fields)
+        const past = { thruDate: effectiveTime - 60000 }
+        for (const id of [ended, debited]) set(id, past)
+        set(moved, { ownerPartyId: payeeId })
+        set(ownerless, { ownerPartyId: null })
+        // this one ends before the day of the file's entries, the next business day
+        set(ending, { thruDate: effectiveTime + 3600000 })
+        const legs = paymentId => Array.from(ec.entity.find("mantle.account.payment.PaymentLeg").condition("paymentId", paymentId).list())
+        const inFile = () => ids.map(paymentId => legs(paymentId).some(row => row.paymentMethodFileId))
+        ec.message.clearAll()
+        const first = call(NACHA, { paymentMethodId: companyBankId })
+        const text = ec.message.messagesString
+        ec.message.clearAll()
+        const before = inFile()
+        set(ending, past)
+        ids.forEach((paymentId, index) => call("mantle.account.PaymentServices.update#Payment", { paymentId,
+                [index === 1 ? "paymentMethodId" : "toPaymentMethodId"]: account(parties[index], "70000" + index) }))
+        const next = call(NACHA, { paymentMethodId: companyBankId })
+        return { ids, first, text, before, next, after: inFile() }
+    },
+    then({ ids, first, text, before, next, after }) {
+        first.paymentMethodFileId == null && before.length == 5 && !before.includes(true)
+        const reasons = ids.map(id => first.leftOutPayments.find(row => row.paymentId === id)?.reason)
+        const expected = ["payee", "payer", "payee", "payee"].map(party => "the " + party + "'s bank account has ended or is no longer theirs")
+                .concat("the payee's bank account has no owner on record")
+        reasons == expected && ids.every(id => text.includes(id))
+        text.includes("Give each the payee's current account") && text.includes("Give each the payer's current account")
+        text.includes("Record the owner of the account")
+        after.length == 5 && !after.includes(false) && next.leftOutPayments.length == 0
+        [0, 1, 2, 3, 4].every(index => next.fileText.includes("70000" + index) && !next.fileText.includes("60000" + index))
+    },
+})
+
+feature("the account of a bill-to party that pays a customer's order is debited, and the refund goes back to it", {
+    when() {
+        const NACHA = "mantle.ext.account.NachaServices.generate#NachaFile"
+        const [customerPartyId, billToId] = ["Customer", "Parent"].map(lastName =>
+                call("mantle.party.PartyServices.create#Person", { firstName: "Bill", lastName }).partyId)
+        const paymentMethodId = call("mantle.account.PaymentMethodServices.create#BankAccount", { ownerPartyId: billToId, bankName: "Parent Bank",
+                routingNumber: "011000015", accountNumber: "800001", typeEnumId: "BatChecking" }).paymentMethodId
+        const { orderId, orderPartSeqId } = call("mantle.order.OrderServices.create#Order", { vendorPartyId: organizationPartyId, customerPartyId })
+        call("create#mantle.order.OrderPartParty", { orderId, orderPartSeqId, partyId: billToId, roleTypeId: "CustomerBillTo" })
+        const pay = fields => call("mantle.account.PaymentServices.create#Payment", { amount: "33.00", amountUomId: "USD", statusId: "PmntPromised",
+                paymentInstrumentEnumId: "PiAch", effectiveDate: effectiveTime - 3600000, ...fields }).paymentId
+        const paymentId = pay({ fromPartyId: customerPartyId, toPartyId: organizationPartyId, toPaymentMethodId: companyBankId, orderId, orderPartSeqId })
+        call("mantle.order.OrderServices.set#OrderBillingShippingInfo", { orderId, orderPartSeqId, paymentId, paymentMethodId })
+        const find = id => ec.entity.find("mantle.account.payment.Payment").condition("paymentId", id)
+        const send = id => {
+            find(id).updateAll({ statusId: "PmntAuthorized" })
+            const { fileText, leftOutPayments } = call(NACHA, { paymentMethodId: companyBankId })
+            return { entry: String(fileText || "").split("\n").find(line => line.startsWith("6") && line.includes("800001")), leftOutPayments }
+        }
+        const debit = send(paymentId)
+        const refundId = pay({ fromPartyId: organizationPartyId, toPartyId: customerPartyId, amount: "13.00" })
+        call("mantle.account.PaymentServices.set#PaymentRefundFor", { paymentId: refundId, refundForPaymentId: paymentId })
+        return { debit, refund: send(refundId), payment: find(paymentId).one(), customerPartyId, refundTo: find(refundId).one().toPaymentMethodId, paymentMethodId }
+    },
+    then({ debit, refund, payment, customerPartyId, refundTo, paymentMethodId }) {
+        payment.fromPartyId == customerPartyId && payment.statusId == "PmntDelivered" && refundTo == paymentMethodId
+        // a debit of the account, then a credit to it
+        debit.entry.startsWith("627") && debit.entry.includes("0000003300") && debit.leftOutPayments.length == 0
+        refund.entry.startsWith("622") && refund.entry.includes("0000001300") && refund.leftOutPayments.length == 0
     },
 })
 
@@ -279,8 +379,10 @@ feature("generate Positive Pay files #format", {
         const bankId = call("mantle.account.PaymentMethodServices.create#BankAccount", { ownerPartyId: organizationPartyId,
                 description: "PosPay " + format, bankName: "Test Bank", routingNumber: "021000021", accountNumber: "7770001234",
                 typeEnumId: "BatChecking", currencyUomId: "USD", posPayFormatEnumId: format, posPayBankNumber: "123" }).paymentMethodId
+        // the second to a person with one name, as each format takes the payee's name by itself
+        const payees = [payeeId, oneName("Rosa")]
         for (const [index, amount] of ["150.00", "75.50"].entries()) {
-            call("mantle.account.PaymentServices.create#Payment", { fromPartyId: organizationPartyId, toPartyId: payeeId, amount, amountUomId: "USD",
+            call("mantle.account.PaymentServices.create#Payment", { fromPartyId: organizationPartyId, toPartyId: payees[index], amount, amountUomId: "USD",
                     paymentMethodId: bankId, paymentRefNum: String(2001 + index), paymentInstrumentEnumId: "PiCompanyCheck",
                     statusId: "PmntDelivered", effectiveDate: effectiveTime - 3600000 })
         }
@@ -293,6 +395,7 @@ feature("generate Positive Pay files #format", {
         out.fileText.length > 0
         out.fileText.includes("2001")
         out.fileText.includes("2002")
+        out.fileText.includes("Rosa") && !out.fileText.includes("null")
         payments.length == 2 && payments.every(p => p.paymentMethodFileId == out.paymentMethodFileId)
     },
 })
@@ -423,6 +526,55 @@ feature("system messages carry the files: a return is consumed, a file is queued
         again.systemMessageId == null
         message.isOutgoing == "Y"
         message.paymentMethodFileId == nachaOut.paymentMethodFileId
+    },
+})
+
+feature("an approver sends a file to the bank; a cancelled one is not sent", {
+    when() {
+        const grants = ec.resource.script("component://mr-mantle/test/ServiceGrants.js")
+        const fileId = call("create#mantle.account.method.PaymentMethodFile", { paymentMethodId: companyBankId, fileTypeEnumId: "PmftNacha",
+                fileDate: effectiveTime, fileText: "FILE" }).paymentMethodFileId
+        const send = paymentMethodFileId => {
+            ec.message.clearAll()
+            const out = grants.held(approverId, "mantle.account.PaymentMethodServices.produce#PaymentMethodFileSystemMessage",
+                { paymentMethodFileId, systemMessageTypeId: "TestBankOut", systemMessageRemoteId: "TEST_BANK" })
+            const text = String(ec.message.getMessagesString() || "")
+            ec.message.clearAll()
+            const messages = ec.entity.find("moqui.service.message.SystemMessage").condition({ paymentMethodFileId }).disableAuthz().count()
+            return { error: out.error, systemMessageId: out.systemMessageId, text, messages }
+        }
+        return { sent: send(fileId), cancelled: send(cancelledFileId) }
+    },
+    then({ sent, cancelled }) {
+        sent.error == ""
+        sent.systemMessageId != null && sent.messages == 1
+        cancelled.error == ""
+        cancelled.text.includes("File " + cancelledFileId + " is cancelled, so it is not sent")
+        cancelled.systemMessageId == null && cancelled.messages == 0
+    },
+})
+
+feature("cancelling a file goes by its messages of any type and remote: a waiting one is cancelled with it, a sent one keeps it", {
+    when() {
+        const cancel = (statusId) => {
+            const { paymentMethodFileId } = call("create#mantle.account.method.PaymentMethodFile", { paymentMethodId: companyBankId,
+                    fileTypeEnumId: "PmftNacha", fileDate: effectiveTime, fileText: "FILE" })
+            // not the type that the file's own type names
+            const { systemMessageId } = call("create#moqui.service.message.SystemMessage", { systemMessageTypeId: "TestBankOut",
+                    systemMessageRemoteId: "TEST_BANK", isOutgoing: "Y", statusId, paymentMethodFileId, initDate: effectiveTime })
+            ec.message.clearAll()
+            call("mantle.account.PaymentMethodServices.cancel#PaymentMethodFile", { paymentMethodFileId })
+            const text = String(ec.message.getMessagesString() || "")
+            ec.message.clearAll()
+            return { text, message: ec.entity.find("moqui.service.message.SystemMessage").condition({ systemMessageId }).one().statusId,
+                    isCancelled: ec.entity.find("mantle.account.method.PaymentMethodFile").condition({ paymentMethodFileId }).one().isCancelled }
+        }
+        return { waiting: cancel("SmsgError"), sent: cancel("SmsgSent") }
+    },
+    then({ waiting, sent }) {
+        waiting.message == "SmsgCancelled" && waiting.isCancelled == "Y"
+        sent.message == "SmsgSent" && sent.isCancelled != "Y"
+        sent.text.includes("already sent in SystemMessage")
     },
 })
 

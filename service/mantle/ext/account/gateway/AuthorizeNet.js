@@ -24,6 +24,7 @@
 // hemp: mr-mantle:interface/AuthorizeNet
 const lib = ec.resource.script("component://mr-mantle/service/mantle/ledger/EntityLib.js")
 const G = ec.resource.script("component://mr-mantle/service/mantle/ext/account/gateway/GatewayLib.js")
+const {addressOf} = ec.resource.script("component://mr-mantle/service/mantle/other/WebAddress.js")
 const {rowsIn} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const {one, rows, find, call, ms} = lib
 const {clip, record, refuse, describe, isRefund, authorizedTransaction} = G
@@ -142,7 +143,8 @@ function send(gw, requestName, body) {
         return {unknown: "No answer from Authorize.Net: " + clip(error?.message ?? error, 200)}
     }
     const status = response.getStatusCode()
-    if (status >= 400 && status < 500) return {refused: "Authorize.Net refused the request (HTTP " + status + ")"}
+    // a timeout (408), as a server's error below: the request may have been acted on
+    if (status >= 400 && status < 500 && status !== 408) return {refused: "Authorize.Net refused the request (HTTP " + status + ")"}
     if (status !== 200) return {unknown: "Authorize.Net answered HTTP " + status}
     // the JSON answers start with a byte order mark
     const text = String(response.text() || "").replace(/^﻿/, "")
@@ -1324,7 +1326,7 @@ function prepareCard(p) {
         gatewayCustomerId,
         pageUrl: form.formUrl,
         pageFields: form.fields,
-        hosts: [form.formUrl.replace(/^(https:\/\/[^/]+).*$/, "$1")]
+        hosts: [addressOf(form.formUrl).origin]
     })
 }
 // find#EnteredCards: the cards of the entry's profile, or without a label those of the customer's own.

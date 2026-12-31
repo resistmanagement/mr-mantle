@@ -68,12 +68,16 @@ const headerFields = [
 // with productionApplicability, so a form that does not show them never clears them; empty outside the production context
 const productionFields = ["productionStageEnumId", "sampleBasisEnumId", "productBomId", "operationWorkEffortId"]
 
-const {blank, textOrNull: text, yes: truthy} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
-const dec = value => toDecimal(value ?? 0)
+const {
+    blank,
+    textOrNull: text,
+    yes: truthy,
+    dec,
+    unique
+} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const decimal = value => (blank(value) ? null : toDecimal(value))
 const textOf = value => (value == null || value === "" ? null : String(toDecimal(value).toNumber()))
 const now = () => ec.user.nowTimestamp
-const unique = values => [...new Set(values.filter(value => value != null && value !== ""))]
 const same = (a, b) => {
     if (blank(a) && blank(b)) return true
     if (blank(a) || blank(b)) return false
@@ -468,7 +472,7 @@ function findTemplates(p) {
         if (!blank(p.templateName))
             query = query.condition(
                 ec.entity.conditionFactory
-                    .makeCondition("templateName", "like", "%" + String(p.templateName).replace(/[\\%_]/g, c => "\\" + c) + "%")
+                    .makeCondition("templateName", "contains", String(p.templateName))
                     .ignoreCase()
             )
         return query
@@ -610,7 +614,8 @@ const inspectionFields = [
     "comments",
     "reinspectQualityInspectionId"
 ]
-function createInspection(userScope, given, gate = null) {
+// run: the work order that a person's call names, of the organization of the facility inspected at
+function createInspection(userScope, given, gate = null, run = null) {
     // a plain copy of the fields read here (the caller may pass the service context)
     let p = Object.fromEntries(inspectionFields.map(field => [field, given[field] ?? null]))
     let asset = null,
@@ -669,8 +674,12 @@ function createInspection(userScope, given, gate = null) {
     const facility = facilityId ? one(FACILITY, {facilityId}) : null
     if (!facility || !facilityScope.owns(userScope, facility.ownerPartyId))
         denied("RECORD_UNAVAILABLE", "Facility " + (facilityId || "") + " is not available")
+    // the product of the stock or the receipt; a typed one is one the user finds, or that the facility holds stock of
     const productId = asset?.productId || receipt?.productId || text(p.productId)
-    if (!productId || !one("mantle.product.Product", {productId})) denied("PRODUCT_REQUIRED", "Give the product inspected")
+    const products = ec.resource.script("component://mr-mantle/service/mantle/product/ProductReads.js")
+    const product =
+        asset?.productId || receipt?.productId ? products.held(productId, true) : products.stocked(productId, facility.facilityId)
+    if (!product) denied("PRODUCT_REQUIRED", "Give the product inspected")
     const quantity = blank(p.quantity)
         ? receipt
             ? dec(receipt.quantityAccepted)
@@ -693,6 +702,11 @@ function createInspection(userScope, given, gate = null) {
                 ? "QicProduction"
                 : "QicReceipt")
     const organizationPartyId = facility.ownerPartyId
+    if (run && run.organizationPartyId !== organizationPartyId)
+        denied(
+            "VALUE_INVALID",
+            "Work order " + run.workEffortId + " is not of the organization of facility " + facility.facilityId
+        )
     // a production gate's inspection reads the gate's template as of the run's release (impl-manufacturing P8)
     const asOf = gate?.templateAsOfDate || now()
     let template = null
@@ -1218,7 +1232,7 @@ function disposeStock(inspection, asset, plan, p) {
     } else if (
         held &&
         dispositionEnumId === "QdScrap" &&
-        (toRun = productionQuality().scrapToRun(posting.scope(), inspection, asset, quantity, p))
+        (toRun = productionQuality().scrapToRun(scope(), inspection, asset, quantity, p))
     ) {
         // output of an open run: P7's loss path issued it back to the run (impl-manufacturing P8); it stays where it was
         resultAssetId = asset.assetId
@@ -1721,7 +1735,11 @@ const operations = {
     contentAccess,
     create: p => {
         requireAny(["QUALITY_INSPECT"])
-        return createInspection(scope(), p)
+        const userScope = scope()
+        // a run given is one of the user's (the output guard and a production gate have checked theirs)
+        const production = ec.resource.script("component://mr-mantle/service/mantle/work/Production.js")
+        const run = blank(p.workEffortId) ? null : production.runOf(userScope, p.workEffortId)
+        return createInspection(userScope, p, null, run)
     }
 }
 ;({

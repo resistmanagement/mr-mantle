@@ -45,11 +45,22 @@ function visibleParties(partyIdList, includeDisabled) {
     // a user with no party and no filter organization belongs to no organization (a system or service account, a
     // framework-only user): no organization's staff is kept from them by employment, as no organization is kept from a
     // person with no party; what they read is still their filters' alone
-    if (!ec.user.userAccount?.partyId && !Array.from(ec.user.context.filterOrgIds || []).length)
-        return ids.filter(id => seen.has(id))
+    const households = ec.resource.script("component://mr-mantle/service/mantle/party/Households.js")
+    if (!ec.user.userAccount?.partyId && !Array.from(ec.user.context.filterOrgIds || []).length) {
+        // but for who is in a household and works nowhere else
+        const homes = households.ids()
+        const employers = homes.length ? workplaces().employersOf(Array.from(seen)) : []
+        const of = id => employers.filter(row => row.fromPartyId === id).map(row => row.toPartyId)
+        return ids.filter(id => seen.has(id) && (!of(id).length || of(id).some(partyId => !homes.includes(partyId))))
+    }
     // the organizations each works for, read with no authorization (a relationship is no record the user reads here), each
     // with its top-level organization (its PrtOrgRollup root): a party is staff when one of them, or its root, is internal
+    // A household is reached in its own request alone, and there only its people and those who work for nobody are: in a
+    // business's request it counts as an employer the user does not reach, so a child who is in a household alone is found by
+    // no colleague of a parent, where one with no employer would be found by everybody.
     const orgsOf = {}
+    const home = households.mode()
+    const people = new Set(home ? households.peopleOf(home.householdPartyId, true) : [])
     const {employersOf, root, rootOf, internalOf} = workplaces()
     let userRoots = new Set()
     const me = ec.user.userAccount?.partyId || null
@@ -78,9 +89,41 @@ function visibleParties(partyIdList, includeDisabled) {
               ).map(row => row.partyId)
             : []
     )
-    const reached = org => seenOrganizations.has(org) || userRoots.has(rootOf[org] ?? org)
-    return ids.filter(id => seen.has(id) && (!orgsOf[id] || orgsOf[id].some(reached)))
+    const reached = org => !households.isHousehold(org) && (seenOrganizations.has(org) || userRoots.has(rootOf[org] ?? org))
+    return ids.filter(id => seen.has(id) && (!orgsOf[id] || (home ? people.has(id) : orgsOf[id].some(reached))))
 }
+
+// The parties (ids or rows with a partyId), but at work for the people who are here by a household alone: with a place in one, and nothing that ties them
+// to a business (HouseholdSignIn.js businessOf) nor a role, by which the directory has its customers, suppliers and contacts and which no household gives. A
+// customer or a contact who has a household here is found as any other, and on a server with no household nobody is left out. In HOME its own rules say who is found (HouseholdContacts.js).
+function withoutHouseholdPeople(parties) {
+    const list = Array.from(parties || [])
+    const households = ec.resource.script("component://mr-mantle/service/mantle/party/Households.js")
+    if (!list.length || !ec.user.userId || households.mode() || !households.ids().length) return list
+    const idOf = row => String((typeof row === "string" ? row : row.partyId) || "")
+    const {businessOf} = ec.resource.script("component://mr-mantle/service/mantle/party/HouseholdSignIn.js")
+    const {isAtHomeOnly} = ec.resource.script("component://mr-mantle/service/mantle/party/HouseholdComms.js")
+    const {rowsIn, unique} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+    const ids = unique(list.map(idOf).filter(id => id && id !== ec.user.userAccount?.partyId))
+    const now = Number(ec.user.nowTimestamp)
+    const placed = []
+    for (let start = 0; start < ids.length; start += 1000)
+        for (const row of rowsIn("mantle.party.HouseholdMember", "partyId", ids.slice(start, start + 1000)))
+            if (!row.thruDate || Number(row.thruDate) > now) placed.push(row.partyId)
+    const people = unique(placed)
+    if (!people.length) return list
+    const inDirectory = new Set(rowsIn("mantle.party.PartyRole", "partyId", people).map(row => row.partyId))
+    const accounts = rowsIn("moqui.security.UserAccount", "partyId", people)
+    const isAlone = partyId => {
+        const own = accounts.filter(row => row.partyId === partyId).map(row => row.userId)
+        return !inDirectory.has(partyId) && own.every(isAtHomeOnly) && ![null, ...own].some(userId => businessOf(partyId, userId))
+    }
+    const hidden = new Set(people.filter(isAlone))
+    return list.filter(row => !hidden.has(idOf(row)))
+}
+// What a search at work names of what it found (ids or rows with a partyId): neither who is only an applicant nor who is here by a household alone. A
+// search with a limit reads more than it shows, as this leaves some out.
+const reached = parties => withoutHouseholdPeople(withoutApplicants(parties))
 
 // Who works for which organization, read with no authorization (a relationship is no record the user reads here): employersOf
 // the parties, the root of an organization (up its current PrtOrgRollup parents, child to parent, at most ten levels; those
@@ -137,7 +180,8 @@ function workplaces() {
 }
 
 // Of the users, those who work for the same internal organization as the current user: their employers have one top-level
-// organization, and it or the employer is internal. Nobody for a user with no party, or of customers' and suppliers' people.
+// organization, and it or the employer is internal; in a household's request, those of the household, which counts in no
+// business's. Nobody for a user with no party, or of customers' and suppliers' people.
 function sameOrganization(userIdList) {
     const me = ec.user.userAccount?.partyId
     const ids = Array.from(new Set(Array.from(userIdList || []).map(String)))
@@ -155,9 +199,15 @@ function sameOrganization(userIdList) {
     const rows = employersOf(Array.from(new Set([me].concat(Object.values(partyOf)))))
     const employers = Array.from(new Set(rows.map(row => row.toPartyId)))
     const internal = internalOf(Array.from(new Set(employers.concat(employers.map(root)))))
+    const known = new Set(ec.resource.script("component://mr-mantle/service/mantle/party/Households.js").inMode(employers))
     const rootsOf = partyId =>
         rows
-            .filter(row => row.fromPartyId === partyId && (internal.has(row.toPartyId) || internal.has(root(row.toPartyId))))
+            .filter(
+                row =>
+                    row.fromPartyId === partyId &&
+                    known.has(row.toPartyId) &&
+                    (internal.has(row.toPartyId) || internal.has(root(row.toPartyId)))
+            )
             .map(row => root(row.toPartyId))
     const mine = new Set(rootsOf(me))
     return ids.filter(id => partyOf[id] && rootsOf(partyOf[id]).some(org => mine.has(org)))
@@ -180,4 +230,20 @@ function withoutApplicants(parties) {
     return hidden.size ? list.filter(row => !hidden.has(idOf(row))) : list
 }
 
-;({visibleParties, sameOrganization, withoutApplicants})
+// Whether the user may name the party for work between the parties given (an agreement's signer, the owner of a supplier's risk):
+// one of them, or a party with a current relationship to one of them (its people, its contacts); never another user's personal
+// contact.
+function takesPart(partyId, partyIds) {
+    const {partyVisible, find} = ec.resource.script("component://mr-mantle/service/mantle/ledger/EntityLib.js")
+    const ids = partyIds.filter(Boolean)
+    if (!partyVisible(partyId)) return false
+    return (
+        ids.includes(partyId) ||
+        find("mantle.party.PartyRelationship", {fromPartyId: partyId})
+            .condition("toPartyId", "in", ids)
+            .conditionDate("fromDate", "thruDate", ec.user.nowTimestamp)
+            .count() > 0
+    )
+}
+
+;({visibleParties, reached, withoutHouseholdPeople, sameOrganization, withoutApplicants, takesPart})

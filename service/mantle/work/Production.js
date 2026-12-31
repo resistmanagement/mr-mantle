@@ -44,8 +44,7 @@ const WORK = "mantle.work.effort.WorkEffort",
 const releasedStatuses = ["WeApproved", "WeInProgress"]
 const closedStatuses = ["WeClosed", "WeCancelled"]
 const zero = () => toDecimal(0)
-const dec = value => toDecimal(value ?? 0)
-const {blank} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {blank, dec} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const str = value => (blank(value) ? null : String(value))
 const text = value => (value == null ? null : dec(value).compare(0) === 0 ? "0" : String(dec(value).toNumber()))
 const day = value => (value == null ? "" : ec.l10n.format(new Date(lib.ms(value)), "yyyy-MM-dd HH:mm"))
@@ -117,7 +116,7 @@ function chooseBom(productId, organizationPartyId, date) {
     return null
 }
 // The operations of the routings as of the date, each routing's in its sequence: the routing operation, its name,
-// sequence and work center.
+// sequence and work center, or that the release says it needs none.
 function operationsOf(routingIds, date) {
     const routings = ec.resource.script("component://mr-mantle/service/mantle/work/Routings.js")
     const out = []
@@ -140,7 +139,8 @@ function operationsOf(routingIds, date) {
                 workEffortId: op.workEffortId,
                 workEffortName: op.workEffortName || null,
                 sequenceNum: op.sequenceNum == null ? null : Number(op.sequenceNum),
-                workCenterFacilityId: op.workCenterFacilityId || null
+                workCenterFacilityId: op.workCenterFacilityId || null,
+                workCenterNotNeeded: op.workCenterNotNeeded === "Y"
             })
     }
     return out
@@ -389,6 +389,8 @@ function create(userScope, p) {
     if (!blank(p.originFacilityId)) posting.facility(userScope, p.originFacilityId)
     const product = blank(p.productId) ? null : one(PRODUCT, {productId: p.productId})
     if (!product) denied("PRODUCT_REQUIRED", "Choose the product to make")
+    if (!facilityScope.ownsProduct(userScope, product))
+        denied("RECORD_UNAVAILABLE", "Product " + product.productId + " is not available")
     const quantity = blank(p.quantity) ? zero() : dec(p.quantity)
     if (quantity.compare(0) <= 0) denied("QUANTITY_INVALID", "Give a quantity above zero")
     const demandOrderId = str(p.sourceOrderId),
@@ -935,7 +937,7 @@ function outputPlan(userScope, p) {
     if (facility.ownerPartyId !== run.ownerPartyId)
         denied("OWNER_MISMATCH", "Facility " + facility.facilityId + " is not the run owner's")
     const product = one(PRODUCT, {productId: line.productId})
-    const policy = receiving.policyOf(facility.facilityId, product.productId)
+    const policy = receiving.policyOf(facility.facilityId, product.productId, userScope)
     let serialNumbers = p.serialNumbers
     if (blank(serialNumbers) && !blank(p.firstSerialNumber)) {
         if (unit.stockQuantity.compare(Math.floor(unit.stockQuantity.toNumber())) !== 0)

@@ -18,9 +18,7 @@ const WORK = "mantle.work.effort.WorkEffort",
     ASSET = "mantle.product.asset.Asset",
     PRODUCT = "mantle.product.Product",
     FACILITY = "mantle.facility.Facility",
-    UOM = "moqui.basic.Uom",
-    ENUM = "moqui.basic.Enumeration",
-    STATUS = "moqui.basic.StatusItem"
+    UOM = "moqui.basic.Uom"
 const releasedStatuses = ["WeApproved", "WeInProgress"]
 const openStatuses = ["WeInPlanning", "WeApproved", "WeInProgress", "WeOnHold"]
 // held stock by status, never from available to promise (R-MFG-24): a held asset keeps its ATP
@@ -29,16 +27,13 @@ const materialTypes = ["PtAsset"]
 const optionLimit = 20
 const shortageRunLimit = 100
 const zero = () => toDecimal(0)
-const dec = value => toDecimal(value ?? 0)
-const {blank, yes} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {blank, yes, dec, enumText, statusText} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const str = value => (blank(value) ? null : String(value))
 const text = value => (value == null ? null : dec(value).compare(0) === 0 ? "0" : String(dec(value).toNumber()))
 const production = () => ec.resource.script("component://mr-mantle/service/mantle/work/Production.js")
 const orders = () => ec.resource.script("component://mr-mantle/service/mantle/work/ProductionOrders.js")
 const productionPolicy = () => ec.resource.script("component://mr-mantle/service/mantle/work/ProductionPolicy.js")
 const payables = () => ec.resource.script("component://mr-mantle/service/mantle/account/Payables.js")
-const enumText = enumId => (enumId ? one(ENUM, {enumId})?.description || enumId : "")
-const statusText = statusId => (statusId ? one(STATUS, {statusId})?.description || statusId : "")
 // a work order's status in Manufacturing's words (StatusLabels.js productionRun)
 const statusLabels = () => ec.resource.script("component://mr-mantle/service/mantle/other/StatusLabels.js")
 const runText = statusId => statusLabels().statusLabel(statusId, "productionRun")
@@ -147,7 +142,7 @@ function draftOperations(run, lines) {
 }
 function materials(p) {
     requireAny(["PRODUCTION_VIEW", "STOCK_ISSUE"])
-    const userScope = posting.scope()
+    const userScope = posting.stockScope("MANUFACTURING")
     const run = production().runOf(userScope, p.workEffortId)
     const lines = production().linesOf(run.workEffortId)
     const facilityIds = orders().stockFacilityIds(run)
@@ -287,7 +282,7 @@ function storeMaterial(p) {
         "clearEmpty"
     ])
     if (begun.previous) return begun.previous
-    const userScope = posting.scope()
+    const userScope = posting.scope("MANUFACTURING")
     const run = production().runOf(userScope, p.workEffortId, true)
     const settled = posting.settled(begun.op)
     if (settled) return settled
@@ -316,7 +311,7 @@ function storeMaterial(p) {
         const productId = str(p.productId) || line?.productId
         const product = productId ? one(PRODUCT, {productId}) : null
         if (!product) denied("PRODUCT_REQUIRED", "Choose the component")
-        if (product.ownerPartyId && product.ownerPartyId !== "_NA_" && !facilityScope.owns(userScope, product.ownerPartyId))
+        if (!facilityScope.ownsProduct(userScope, product))
             denied("RECORD_UNAVAILABLE", "Product " + productId + " is not available")
         if (!materialTypes.includes(product.productTypeEnumId))
             denied("NOT_STOCK", "Product " + productId + " is not a stocked component")
@@ -491,7 +486,7 @@ function plan(userScope, p) {
 }
 function previewBackflush(p) {
     requireAny(["STOCK_ISSUE"])
-    const planned = plan(posting.scope(), p)
+    const planned = plan(posting.stockScope("MANUFACTURING"), p)
     return {
         workEffortId: planned.run.workEffortId,
         revision: revisionOf(planned.run),
@@ -509,7 +504,7 @@ function previewBackflush(p) {
 function backflush(p) {
     const begun = posting.begin(p, "ProductionBackflush", "STOCK_ISSUE", ["workEffortId", "operationWorkEffortId", "previewKey"])
     if (begun.previous) return begun.previous
-    const userScope = posting.scope()
+    const userScope = posting.stockScope("MANUFACTURING")
     production().runOf(userScope, p.workEffortId, true)
     const settled = posting.settled(begun.op)
     if (settled) return settled
@@ -550,7 +545,7 @@ function backflush(p) {
 // shortagesOf). A draft counts too: it is what planning will release.
 function shortages(p) {
     requireAny(["PRODUCTION_VIEW"])
-    const userScope = posting.scope()
+    const userScope = posting.scope("MANUFACTURING")
     let query = find(RUN_WORK, {purposeEnumId: "WepProductionRun"}).condition("statusId", "in", openStatuses)
     if (userScope.organizationPartyIds) query = query.condition("organizationPartyId", "in", userScope.organizationPartyIds)
     if (!blank(p.facilityId)) {

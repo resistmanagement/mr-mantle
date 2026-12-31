@@ -39,9 +39,8 @@ const customerTexts = {
     ReturnCancelled: "Withdrawn"
 }
 const defaultResponses = ["RrspCredit", "RrspRefund", "RrspReplace"]
-const {blank, textOrNull: text, enumText} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {blank, textOrNull: text, enumText, dec} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const L = words => ec.l10n.localize(words)
-const dec = value => toDecimal(value ?? 0)
 const qty = value => (dec(value).compare(0) === 0 ? "0" : ec.l10n.format(dec(value), "#,##0.###"))
 const productText = productId => {
     const product = productId ? one("mantle.product.Product", {productId}) : null
@@ -186,10 +185,9 @@ function findCustomerReturns(p) {
     let nextCursor = null
     const headers = chosen.length
         ? Array.from(
-              find(HEADER, {vendorPartyId: organizationPartyId})
-                  .condition(
-                      "customerPartyId",
-                      "in",
+              s
+                  .returnsOf(
+                      organizationPartyId,
                       chosen.map(row => row.partyId)
                   )
                   .orderBy("-entryDate,-returnId")
@@ -197,7 +195,6 @@ function findCustomerReturns(p) {
           )
         : []
     for (const header of headers) {
-        if (header.statusId === "ReturnCreated") continue
         const enteredMs = Number(ms(header.entryDate) || 0)
         if (!pg.isAfter(enteredMs, header.returnId)) continue
         const row = Object.assign(returnRow(header), {customerName: names.get(header.customerPartyId) || ""})

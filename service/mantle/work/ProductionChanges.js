@@ -43,14 +43,11 @@ const WORK = "mantle.work.effort.WorkEffort",
     ASSOC = "mantle.product.ProductAssoc",
     BOM_ITEM = "mantle.product.bom.ProductBomItem",
     SUPPLY = "mantle.request.requirement.RequirementSupply",
-    FACILITY = "mantle.facility.Facility",
-    STATUS = "moqui.basic.StatusItem",
-    ENUM = "moqui.basic.Enumeration"
+    FACILITY = "mantle.facility.Facility"
 const openStatuses = ["WeInPlanning", "WeApproved", "WeInProgress", "WeOnHold"]
 const releasedStatuses = ["WeApproved", "WeInProgress", "WeOnHold"]
 const zero = () => toDecimal(0)
-const dec = value => toDecimal(value ?? 0)
-const {blank, yes} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {blank, yes, dec, statusText, enumText} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const str = value => (blank(value) ? null : String(value).trim())
 const text = value => (value == null ? null : dec(value).compare(0) === 0 ? "0" : String(dec(value).toNumber()))
 const atLeastZero = value => (value.compare(0) > 0 ? value : zero())
@@ -62,12 +59,10 @@ const payables = () => ec.resource.script("component://mr-mantle/service/mantle/
 const approvals = () => ec.resource.script("component://mr-mantle/service/mantle/work/ProductionApprovals.js")
 // a change's kind of approval (the one approval model, ProductionApprovals.js): a substitution's, an amendment's
 const kindOfChange = change => (change.changeTypeEnumId === "PchtAmendment" ? "WakAmendment" : "WakSubstitution")
-const statusText = statusId => (statusId ? one(STATUS, {statusId})?.description || statusId : "")
 // a work order's and an operation's status in Manufacturing's words (StatusLabels.js productionRun, productionOperation)
 const statusLabels = () => ec.resource.script("component://mr-mantle/service/mantle/other/StatusLabels.js")
 const runText = statusId => statusLabels().statusLabel(statusId, "productionRun")
 const opText = statusId => statusLabels().statusLabel(statusId, "productionOperation")
-const enumText = enumId => (enumId ? one(ENUM, {enumId})?.description || enumId : "")
 const productName = productId => (productId ? one(PRODUCT, {productId})?.productName || productId : "")
 const sum = (list, value) => list.reduce((total, row) => total.add(dec(value(row))), zero())
 
@@ -286,7 +281,7 @@ function substitute(p) {
         ]
     )
     if (begun.previous) return begun.previous
-    const userScope = posting.scope()
+    const userScope = posting.scope("MANUFACTURING")
     const run = production().runOf(userScope, p.workEffortId, true)
     const settled = posting.settled(begun.op)
     if (settled) return settled
@@ -433,8 +428,9 @@ const lineFields = [
 // or started is kept as it is, an unexecuted one follows the routing (kept, cancelled when its routing operation is gone,
 // added for a new one); a method material line with an issue or on an executed operation is kept with its facts and links,
 // an unexecuted one takes the new line's quantity and operation (less what substitutes took), a new line is added and a
-// line the method no longer has is removed. Manual and substitute lines and the output stay. Read only: {allowed,
-// reasonCode, message, lineRows, operationRows, findings, previewKey, plan}.
+// line the method no longer has is removed. Manual and substitute lines and the output's quantity stay; the output is received
+// with the last operation of the routing. Read only: {allowed, reasonCode, message, lineRows, operationRows, findings,
+// previewKey, plan}.
 function amendmentPlan(run, methodDate) {
     const refused = (reasonCode, message) => ({
         allowed: false,
@@ -480,20 +476,53 @@ function amendmentPlan(run, methodDate) {
     const executed = new Map(children.map(op => [op.workEffortId, operationExecuted(run, op)]))
     const operationRows = []
     const byRoutingOp = new Map()
+    const centersTaken = []
+    // whether the release that the run has now, of its own routing or a phantom's, says of a routing operation that it needs no work
+    // center
+    let standards = null
+    const neededNone = routingOperationWorkEffortId => {
+        standards ??= production()
+            .routingsOf(run, lines)
+            .flatMap(routingId =>
+                ec.resource
+                    .script("component://mr-mantle/service/mantle/work/RoutingStandards.js")
+                    .forRouting(routingId, run.productionMethodDate || run.productionReleaseDate)
+            )
+        return standards.some(
+            row => row.routingOperationWorkEffortId === routingOperationWorkEffortId && row.workCenterNotNeeded === "Y"
+        )
+    }
     for (const op of plan.operations) {
         const child = children.find(row => row.routingOperationWorkEffortId === op.workEffortId)
+        // a release that says the operation needs no center takes it away, which is told. One that says neither (from before
+        // December 2026) leaves the one that was chosen, and so does one where the run's release said it already: a scheduler
+        // chose it knowing that. Work started or done keeps its own.
+        const chosen = !op.workCenterNotNeeded || executed.get(child?.workEffortId) || neededNone(op.workEffortId)
+        const workCenterFacilityId = op.workCenterFacilityId || (chosen && child?.workCenterFacilityId) || null
+        if (child?.workCenterFacilityId && !workCenterFacilityId) {
+            centersTaken.push([child.workEffortId, child.workCenterFacilityId])
+            findings.push({
+                code: "CENTER_NOT_NEEDED",
+                message:
+                    "Operation " +
+                    (child.workEffortName || child.workEffortId) +
+                    " loses its work center " +
+                    (one(FACILITY, {facilityId: child.workCenterFacilityId})?.facilityName || child.workCenterFacilityId) +
+                    ": its routing's release says that it needs none"
+            })
+        }
         if (child) {
             byRoutingOp.set(op.workEffortId, child.workEffortId)
             const changed =
                 !executed.get(child.workEffortId) &&
                 ((op.workEffortName || null) !== (child.workEffortName || null) ||
-                    (op.workCenterFacilityId || null) !== (child.workCenterFacilityId || null))
+                    workCenterFacilityId !== (child.workCenterFacilityId || null))
             operationRows.push({
                 change: executed.get(child.workEffortId) ? "kept" : changed ? "changed" : "unchanged",
                 workEffortId: child.workEffortId,
                 routingOperationWorkEffortId: op.workEffortId,
                 workEffortName: op.workEffortName || child.workEffortName,
-                workCenterFacilityId: op.workCenterFacilityId || null,
+                workCenterFacilityId,
                 sequenceNum: op.sequenceNum,
                 statusText: opText(child.statusId)
             })
@@ -503,7 +532,7 @@ function amendmentPlan(run, methodDate) {
                 workEffortId: null,
                 routingOperationWorkEffortId: op.workEffortId,
                 workEffortName: op.workEffortName,
-                workCenterFacilityId: op.workCenterFacilityId || null,
+                workCenterFacilityId,
                 sequenceNum: op.sequenceNum,
                 statusText: ""
             })
@@ -529,6 +558,24 @@ function amendmentPlan(run, methodDate) {
                         " has started; it stays though the routing no longer has it"
                 })
         }
+    // the output is received with the routing's last operation, which may be another one now; it stays with one that is done, and
+    // with one that has started and stays though the routing no longer has it
+    const outputNow = children.find(op => op.workEffortId === output.operationWorkEffortId)
+    const lastOperation = plan.operations[plan.operations.length - 1]
+    const outputMoves =
+        !!lastOperation &&
+        lastOperation.workEffortId !== output.routingOperationWorkEffortId &&
+        outputNow?.statusId !== "WeComplete" &&
+        !(outputNow && executed.get(outputNow.workEffortId) && !byRoutingOp.has(outputNow.routingOperationWorkEffortId))
+    if (outputMoves)
+        findings.push({
+            code: "OUTPUT_OPERATION_MOVED",
+            message:
+                "The output is received with " +
+                (lastOperation.workEffortName || lastOperation.workEffortId) +
+                ", the last operation now" +
+                (outputNow ? ", no longer with " + (outputNow.workEffortName || outputNow.workEffortId) : "")
+        })
     // the material lines of the method (manual and substitute lines stay as they are)
     const methodLines = lines.filter(
         line => line.lineRoleEnumId === "PrlrMaterial" && line.manualLine !== "Y" && !line.substituteOfLineId
@@ -638,17 +685,21 @@ function amendmentPlan(run, methodDate) {
     }
     const changes =
         lineRows.filter(row => ["added", "changed", "removed"].includes(row.change)).length +
-        operationRows.filter(row => ["added", "changed", "cancelled"].includes(row.change)).length
+        operationRows.filter(row => ["added", "changed", "cancelled"].includes(row.change)).length +
+        (outputMoves ? 1 : 0)
     const summary = (list, kind) =>
         ["added", "changed", "removed", "cancelled", "kept"]
             .map(change => [change, list.filter(row => row.change === change).length])
             .filter(([, count]) => count)
             .map(([change, count]) => count + " " + kind + (count === 1 ? "" : "s") + " " + change)
     const impact = summary(lineRows, "line").concat(summary(operationRows, "operation"))
+    if (outputMoves) impact.push("output received with the last operation")
     const previewKey = lib.hash({
         workEffortId: run.workEffortId,
         revision: revisionOf(run),
         date: lib.ms(date),
+        // one that was chosen after the amendment was asked is told before it is taken away
+        centersTaken: centersTaken.length ? centersTaken : undefined,
         lines: lineRows.map(row => [row.change, row.productionRunLineId, row.productId, row.after]),
         operations: operationRows.map(row => [row.change, row.workEffortId, row.routingOperationWorkEffortId])
     })
@@ -673,12 +724,21 @@ function amendmentPlan(run, methodDate) {
         findings,
         previewKey,
         plan,
-        detail: {lineRows, operationRows}
+        detail: {
+            lineRows,
+            operationRows,
+            outputMove: outputMoves
+                ? {
+                      productionRunLineId: output.productionRunLineId,
+                      routingOperationWorkEffortId: lastOperation.workEffortId
+                  }
+                : null
+        }
     }
 }
 function previewAmendment(p) {
     requireAny(["PRODUCTION_VIEW", "PRODUCTION_PLAN", "METHOD_APPROVE"])
-    const run = production().runOf(posting.scope(), p.workEffortId)
+    const run = production().runOf(posting.scope("MANUFACTURING"), p.workEffortId)
     const out = amendmentPlan(run, p.methodDate || null)
     delete out.plan
     delete out.detail
@@ -756,6 +816,15 @@ function applyAmendment(run, change, amendment) {
                 )
             }
         }
+    }
+    if (detail.outputMove) {
+        const {productionRunLineId, routingOperationWorkEffortId} = detail.outputMove
+        call("update#" + LINE, {
+            productionRunLineId,
+            routingOperationWorkEffortId,
+            operationWorkEffortId: opIds.get(routingOperationWorkEffortId) || null,
+            productionChangeId: change.productionChangeId
+        })
     }
     production().writeProducts(run.workEffortId, production().linesOf(run.workEffortId))
     const revision = bumpRevision(run, {
@@ -836,7 +905,7 @@ function amend(p) {
         ]
     )
     if (begun.previous) return begun.previous
-    const userScope = posting.scope()
+    const userScope = posting.scope("MANUFACTURING")
     const run = production().runOf(userScope, p.workEffortId, true)
     const settled = posting.settled(begun.op)
     if (settled) return settled
@@ -1008,7 +1077,7 @@ function changeRow(change) {
 }
 function changes(p) {
     requireAny(["PRODUCTION_VIEW"])
-    const run = production().runOf(posting.scope(), p.workEffortId)
+    const run = production().runOf(posting.scope("MANUFACTURING"), p.workEffortId)
     const changeRows = Array.from(find(CHANGE, {workEffortId: run.workEffortId}).orderBy("-requestedDate").limit(100).list()).map(
         changeRow
     )
@@ -1226,7 +1295,7 @@ function splitPlan(run, p) {
 }
 function previewSplit(p) {
     requireAny(["PRODUCTION_PLAN"])
-    const run = production().runOf(posting.scope(), p.workEffortId)
+    const run = production().runOf(posting.scope("MANUFACTURING"), p.workEffortId)
     return splitPlan(run, p).answer
 }
 function split(p) {
@@ -1244,7 +1313,7 @@ function split(p) {
         "acceptMaterialVariance"
     ])
     if (begun.previous) return begun.previous
-    const userScope = posting.scope()
+    const userScope = posting.scope("MANUFACTURING")
     const run = production().runOf(userScope, p.workEffortId, true)
     const settled = posting.settled(begun.op)
     if (settled) return settled
@@ -1514,7 +1583,7 @@ function cancellationPlan(run, p = {}) {
 }
 function previewCancellation(p) {
     requireAny(["PRODUCTION_VIEW", "PRODUCTION_SUPERVISE"])
-    const run = production().runOf(posting.scope(), p.workEffortId)
+    const run = production().runOf(posting.scope("MANUFACTURING"), p.workEffortId)
     return Object.assign({workEffortId: run.workEffortId, revision: revisionOf(run)}, cancellationPlan(run, p))
 }
 function cancelOrder(p) {
@@ -1527,7 +1596,7 @@ function cancelOrder(p) {
         "returnUnused"
     ])
     if (begun.previous) return begun.previous
-    const userScope = posting.scope()
+    const userScope = posting.scope("MANUFACTURING")
     const run = production().runOf(userScope, p.workEffortId, true)
     const settled = posting.settled(begun.op)
     if (settled) return settled
@@ -1599,7 +1668,7 @@ function clone(p) {
         "estimatedCompletionDate"
     ])
     if (begun.previous) return begun.previous
-    const userScope = posting.scope()
+    const userScope = posting.scope("MANUFACTURING")
     const run = production().runOf(userScope, p.workEffortId)
     const output = outputOf(production().linesOf(run.workEffortId))
     if (!output) denied("LINES_REQUIRED", "Work order " + run.workEffortId + " has no output line")

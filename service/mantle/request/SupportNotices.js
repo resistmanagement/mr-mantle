@@ -20,6 +20,7 @@ const lib = ec.resource.script("component://mr-mantle/service/mantle/ledger/Enti
 const cases = ec.resource.script("component://mr-mantle/service/mantle/request/SupportCases.js")
 const access = () => ec.resource.script("component://mr-mantle/service/mantle/party/ExternalAccess.js")
 const apps = () => ec.resource.script("component://mr-mantle/service/mantle/public/PublicApps.js")
+const {noReplyAt} = ec.resource.script("component://mr-mantle/service/mantle/other/WebAddress.js")
 const {find, one, rows, call} = lib
 
 const MESSAGE = "moqui.basic.email.EmailMessage",
@@ -151,8 +152,7 @@ function senderOf(organizationPartyId, url) {
     if (own) return own
     const account = rows("moqui.basic.email.EmailAccount", {ownerPartyId: organizationPartyId}).find(row => row.emailAddress)
     if (account) return account.emailAddress
-    const host = /^https?:\/\/([^/:]+)/.exec(String(url || ""))?.[1]
-    return host ? "no-reply@" + host : null
+    return noReplyAt(url)
 }
 // send#ReturnDecisionNotice: {returnId, decision}; answers {sent, emailMessageId, url, reason}.
 function sendReturnDecision(p) {
@@ -294,7 +294,9 @@ function buildOrderChangeCode(p) {
             fromName: organizationName
         },
         body: lines.map(line => "<p>" + encode(line) + "</p>").join(""),
-        bodyText: lines.join("\n\n")
+        bodyText: lines.join("\n\n"),
+        // struck out of the stored message
+        secretList: [minted.code]
     }
 }
 ;({caseLink, addCaseLink, sendReturnDecision, queueReturnDecision, orderEmail, buildOrderChangeCode})

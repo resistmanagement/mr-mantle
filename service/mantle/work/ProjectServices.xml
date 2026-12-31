@@ -177,7 +177,7 @@ along with this software (see the LICENSE.md file). If not, see
                 <service-call name="create#mantle.work.effort.WorkEffortParty" disable-authz="true" in-map="{workEffortId:workEffortId, partyId:vendorPartyId,
                         roleTypeId:'Vendor', fromDate:ec.user.nowTimestamp}"/>
             </if>
-            <if condition="vendorManagerPartyId &amp;&amp; vendorManagerPartyId != ec.user.userAccount.partyId">
+            <if condition="vendorManagerPartyId &amp;&amp; vendorManagerPartyId !== ec.user.userAccount.partyId">
                 <service-call name="create#mantle.work.effort.WorkEffortParty" disable-authz="true" in-map="{workEffortId:workEffortId, partyId:vendorManagerPartyId,
                         roleTypeId:'Manager', fromDate:ec.user.nowTimestamp, statusId:'WeptAssigned'}"/>
             </if>
@@ -192,7 +192,8 @@ along with this software (see the LICENSE.md file). If not, see
     </service>
     <service verb="update" noun="Project">
         <description>Changes a project. Called by a person (not through another Mantle service), by one who manages it; it stays a
-            project, goes only under a project they manage too, and a party new in its role is one they may put on a project
+            project, goes only under a project they manage too, and a party new in its role is one they may put on a project. Its
+            client budget is set, changed or cleared by one who manages money too (check#Money); not given it is kept
             (WorkAccess.js requireProjectUpdate).</description>
         <in-parameters>
             <parameter name="workEffortId" required="true"/>
@@ -213,13 +214,14 @@ along with this software (see the LICENSE.md file). If not, see
             <!-- who may change it, where it may go and whom they put on it (WorkAccess.js requireProjectUpdate; Mantle's own callers pass) -->
             <if condition="!ec.resource.script('component://mr-mantle/service/mantle/work/WorkAccess.js').requireProjectUpdate(context)"><return/></if>
             <!-- a closed project is read only except for the status change that reopens it -->
-            <set field="reopening" from="statusId &amp;&amp; statusId != 'WeClosed' &amp;&amp; ec.entity.find('mantle.work.effort.WorkEffort')
-                    .condition('workEffortId', workEffortId).disableAuthz().one()?.statusId == 'WeClosed'"/>
+            <set field="reopening" from="statusId &amp;&amp; statusId !== 'WeClosed' &amp;&amp; ec.entity.find('mantle.work.effort.WorkEffort')
+                    .condition('workEffortId', workEffortId).disableAuthz().one()?.statusId === 'WeClosed'"/>
             <if condition="!reopening">
                 <service-call name="mantle.work.WorkEffortServices.check#WorkEffortOpen" in-map="context"/>
                 <if condition="ec.message.hasError()"><return/></if>
             </if>
-            <entity-find entity-name="mantle.work.effort.WorkEffort" list="tasksList">
+            <!-- its work and time past the user's filters: the dates hold for all of it, and the refusals name none -->
+            <entity-find entity-name="mantle.work.effort.WorkEffort" list="tasksList" disable-authz="true">
                 <econdition field-name="rootWorkEffortId" from="workEffortId"/>
             </entity-find>
             <if condition="estimatedStartDate != null &amp;&amp; estimatedCompletionDate != null &amp;&amp;
@@ -235,7 +237,7 @@ along with this software (see the LICENSE.md file). If not, see
                 </if>
             </iterate>
             <if condition="!tasksList?.length">
-                <entity-find entity-name="mantle.work.time.TimeEntry" list="timeEntryList">
+                <entity-find entity-name="mantle.work.time.TimeEntry" list="timeEntryList" disable-authz="true">
                     <econdition field-name="workEffortId"/>
                 </entity-find>
                 <iterate list="timeEntryList" entry="timeEntry">
@@ -338,7 +340,7 @@ along with this software (see the LICENSE.md file). If not, see
                 const cf = ec.entity.conditionFactory
                 const current = (from, thru) => cf.makeConditionDate(from || 'fromDate', thru || 'thruDate', null)
                 if (forUserId === ec.user.userId) {
-                    isClient = ec.user.hasPermission('PROJECT_CLIENT')
+                    isClient = ec.resource.script('component://mr-mantle/service/mantle/Access.js').projectClient()
                 } else {
                     const groupIds = Array.from(ec.entity.find('moqui.security.UserPermissionCheck').condition('userId', forUserId)
                             .condition('userPermissionId', 'PROJECT_CLIENT').condition(current('groupFromDate', 'groupThruDate'))
@@ -485,6 +487,7 @@ along with this software (see the LICENSE.md file). If not, see
               Confidential, or with no visibility, is seen only by its parties. A holder of PROJECT_VIEW_ALL sees every project of
               the user's organizations, owned by one or with one in a current role, whatever its visibility (an application's
               full-access group: MR-Upgrade §7 in mr-marble's plan; allProjects stays ADMIN's, across every organization).
+              A role on a household's project counts in that household's request alone (party/Households.js here).
             - managedProjectIds: those the user is ProjectManager or Manager of, and restrictedItemIds: the Restricted and
               Confidential tasks the user holds a current role on. A Restricted or Confidential task is seen only by its own
               parties and the managers of its project.
@@ -502,7 +505,13 @@ along with this software (see the LICENSE.md file). If not, see
               whatever the project role: a find of tasks leaves them out (workEffortId not in hiddenItemIds) even for a
               manager of the project and for the task's own parties, and they are never in restrictedItemIds. Empty for
               the ADMIN group (operators see them) and where no issue is confidential.
+              Null with forFilter, when restrictedItemIds may name such a task too: the filter leaves it out by its project
+              (WorkScope.js withoutHidden).
         </description>
+        <in-parameters>
+            <parameter name="forFilter" type="Boolean" default-value="false"><description>True from an entity filter's map: no confidential
+                issue is read, so that a new one does not change the map, from which the time it was made could be told</description></parameter>
+        </in-parameters>
         <out-parameters>
             <parameter name="allProjects" type="Boolean"/>
             <parameter name="isClient" type="Boolean"/>
@@ -516,7 +525,7 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="hiddenItemIds" type="List"><parameter name="workEffortId"/></parameter>
         </out-parameters>
         <actions><script><![CDATA[
-            hiddenItemIds = []
+            hiddenItemIds = forFilter ? null : []
             allProjects = false
             isClient = false
             itemVisibilityIds = null
@@ -527,7 +536,8 @@ along with this software (see the LICENSE.md file). If not, see
             managedProjectIds = []
             restrictedItemIds = []
             // a client contact first: its client projects and their shared items only (strict: a failure sees nothing)
-            if (ec.user.userId && ec.user.hasPermission('PROJECT_CLIENT')) {
+            const access = ec.resource.script('component://mr-mantle/service/mantle/Access.js')
+            if (ec.user.userId && access.projectClient()) {
                 isClient = true
                 itemVisibilityIds = ['WevAllUsers', 'WevGeneral']
                 ec.message.pushErrors()
@@ -548,6 +558,9 @@ along with this software (see the LICENSE.md file). If not, see
             allProjects = userScope.all
             if (!userPartyId) return
             const shared = ['WevAllUsers', 'WevGeneral']
+            // the user's own parts count where such work is shown: a household's in that household
+            const households = ec.resource.script('component://mr-mantle/service/mantle/party/Households.js')
+            const here = households.conditionOf(households.here())
             const wasDisabled = ec.artifactExecution.disableAuthz()
             try {
                 orgIds = userScope.orgIds
@@ -565,7 +578,7 @@ along with this software (see the LICENSE.md file). If not, see
                 } else {
                     const visible = new Set()
                     const managed = new Set()
-                    for (const row of ec.entity.find('mantle.work.effort.WorkEffortAndParty').condition('partyId', userPartyId)
+                    for (const row of ec.entity.find('mantle.work.effort.WorkEffortAndParty').condition('partyId', userPartyId).condition(here)
                             .condition('workEffortTypeEnumId', 'WetProject').conditionDate('fromDate', 'thruDate', null)
                             .selectField('workEffortId').selectField('roleTypeId').list()) {
                         if (!memberProjectIds.includes(row.workEffortId)) memberProjectIds.push(row.workEffortId)
@@ -574,7 +587,7 @@ along with this software (see the LICENSE.md file). If not, see
                     }
                     if (orgIds.length) {
                         // every visibility for a holder of PROJECT_VIEW_ALL, the shared ones for the rest
-                        const allOfOrgs = ec.user.hasPermission('PROJECT_VIEW_ALL')
+                        const allOfOrgs = access.holds('PROJECT_VIEW_ALL')
                         const byVisibility = (find) => allOfOrgs ? find : find.condition('visibilityEnumId', 'in', shared)
                         for (const row of byVisibility(ec.entity.find('mantle.work.effort.WorkEffort').condition('organizationPartyId', 'in', orgIds)
                                 .condition('workEffortTypeEnumId', 'WetProject')).selectField('workEffortId').list()) visible.add(row.workEffortId)
@@ -582,17 +595,19 @@ along with this software (see the LICENSE.md file). If not, see
                                 .condition('workEffortTypeEnumId', 'WetProject')).conditionDate('fromDate', 'thruDate', null)
                                 .selectField('workEffortId').list()) visible.add(row.workEffortId)
                     }
-                    for (const row of ec.entity.find('mantle.work.effort.WorkEffortAndParty').condition('partyId', userPartyId)
+                    for (const row of ec.entity.find('mantle.work.effort.WorkEffortAndParty').condition('partyId', userPartyId).condition(here)
                             .condition('workEffortTypeEnumId', 'WetTask').condition('visibilityEnumId', 'in', ['WevRestricted', 'WevConfidential'])
                             .conditionDate('fromDate', 'thruDate', null).selectField('workEffortId').list()) {
                         if (!restrictedItemIds.includes(row.workEffortId)) restrictedItemIds.push(row.workEffortId)
                     }
                     visibleProjectIds = Array.from(visible).sort()
                     managedProjectIds = Array.from(managed).sort()
+                    restrictedItemIds.sort()
                 }
+                // the lists are in a filter's map, which is to be the same as long as they are (WorkScope.js otherProjects)
+                memberProjectIds.sort()
                 // a confidential issue's task is its Smithy Owners' and the operators': strict, so a failure hides them all
-                if (!ec.resource.script('component://mr-mantle/service/mantle/Access.js').systemAdmin()
-                        && ec.entity.find('mantle.smithy.SmithyIssue').condition('confidential', 'Y').count() > 0) {
+                if (!forFilter && !access.systemAdmin() && ec.entity.find('mantle.smithy.SmithyIssue').condition('confidential', 'Y').count() > 0) {
                     ec.message.pushErrors()
                     try {
                         // A Projects administrator's scope does not grant Smithy repository ownership.
@@ -675,8 +690,9 @@ along with this software (see the LICENSE.md file). If not, see
                     inPlanning = row.statusId === 'WeInPlanning'
                     statusText = ec.entity.find('moqui.basic.StatusItem').condition('statusId', row.statusId).useCache(true).one()?.description || row.statusId
                 }
-                // and no cost of it (design-projects.md §1.1: clients never see costs)
-                if (project && vis.isClient) for (const field of ['actualCost', 'actualClientCost', 'totalClientCostAllowed', 'costUomId']) delete project[field]
+                // its client budget and costs are for those who manage money (design-projects.md §1.1: clients never see costs)
+                ec.resource.script('component://mr-mantle/service/mantle/Access.js').workFields(project)
+                if (project && vis.isClient) delete project.costUomId
             }
             if (need === 'none') return
             if (!canView) { ec.message.addError(ec.resource.expand('Project ${workEffortId} is not available', '', {workEffortId})); return }
@@ -709,7 +725,7 @@ along with this software (see the LICENSE.md file). If not, see
             <if condition="ec.message.hasError()"><return/></if>
             <entity-find-one entity-name="moqui.basic.Enumeration" value-field="settingType" cache="true">
                 <field-map field-name="enumId" from="settingTypeEnumId"/></entity-find-one>
-            <if condition="settingType == null || settingType.enumTypeId != 'WorkEffortSettingType'">
+            <if condition="settingType == null || settingType.enumTypeId !== 'WorkEffortSettingType'">
                 <return error="true" message="${settingTypeEnumId} is not a project setting"/></if>
             <entity-find-one entity-name="mantle.work.effort.WorkEffort" value-field="workEffort"/>
             <if condition="workEffort == null"><return error="true" message="Project ${workEffortId} not found"/></if>
@@ -880,7 +896,9 @@ along with this software (see the LICENSE.md file). If not, see
     <service verb="get" noun="ProjectStats">
         <description>A project's numbers against its caps. projectDanger: the actual client cost past the client budget, or the
             actual and remaining hours past the estimate (only when the project has an estimate: a project with time and no estimate
-            is not in danger, impl-projects.md F70); projectWarning: less of the estimate done than of the client budget used. With
+            is not in danger, impl-projects.md F70); projectWarning: less of the estimate done than of the client budget used. The
+            costs, the client budget and what is worked out of them are for those who manage money (check#Money); anyone else gets
+            the hours alone, projectDanger from them and no projectWarning. With
             withTaskCounts false the tasks are not counted (a list that counts its page's tasks itself, mr-marble's Find Project), and
             with workEffort given the project is not read again: then it reads nothing.</description>
         <in-parameters>
@@ -889,6 +907,9 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="withTaskCounts" type="Boolean" default="true"/>
         </in-parameters>
         <out-parameters>
+            <parameter name="actualCost" type="BigDecimal"/>
+            <parameter name="actualClientCost" type="BigDecimal"/>
+            <parameter name="totalClientCostAllowed" type="BigDecimal"/>
             <parameter name="actualProfit" type="BigDecimal"/>
             <parameter name="clientBudgetRemaining" type="BigDecimal"/>
             <parameter name="clientBudgetUsedPercent" type="BigDecimal"/>
@@ -928,14 +949,15 @@ along with this software (see the LICENSE.md file). If not, see
                 const hundred = toDecimal(100)
                 const zero = toDecimal(0)
                 const we = workEffort
-                const actualClientCost = D(we.actualClientCost)
-                const totalClientCostAllowed = D(we.totalClientCostAllowed)
+                actualCost = D(we.actualCost)
+                actualClientCost = D(we.actualClientCost)
+                totalClientCostAllowed = D(we.totalClientCostAllowed)
                 const remainingWorkTime = D(we.remainingWorkTime)
                 const actualWorkTime = D(we.actualWorkTime)
                 const totalTimeAllowed = D(we.totalTimeAllowed)
                 const hasEstimate = we.estimatedWorkTime != null && !D(we.estimatedWorkTime).isZero()
 
-                actualProfit = actualClientCost.subtract(D(we.actualCost))
+                actualProfit = actualClientCost.subtract(actualCost)
                 clientBudgetRemaining = totalClientCostAllowed.subtract(actualClientCost)
                 clientBudgetUsedPercent = totalClientCostAllowed.isZero() ? zero : actualClientCost.divide(totalClientCostAllowed).multiply(hundred)
                 clientActualOverBudget = actualClientCost.compare(totalClientCostAllowed) > 0 && !totalClientCostAllowed.isZero()
@@ -962,6 +984,13 @@ along with this software (see the LICENSE.md file). If not, see
 
                 projectDanger = clientActualOverBudget || actualPlusRemainingOverEstimated
                 projectWarning = estimatedCompleteOverBudget
+                if (!ec.resource.script('component://mr-mantle/service/mantle/Access.js').managesMoney()) {
+                    actualCost = null; actualClientCost = null; totalClientCostAllowed = null; actualProfit = null
+                    clientBudgetRemaining = null; clientBudgetUsedPercent = null; clientActualOverBudget = null
+                    clientAverageHourCost = null; clientEstimatedCost = null; clientBudgetEstimateDiff = null
+                    estimatedCompleteBudgetPercentGap = null; estimatedCompleteOverBudget = null
+                    projectDanger = actualPlusRemainingOverEstimated; projectWarning = false
+                }
             ]]></script>
 
             <set field="taskCountByStatusMap" from="{}"/>
@@ -973,7 +1002,7 @@ along with this software (see the LICENSE.md file). If not, see
             <set field="taskCountByStatusMap" from="{}"/>
             <!-- a client contact (impl-projects.md P10): its filters need a task's visibility, which the counts view has not, so its
                 shared items are counted one by one -->
-            <if condition="ec.user.userId &amp;&amp; ec.user.hasPermission('PROJECT_CLIENT')"><then><script><![CDATA[
+            <if condition="ec.user.userId &amp;&amp; ec.resource.script('component://mr-mantle/service/mantle/Access.js').projectClient()"><then><script><![CDATA[
                 for (const task of ec.entity.find('mantle.work.effort.WorkEffort').condition('rootWorkEffortId', workEffort.workEffortId)
                         .condition('workEffortTypeEnumId', 'WetTask').selectField('statusId').limit(10000).list())
                     taskCountByStatusMap[task.statusId] = (taskCountByStatusMap[task.statusId] || 0) + 1
@@ -1338,14 +1367,7 @@ along with this software (see the LICENSE.md file). If not, see
             planItemList = []
             const ids = workEffortIds == null ? [] : (typeof workEffortIds === 'string' ? workEffortIds.split(',') : Array.from(workEffortIds))
                     .map((id) => String(id).trim()).filter((id) => id)
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                const text = String(value)
-                if (/^-?\d+$/.test(text)) return Number(text)
-                const parsed = Date.parse(text)
-                return Number.isNaN(parsed) ? null : parsed
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const dayOf = (value) => toMillis(value) == null ? null : ec.l10n.format(String(toMillis(value)), 'yyyy-MM-dd')
             const doneStatus = (statusId) => ['WeComplete', 'WeClosed'].includes(statusId)
             const rows = ids.length ? Array.from(ec.service.sync().name('mantle.work.ProjectServices.get#WorkItemTree').parameters({workEffortIds: ids,
@@ -1488,7 +1510,7 @@ along with this software (see the LICENSE.md file). If not, see
             <entity-find-one entity-name="mantle.work.effort.WorkEffort" value-field="mainWorkEffort"/>
             <if condition="!mainWorkEffort"><return error="true" message="Could not find WorkEffort with ID ${workEffortId}"/></if>
             <!-- Direct children -->
-            <if condition="mainWorkEffort.workEffortTypeEnumId == 'WetProject'"><then>
+            <if condition="mainWorkEffort.workEffortTypeEnumId === 'WetProject'"><then>
                 <set field="rootWorkEffortId" from="mainWorkEffort.workEffortId"/>
                 <entity-find entity-name="mantle.work.effort.WorkEffort" list="directChildren">
                     <econdition field-name="rootWorkEffortId" from="workEffortId"/>
@@ -1612,10 +1634,10 @@ along with this software (see the LICENSE.md file). If not, see
                     <!-- a personal contact only for its owner -->
                     <econdition field-name="privateOwnerUserId" from="ec.user.userId" or-null="true"/>
                     <econditions combine="or">
-                        <econdition field-name="firstName" operator="like" value="${term}%" ignore-case="true" ignore="!term"/>
-                        <econdition field-name="lastName" operator="like" value="${term}%" ignore-case="true" ignore="!term"/>
-                        <econdition field-name="organizationName" operator="like" value="${term}%" ignore-case="true" ignore="!term"/>
-                        <econdition field-name="pseudoId" operator="like" value="${term}%" ignore-case="true" ignore="!term"/>
+                        <econdition field-name="firstName" operator="begins" from="term" ignore-case="true" ignore="!term"/>
+                        <econdition field-name="lastName" operator="begins" from="term" ignore-case="true" ignore="!term"/>
+                        <econdition field-name="organizationName" operator="begins" from="term" ignore-case="true" ignore="!term"/>
+                        <econdition field-name="pseudoId" operator="begins" from="term" ignore-case="true" ignore="!term"/>
                     </econditions>
                     <order-by field-name="^firstName,^lastName,^organizationName"/>
                 </entity-find>
@@ -1630,7 +1652,7 @@ along with this software (see the LICENSE.md file). If not, see
                 <entity-find-one entity-name="mantle.party.PartyDetail" value-field="partyDetail">
                     <field-map field-name="partyId" from="term"/></entity-find-one>
                 <!-- someone else's personal contact is not found -->
-                <if condition="partyDetail?.privateOwnerUserId &amp;&amp; partyDetail.privateOwnerUserId != ec.user.userId">
+                <if condition="partyDetail?.privateOwnerUserId &amp;&amp; partyDetail.privateOwnerUserId !== ec.user.userId">
                     <set field="partyDetail" from="null"/></if>
                 <!-- nor a person who is only an applicant, but by who recruits them -->
                 <set field="partyReach" from="ec.resource.script('component://mr-mantle/service/mantle/party/PartyReach.js')"/>
@@ -1654,7 +1676,8 @@ along with this software (see the LICENSE.md file). If not, see
                         const privateFilter = ec.user.userId ? {bool: {any: [notPrivate,
                                 {field: {name: 'privateOwnerUserId', op: 'eq', value: ec.user.userId}}]}} : notPrivate
                         partySearch.filter = orgIds ? {bool: {all: [{field: {name: 'ownerPartyId', op: 'in', values: orgIds.concat(['_NA_'])}},
-                                privateFilter]}} : privateFilter
+                                privateFilter]}} : {bool: {all: [privateFilter].concat(ec.resource.script('component://mr-mantle/service/mantle/search/SearchScope.js')
+                                .householdClauses('MantleParty'))}}
                     ]]></script>
                     <!-- <log level="warn" message="Doing party search with queryString [${termSb.toString()}], indexName:${indexName}, documentType:${documentType}"/> -->
                     <service-call name="org.moqui.search.SearchServices.search#DataDocuments" out-map="context"
@@ -1795,7 +1818,7 @@ along with this software (see the LICENSE.md file). If not, see
                     .condition('workEffortTypeEnumId', 'WetRelease').condition('workEffortName', name).disableAuthz().count() > 0) {
                 ec.message.addError(ec.resource.expand('The project has a release ${name} already', '', {name})); return
             }
-            const millis = (value) => value == null || value === '' ? null : (/^-?\d+$/.test(String(value)) ? Number(String(value)) : Date.parse(String(value)))
+            const {toMillis: millis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             if (estimatedStartDate != null && estimatedCompletionDate != null && millis(estimatedCompletionDate) < millis(estimatedStartDate)) {
                 ec.message.addError(ec.l10n.localize('The due date is not before the start')); return
             }
@@ -1919,10 +1942,10 @@ along with this software (see the LICENSE.md file). If not, see
             const clear = (clearFields == null || clearFields === '' ? [] : typeof clearFields === 'string' ? clearFields.split(',') : Array.from(clearFields))
                     .map((name) => String(name).trim())
             for (const name of clear) if (['description', 'estimatedStartDate', 'estimatedCompletionDate'].includes(name)) fields[name] = null
-            const millis = (value) => value == null || value === '' ? null : (/^-?\d+$/.test(String(value)) ? Number(String(value)) : Date.parse(String(value)))
+            const {toMillis: millis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const start = millis('estimatedStartDate' in fields ? fields.estimatedStartDate : plan.estimatedStartDate)
             const end = millis('estimatedCompletionDate' in fields ? fields.estimatedCompletionDate : plan.estimatedCompletionDate)
-            if (start != null && end != null && !Number.isNaN(start) && !Number.isNaN(end) && end < start) { ec.message.addError(ec.l10n.localize('The due date is not before the start')); return }
+            if (start != null && end != null && end < start) { ec.message.addError(ec.l10n.localize('The due date is not before the start')); return }
             if (statusId && statusId !== plan.statusId) {
                 // a gated milestone is reached only while its approval holds (approve#MilestoneApproval; R14: checked at the action)
                 if (plan.workEffortTypeEnumId === 'WetMilestone' && ['WeComplete', 'WeClosed'].includes(statusId) && !['WeComplete', 'WeClosed'].includes(plan.statusId)
@@ -2019,7 +2042,7 @@ along with this software (see the LICENSE.md file). If not, see
             const workAccess = ec.resource.script('component://mr-mantle/service/mantle/work/WorkAccess.js')
             if (release == null || release.workEffortTypeEnumId !== 'WetRelease' || !workAccess.seenWork([workEffortId]).size) { ec.message.addError(ec.resource.expand('Release ${workEffortId} not found', '', {workEffortId})); return }
             const L = (text) => ec.l10n.localize(text)
-            const toMillis = (value) => value == null || value === '' ? null : (/^-?\d+$/.test(String(value)) ? Number(String(value)) : Date.parse(String(value)))
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const dayOf = (value) => toMillis(value) == null ? '' : ec.l10n.format(String(toMillis(value)), 'yyyy-MM-dd')
             // text in markdown: no html, no emphasis or links by accident
             const md = (text) => String(text == null ? '' : text).replace(/[\\`*_\[\]<>]/g, (ch) => '\\' + ch).replace(/\s+/g, ' ').trim()
@@ -2208,7 +2231,7 @@ along with this software (see the LICENSE.md file). If not, see
                 if (ec.message.hasError()) return
             }
             const body = String(notesText).replace(/\r\n/g, '\n').trim()
-            const toMillis = (value) => value == null || value === '' ? null : (/^-?\d+$/.test(String(value)) ? Number(String(value)) : Date.parse(String(value)))
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const released = ['WeComplete', 'WeClosed'].includes(release.statusId)
             const when = released ? (release.actualCompletionDate || ec.user.nowTimestamp) : release.estimatedCompletionDate
             const dateText = toMillis(when) == null ? '' : ec.l10n.format(String(toMillis(when)), 'yyyy-MM-dd')
@@ -2588,15 +2611,7 @@ along with this software (see the LICENSE.md file). If not, see
             while (ec.entity.find('mantle.work.effort.WorkEffort').condition('workEffortId', rootWorkEffortId + '-SP-' + sprintNumber).disableAuthz().count() > 0) sprintNumber++
             workEffortId = rootWorkEffortId + '-SP-' + sprintNumber
             workEffortName = ec.resource.expand('Sprint ${sprintNumber}', '', {sprintNumber})
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                const text = String(value)
-                if (/^-?\d+$/.test(text)) return Number(text)
-                const parsed = Date.parse(text)
-                return Number.isNaN(parsed) ? null : parsed
-            }
-            const dayText = (millis) => ec.l10n.format(String(millis), 'yyyy-MM-dd')
+            const {toMillis, dayKey: dayText} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const dayMillis = (text) => toMillis(ec.l10n.parseTimestamp(text + ' 00:00:00.000', 'yyyy-MM-dd HH:mm:ss.SSS'))
             const addDays = (text, days) => { const d = new Date(text + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + days); return d.toISOString().substring(0, 10) }
             const weekday = (text) => new Date(text + 'T12:00:00Z').getUTCDay()
@@ -2642,7 +2657,7 @@ along with this software (see the LICENSE.md file). If not, see
             if (project == null || project.workEffortTypeEnumId !== 'WetProject') { ec.message.addError(ec.resource.expand('Project ${rootWorkEffortId} not found', '', {rootWorkEffortId})); return }
             const defaults = ec.service.sync().name('mantle.work.ProjectServices.get#SprintDefaults').parameters({rootWorkEffortId: rootWorkEffortId}).call() || {}
             const day = (text) => ec.l10n.parseTimestamp(text + ' 00:00:00.000', 'yyyy-MM-dd HH:mm:ss.SSS')
-            const millis = (value) => value == null || value === '' ? null : (/^-?\d+$/.test(String(value)) ? Number(String(value)) : Date.parse(String(value)))
+            const {toMillis: millis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const start = estimatedStartDate || day(defaults.startDay)
             const end = estimatedCompletionDate || day(defaults.endDay)
             if (start != null && end != null && millis(end) < millis(start)) { ec.message.addError(ec.l10n.localize('A sprint ends after it starts')); return }
@@ -2679,10 +2694,10 @@ along with this software (see the LICENSE.md file). If not, see
             if (description != null) fields.description = String(description)
             if (estimatedStartDate != null) fields.estimatedStartDate = estimatedStartDate
             if (estimatedCompletionDate != null) fields.estimatedCompletionDate = estimatedCompletionDate
-            const millis = (value) => value == null || value === '' ? null : (/^-?\d+$/.test(String(value)) ? Number(String(value)) : Date.parse(String(value)))
+            const {toMillis: millis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const start = millis(fields.estimatedStartDate ?? sprint.estimatedStartDate)
             const end = millis(fields.estimatedCompletionDate ?? sprint.estimatedCompletionDate)
-            if (start != null && end != null && !Number.isNaN(start) && !Number.isNaN(end) && end < start) { ec.message.addError(ec.l10n.localize('A sprint ends after it starts')); return }
+            if (start != null && end != null && end < start) { ec.message.addError(ec.l10n.localize('A sprint ends after it starts')); return }
             if (capacity != null) {
                 const text = String(capacity).trim()
                 const number = text === '' ? null : Number(text)
@@ -2696,7 +2711,7 @@ along with this software (see the LICENSE.md file). If not, see
     <!-- hemp: mr-mantle:process/RunSprint -->
     <service verb="start" noun="Sprint">
         <description>Begins a planned sprint (In Planning, or Approved): In Progress from now (actualStartDate), with new dates or
-            goal when given. Refused while another sprint of the project is in progress, naming it, unless the project allows
+            goal when given. Refused while another sprint of the project is in progress, naming one the user sees, unless the project allows
             several (WstSeveralSprints Y, for teams sharing a project). The items in the sprint now are its commitment.</description>
         <in-parameters>
             <parameter name="workEffortId" required="true"/>
@@ -2720,8 +2735,12 @@ along with this software (see the LICENSE.md file). If not, see
                 const active = Array.from(ec.entity.find('mantle.work.effort.WorkEffort').condition('rootWorkEffortId', sprint.rootWorkEffortId)
                         .condition('workEffortTypeEnumId', 'WetSprint').condition('statusId', 'WeInProgress').condition('workEffortId', 'not-equals', workEffortId).disableAuthz().list())
                 if (active.length) {
+                    // by name those the user sees
+                    const seen = ec.resource.script('component://mr-mantle/service/mantle/work/WorkAccess.js').seenWork(active.map((row) => row.workEffortId))
+                    const named = active.filter((row) => seen.has(row.workEffortId)).map((row) => row.workEffortName || row.workEffortId)
+                    if (named.length < active.length) named.push(ec.l10n.localize('Another sprint'))
                     ec.message.addError(ec.resource.expand('${names} is in progress: complete it first, or let the project run several sprints at once', '',
-                        {names: active.map((row) => row.workEffortName || row.workEffortId).join(', ')}))
+                        {names: named.join(', ')}))
                     return
                 }
             }
@@ -3134,10 +3153,10 @@ along with this software (see the LICENSE.md file). If not, see
             const templateIds = Array.from(ec.entity.find('mantle.work.effort.WorkEffort').condition('workEffortTypeEnumId', 'WetProject')
                     .condition('isTemplate', 'Y').selectField('workEffortId').list()).map((row) => row.workEffortId)
             const nowMillis = Number(String(ec.user.nowTimestamp))
-            const today = ec.user.getPeriodRange('day', '0')
+            const today = ec.user.getPeriodRange('day', '0', ec.user.nowTimestamp)
             const todayStart = today ? Number(String(today[0])) : nowMillis
             // the last seven calendar days in the user's zone: from the start of the day six days ago, through now
-            const recentDay = ec.user.getPeriodRange('day', '-6')
+            const recentDay = ec.user.getPeriodRange('day', '-6', ec.user.nowTimestamp)
             const recentStart = recentDay ? Number(String(recentDay[0])) : todayStart - 6 * 86400000
             const open = ['WeComplete', 'WeClosed', 'WeCancelled']
 
@@ -3194,17 +3213,20 @@ along with this software (see the LICENSE.md file). If not, see
             })
             if (managers) {
                 const managed = all ? null : Array.from(vis.managedProjectIds || [])
-                const projects = () => {
+                // read once for the parts that go by them (again for the next part when the find failed)
+                let found = null
+                const projects = () => found ??= readProjects()
+                const readProjects = () => {
                     if (managed != null && !managed.length) return []
                     let find = ec.entity.find('mantle.work.effort.WorkEffort').condition('workEffortTypeEnumId', 'WetProject').condition('statusId', 'not-in', open)
                     if (managed != null) find = find.condition('workEffortId', 'in', managed)
-                    return Array.from(find.limit(1000).list()).filter((row) => row.isTemplate !== 'Y')
+                    return Array.from(find.condition(cf.makeCondition('isTemplate', 'not-equals', 'Y', true)).limit(1000).list())
                 }
                 part('projectsAtRisk', () => {
                     for (const project of projects()) {
                         let risky = ['WehAtRisk', 'WehOffTrack'].includes(project.healthEnumId)
                         if (!risky) {
-                            const stats = ec.service.sync().name('mantle.work.ProjectServices.get#ProjectStats').parameters({workEffort: project}).call() || {}
+                            const stats = ec.service.sync().name('mantle.work.ProjectServices.get#ProjectStats').parameters({workEffort: project, withTaskCounts: false}).call() || {}
                             risky = !!(stats.projectWarning || stats.projectDanger)
                         }
                         if (risky) atRiskProjectIds.push(project.workEffortId)
@@ -3217,10 +3239,12 @@ along with this software (see the LICENSE.md file). If not, see
                 })
                 part('milestonesSoon', () => {
                     const ids = projects().map((project) => project.workEffortId)
+                    // fourteen calendar days in the user's zone, whose clock may change among them
+                    const soonEnd = ec.user.getPeriodRange('day', '13', ec.user.nowTimestamp)[1]
                     counts.milestonesSoon = !ids.length ? 0 : ec.entity.find('mantle.work.effort.WorkEffort').condition('workEffortTypeEnumId', 'WetMilestone')
                             .condition('rootWorkEffortId', 'in', ids).condition(cf.makeCondition('statusId', 'not-in', open, true))
                             .condition('estimatedCompletionDate', 'greater-equals', new Date(todayStart))
-                            .condition('estimatedCompletionDate', 'less-than', new Date(todayStart + 14 * 86400000)).count()
+                            .condition('estimatedCompletionDate', 'less-than', soonEnd).count()
                 })
                 // impl-projects.md P7: the requested allocations, for those who decide them (null for a manager who does not)
                 part('allocationRequests', () => {
@@ -3260,7 +3284,8 @@ along with this software (see the LICENSE.md file). If not, see
             projectList, by client then project, each: workEffortId, workEffortName, clientPartyId and clientName (the current
             Customer or CustomerBillTo), vendorPartyId (Vendor or VendorBillFrom), currencyUomId (the entries' rates', else the
             organization's base, else USD), entryCount, hours, amount, readyCount, readyHours, readyAmount, waitingHours (on a
-            submitted timesheet), openHours (on an open one), missingRateCount, readyMissingRateCount, firstDate and lastDate
+            submitted timesheet), openHours (on an open one), otherVendorHours (time that names another vendor, which this
+            project's does not invoice, whatever its timesheet), missingRateCount, readyMissingRateCount, firstDate and lastDate
             (millis of the entries' fromDate), expenseCount and expenseAmount (the project's expense invoices paid and not
             billed through, which a client invoice adds), lastInvoiceId and lastInvoiceDate (the project's latest client invoice
             not cancelled), draftInvoiceList (its In-Process invoices to the client: invoiceId, invoiceDate, invoiceTotal), and
@@ -3375,7 +3400,7 @@ along with this software (see the LICENSE.md file). If not, see
                     if (clientPartyId && parties.client !== clientPartyId) continue
                     const row = {workEffortId: projectId, workEffortName: project.workEffortName || projectId, clientPartyId: parties.client || null,
                         clientName: nameOf(parties.client), vendorPartyId: parties.vendor || null, currencyUomId: null, entryCount: 0, hours: zero, amount: zero,
-                        readyCount: 0, readyHours: zero, readyAmount: zero, waitingHours: zero, openHours: zero, missingRateCount: 0, readyMissingRateCount: 0,
+                        readyCount: 0, readyHours: zero, readyAmount: zero, waitingHours: zero, openHours: zero, otherVendorHours: zero, missingRateCount: 0, readyMissingRateCount: 0,
                         firstDate: null, lastDate: null, expenseCount: 0, expenseAmount: zero, lastInvoiceId: null, lastInvoiceDate: null, draftInvoiceList: [],
                         milestoneDueList: [], milestoneDueCount: 0, milestoneDueAmount: zero, timeReady: false, canInvoice: false, cannotReason: null}
                     if (withEntries) row.entryList = []
@@ -3387,15 +3412,19 @@ along with this software (see the LICENSE.md file). If not, see
                         row.milestoneDueAmount = row.milestoneDueAmount.add(share.amount)
                         if (!row.currencyUomId) row.currencyUomId = share.currencyUomId
                     }
+                    // the row's currency, to which its amounts round: a share's, else its first rate's, else the project's or its vendor's
+                    const rateAmountOf = (entry) => entry.clientHourRate == null ? rateOf(entry.rateAmountId) : null
+                    if (!row.currencyUomId) row.currencyUomId = (byProject[projectId] || []).map(rateAmountOf).find((rate) => rate?.rateCurrencyUomId)?.rateCurrencyUomId
+                        || project.costUomId || currencyOfOrg(parties.vendor) || 'USD'
                     for (const entry of byProject[projectId] || []) {
                         const hours = toDecimal(entry.hours ?? 0)
-                        const rateAmount = entry.clientHourRate == null ? rateOf(entry.rateAmountId) : null
+                        const rateAmount = rateAmountOf(entry)
                         const rate = entry.clientHourRate != null ? toDecimal(entry.clientHourRate) : (rateAmount?.rateAmount != null ? toDecimal(rateAmount.rateAmount) : null)
-                        if (rateAmount?.rateCurrencyUomId && !row.currencyUomId) row.currencyUomId = rateAmount.rateCurrencyUomId
-                        const amount = rate == null ? null : hours.multiply(rate).setScale(2, 'HALF_UP')
+                        const amount = rate == null ? null : ec.l10n.roundCurrency(hours.multiply(rate), row.currencyUomId)
                         const status = entry.timesheetId ? (sheetStatus[entry.timesheetId] || 'TmshInProcess') : 'TmshInProcess'
                         // time that names another vendor is not the project's to invoice (create#TimeEntryInvoiceItems)
-                        const ready = status === 'TmshApproved' && (!entry.vendorPartyId || !parties.vendor || entry.vendorPartyId === parties.vendor)
+                        const otherVendor = !!entry.vendorPartyId && !!parties.vendor && entry.vendorPartyId !== parties.vendor
+                        const ready = status === 'TmshApproved' && !otherVendor
                         row.entryCount++
                         row.hours = row.hours.add(hours)
                         if (amount != null) row.amount = row.amount.add(amount); else row.missingRateCount++
@@ -3403,7 +3432,8 @@ along with this software (see the LICENSE.md file). If not, see
                             row.readyCount++
                             row.readyHours = row.readyHours.add(hours)
                             if (amount != null) row.readyAmount = row.readyAmount.add(amount); else row.readyMissingRateCount++
-                        } else if (status === 'TmshCompleted' || status === 'TmshApproved') row.waitingHours = row.waitingHours.add(hours)
+                        } else if (otherVendor) row.otherVendorHours = row.otherVendorHours.add(hours)
+                        else if (status === 'TmshCompleted') row.waitingHours = row.waitingHours.add(hours)
                         else row.openHours = row.openHours.add(hours)
                         const from = entry.fromDate == null ? null : Number(String(entry.fromDate))
                         if (from != null && (row.firstDate == null || from < row.firstDate)) row.firstDate = from
@@ -3413,7 +3443,6 @@ along with this software (see the LICENSE.md file). If not, see
                             thruDate: entry.thruDate == null ? null : Number(String(entry.thruDate)), hours: hours, rate: rate, amount: amount, ready: ready,
                             sheetStatusId: status, comments: entry.comments || '', missingRate: rate == null})
                     }
-                    if (!row.currencyUomId) row.currencyUomId = project.costUomId || currencyOfOrg(parties.vendor) || 'USD'
                     // the project's invoices: the latest client invoice, its drafts, and its expenses not billed through
                     for (const inv of ec.entity.find('mantle.account.invoice.WorkEffortInvoiceBook').condition('workEffortId', projectId).condition('organizationPartyId', parties.vendor)
                             .condition('statusId', 'not-equals', 'InvoiceCancelled').orderBy('-invoiceDate').list()) {
@@ -3426,7 +3455,8 @@ along with this software (see the LICENSE.md file). If not, see
                             row.expenseAmount = row.expenseAmount.add(toDecimal(inv.invoiceTotal ?? 0))
                         }
                     }
-                    const timeReason = !row.readyCount ? ec.l10n.localize('No approved time yet')
+                    const onlyOther = !row.otherVendorHours.isZero() && row.waitingHours.isZero() && row.openHours.isZero()
+                    const timeReason = !row.readyCount ? ec.l10n.localize(onlyOther ? 'The time is for another vendor to invoice' : 'No approved time yet')
                         : row.readyMissingRateCount ? ec.resource.expand('${count} approved entries have no client rate', '', {count: row.readyMissingRateCount}) : null
                     row.timeReady = timeReason == null
                     row.cannotReason = !row.clientPartyId ? ec.l10n.localize('The project has no client')
@@ -4051,7 +4081,7 @@ along with this software (see the LICENSE.md file). If not, see
                 const walk = (parentId, level) => {
                     for (const item of (children[parentId] || []).slice().sort(order)) {
                         const hours = hoursOf(item)
-                        const amount = rate != null ? hours.multiply(rate).setScale(2, 'HALF_UP') : null
+                        const amount = rate != null ? ec.l10n.roundCurrency(hours.multiply(rate), uom) : null
                         lines.push({workEffortId: item.workEffortId, workEffortName: item.workEffortName || item.workEffortId, level: level, hours: hours,
                             hoursText: fmtHours(hours), amount: amount, amountText: money(amount)})
                         if (level < levels) walk(item.workEffortId, level + 1)
@@ -4059,7 +4089,7 @@ along with this software (see the LICENSE.md file). If not, see
                 }
                 walk('', 1)
                 const totalHours = (children[''] || []).reduce((total, item) => total.add(hoursOf(item)), toDecimal(0))
-                const totalAmount = rate != null ? totalHours.multiply(rate).setScale(2, 'HALF_UP') : null
+                const totalAmount = rate != null ? ec.l10n.roundCurrency(totalHours.multiply(rate), uom) : null
                 const milestones = Array.from(ec.entity.find('mantle.work.effort.WorkEffort').condition('rootWorkEffortId', workEffortId).condition('workEffortTypeEnumId', 'WetMilestone')
                         .condition('statusId', 'not-equals', 'WeCancelled').orderBy('estimatedCompletionDate').list()).map((row) => ({workEffortId: row.workEffortId,
                     workEffortName: row.workEffortName || row.workEffortId, dueText: row.estimatedCompletionDate != null ? ec.l10n.format(row.estimatedCompletionDate, 'MMM d, yyyy') : ''}))
@@ -4068,7 +4098,7 @@ along with this software (see the LICENSE.md file). If not, see
                     const item = ec.entity.find('mantle.order.OrderItem').condition({orderId: link.orderId, orderItemSeqId: link.orderItemSeqId}).one()
                     if (!item) continue
                     const header = ec.entity.find('mantle.order.OrderHeader').condition('orderId', link.orderId).one()
-                    const total = toDecimal(item.quantity ?? 1).multiply(toDecimal(item.unitAmount ?? 0)).setScale(2, 'HALF_UP')
+                    const total = ec.service.sync().name('mantle.order.OrderServices.get#OrderItemTotal').parameters({orderItem: item, currencyUomId: header?.currencyUomId || uom}).call().itemTotal
                     orderLines.push({orderId: link.orderId, orderItemSeqId: link.orderItemSeqId, description: item.itemDescription || link.orderId,
                         quantityText: ec.l10n.format(item.quantity ?? 1, '#,##0.##'), total: total, totalText: ec.l10n.formatCurrency(total, header?.currencyUomId || uom)})
                 }
@@ -4278,7 +4308,8 @@ along with this software (see the LICENSE.md file). If not, see
             each OrderItemWorkEffort of a milestone (one milestone by workEffortId, a project's by rootWorkEffortId, an order's by orderId)
             with invoicePercent or invoiceAmount: the milestone (name, status, reached date, gate required and approved), the order line
             (orderId, orderItemSeqId, description, its total, currency, the order's status), the share (percent, amount: the fixed amount,
-            else the percent of the line's total, rounded to the cent), billed (invoiceId, invoiceItemSeqId, invoice status: a
+            else the percent of the line's total, rounded to the digits of the order's currency; of a billed share, what its invoice line
+            comes to), billed (invoiceId, invoiceItemSeqId, invoice status: a
             WorkEffortBilling not cancelled with the line's OrderItemBilling) and due (reached, its gate approved when required, not
             billed). lineList: the order lines linked to the project or the milestones (orderId, orderItemSeqId, description, total,
             sharedPercent, sharedAmount, billedAmount). For those who manage money (ADMIN, TIME_ENTRY_RATE) and see the project; else an
@@ -4318,13 +4349,15 @@ along with this software (see the LICENSE.md file). If not, see
                 const itemOf = (link) => { const key = link.orderId + ' ' + link.orderItemSeqId; return key in items ? items[key]
                     : (items[key] = ec.entity.find('mantle.order.OrderItem').condition({orderId: link.orderId, orderItemSeqId: link.orderItemSeqId}).one()) }
                 const headerOf = (id) => id in headers ? headers[id] : (headers[id] = ec.entity.find('mantle.order.OrderHeader').condition('orderId', id).one())
-                const lineTotal = (item) => toDecimal(item.quantity ?? 1).multiply(toDecimal(item.unitAmount ?? 0)).setScale(2, 'HALF_UP')
+                // the line's total as the order counts it
+                const lineTotal = (item, currencyUomId) => ec.service.sync().name('mantle.order.OrderServices.get#OrderItemTotal')
+                    .parameters({orderItem: item, currencyUomId}).call().itemTotal
                 const statusText = (id) => id ? (ec.entity.find('moqui.basic.StatusItem').condition('statusId', id).useCache(true).one()?.description || id) : ''
                 const lines = {}
                 const lineEntry = (link, item, header) => {
                     const key = link.orderId + ' ' + link.orderItemSeqId
                     return lines[key] || (lines[key] = {orderId: link.orderId, orderItemSeqId: link.orderItemSeqId, description: item.itemDescription || '',
-                        total: lineTotal(item), currencyUomId: header?.currencyUomId || 'USD', orderStatusId: header?.statusId || null, orderStatusText: statusText(header?.statusId),
+                        total: lineTotal(item, header?.currencyUomId || 'USD'), currencyUomId: header?.currencyUomId || 'USD', orderStatusId: header?.statusId || null, orderStatusText: statusText(header?.statusId),
                         sharedPercent: toDecimal(0), sharedAmount: toDecimal(0), billedAmount: toDecimal(0), projectIds: [], shareCount: 0})
                 }
                 for (const link of links) {
@@ -4339,8 +4372,8 @@ along with this software (see the LICENSE.md file). If not, see
                     if (!line.projectIds.includes(projectId)) line.projectIds.push(projectId)
                     if (effort.workEffortTypeEnumId !== 'WetMilestone' || (link.invoicePercent == null && link.invoiceAmount == null)) continue
                     const total = line.total
-                    const amount = link.invoiceAmount != null ? toDecimal(link.invoiceAmount).setScale(2, 'HALF_UP')
-                        : total.multiply(toDecimal(link.invoicePercent)).divide(toDecimal(100)).setScale(2, 'HALF_UP')
+                    const share = link.invoiceAmount != null ? toDecimal(link.invoiceAmount) : total.multiply(toDecimal(link.invoicePercent)).divide(toDecimal(100))
+                    let amount = ec.l10n.roundCurrency(share, line.currencyUomId)
                     const percent = link.invoicePercent != null ? toDecimal(link.invoicePercent) : (total.isZero() ? toDecimal(0) : amount.multiply(toDecimal(100)).divide(total).setScale(2, 'HALF_UP'))
                     // billed: a WorkEffortBilling of the milestone not cancelled whose invoice item bills this line
                     let billed = null
@@ -4352,6 +4385,12 @@ along with this software (see the LICENSE.md file). If not, see
                         const invoice = ec.entity.find('mantle.account.invoice.Invoice').condition('invoiceId', web.invoiceId).one()
                         if (!invoice || invoice.statusId === 'InvoiceCancelled') continue
                         billed = {invoiceId: web.invoiceId, invoiceItemSeqId: web.invoiceItemSeqId, statusId: invoice.statusId, statusText: statusText(invoice.statusId)}
+                        // what its invoice line comes to: the order line's total may have changed since, or been counted otherwise when it was billed
+                        const billedItem = ec.entity.find('mantle.account.invoice.InvoiceItem').condition({invoiceId: web.invoiceId, invoiceItemSeqId: web.invoiceItemSeqId}).one()
+                        if (billedItem?.amount != null) {
+                            const rounding = ec.resource.script('component://mr-mantle/service/mantle/account/InvoiceRounding.js')
+                            amount = rounding.lineTotal(billedItem, rounding.lineDigits(web.invoiceId, invoice.currencyUomId))
+                        }
                         break
                     }
                     const settings = {}
@@ -4429,10 +4468,12 @@ along with this software (see the LICENSE.md file). If not, see
                 if (hasPercent === hasAmount) { ec.message.addError(L('Give the share as a percent or as an amount')); return }
                 if (hasPercent && (toDecimal(invoicePercent).compare(0) <= 0 || toDecimal(invoicePercent).compare(100) > 0)) { ec.message.addError(L('A percent is over 0 and at most 100')); return }
                 if (hasAmount && toDecimal(invoiceAmount).compare(0) <= 0) { ec.message.addError(L('An amount is over 0')); return }
-                const total = toDecimal(item.quantity ?? 1).multiply(toDecimal(item.unitAmount ?? 0)).setScale(2, 'HALF_UP')
-                const amount = hasAmount ? toDecimal(invoiceAmount).setScale(2, 'HALF_UP') : total.multiply(toDecimal(invoicePercent)).divide(toDecimal(100)).setScale(2, 'HALF_UP')
+                // the line's total and the share as get#MilestoneBilling counts them
+                const currencyUomId = line?.currencyUomId || ec.entity.find('mantle.order.OrderHeader').condition('orderId', orderId).one()?.currencyUomId || 'USD'
+                const total = ec.service.sync().name('mantle.order.OrderServices.get#OrderItemTotal').parameters({orderItem: item, currencyUomId}).call().itemTotal
+                const amount = ec.l10n.roundCurrency(hasAmount ? toDecimal(invoiceAmount) : total.multiply(toDecimal(invoicePercent)).divide(toDecimal(100)), currencyUomId)
                 const others = (line ? toDecimal(line.sharedAmount) : toDecimal(0)).subtract(mine ? toDecimal(mine.amount) : toDecimal(0))
-                if (others.add(amount).compare(total) > 0) { ec.message.addError(ec.resource.expand('The shares of the line pass its total (${total})', '', {total: ec.l10n.formatCurrency(total, line?.currencyUomId || 'USD')})); return }
+                if (others.add(amount).compare(total) > 0) { ec.message.addError(ec.resource.expand('The shares of the line pass its total (${total})', '', {total: ec.l10n.formatCurrency(total, currencyUomId)})); return }
                 const fields = {orderId: orderId, orderItemSeqId: orderItemSeqId, workEffortId: workEffortId, invoicePercent: hasPercent ? toDecimal(invoicePercent) : null,
                     invoiceAmount: hasAmount ? toDecimal(invoiceAmount) : null}
                 ec.service.sync().name(current ? 'update#mantle.order.OrderItemWorkEffort' : 'create#mantle.order.OrderItemWorkEffort').parameters(fields).call()

@@ -150,6 +150,15 @@ feature("two internal organizations, an operator of one, staff of each and an id
         person("One", "sid.one", [orgId])
         person("Two", "sid.two", [otherOrgId])
         person("Both", "sid.both", [orgId, otherOrgId])
+        // works for the one, and starts at the other in three days
+        person("Later", "sid.later", [orgId])
+        call("create#mantle.party.PartyRelationship", {
+            relationshipTypeEnumId: "PrtEmployee",
+            fromPartyId: parties.Later,
+            toPartyId: otherOrgId,
+            toRoleTypeId: "OrgInternal",
+            fromDate: effectiveTime + 3 * dayMillis
+        })
         for (const [groupId, keys] of [
             ["SID_OPERATORS", ["Operator", "Global", "Chief"]],
             ["SID_CHIEFS", ["Chief"]],
@@ -191,13 +200,18 @@ feature("a sign-in the server made as the user is not the last sign-in, and the 
             })
         signIn(0, null)
         signIn(30, "LmfScreenshot")
+        const accessEnds = terminateDate => call("update#moqui.security.UserAccount", {userId: users.One, terminateDate})
+        accessEnds("2037-12-28T12:00:00.000Z")
         const out = as("sid.operator", () => ({
             found: result(S + "find#Users", {text: "sid."}).userList.find(row => row.userId == users.One),
             events: result(S + "get#AccountHistory", {userId: users.One}).eventList
         }))
+        accessEnds(null)
         return {at, out}
     },
     then({at, out}) {
+        // a date of a change is a time as the page shows them, not the text it was written with
+        out.events.some(row => row.event == "Access ends changed" && /^ → 2037-12-2[89] \d\d:\d\d$/.test(row.detail))
         Number(out.found.lastLoginDate) == at
         out.events.some(row => row.event == "Signed in by the server" && row.detail == "A screenshot for Assist" && !row.actor)
         out.events.some(row => row.event == "Signed in" && row.time == at && row.actor)
@@ -289,6 +303,8 @@ feature(
                     }),
                     recovery: result(S + "request#FactorRecovery", proof),
                     lock: result(S + "reset#Authentication", {userId: users.Both, resetKind: "lock"}),
+                    later: result(S + "reset#Authentication", {userId: users.Later, resetKind: "lock"}),
+                    laterFound: result(S + "get#Account", {userId: users.Later}),
                     password: result(S + "reset#Authentication", {userId: users.Both, resetKind: "password", reason: "Forgot it"}),
                     // addresses no sign-in reads: the framework's rule (admin/Identity.js ipAllowedRefusal), as a refusal
                     addresses: result(S + "store#Account", {
@@ -321,6 +337,9 @@ feature(
             operator.account.applied == false && operator.account.reasonCode == "IDENTITY_GLOBAL"
             operator.recovery.applied == false && operator.recovery.reasonCode == "IDENTITY_GLOBAL"
             operator.lock.reasonCode == "IDENTITY_GLOBAL"
+            operator.later.reasonCode == "IDENTITY_GLOBAL"
+            operator.laterFound.organizations.length == 1 && operator.laterFound.otherOrganizationCount == 0
+            operator.laterFound.canChangeAccount == false
             after.emailAddress == before.emailAddress
             // reset#Password: a reset password for the user to change, the current password kept
             operator.password.applied == true
@@ -354,13 +373,21 @@ feature("an administrator who does not reach an account, by its organizations, i
         const asked = operatorCall("org.moqui.impl.FactorRecoveryServices.start#ByOperator", {username: "sid.two", verifyMethodEnumId: "FvmInPerson", verifyNote: "Spec"})
         // signs in by password again below
         ec.entity.find("moqui.security.UserAuthcFactor").condition("factorId", "SID_FACTOR_TWO").deleteAll()
-        return {one: reach(users.One), two: reach(users.Two), both: reach(users.Both), none: reach("SID_NO_ORG"), asked}
+        return {
+            one: reach(users.One),
+            two: reach(users.Two),
+            both: reach(users.Both),
+            later: reach(users.Later),
+            none: reach("SID_NO_ORG"),
+            asked
+        }
     },
-    then({one, two, both, none, asked}) {
+    then({one, two, both, later, none, asked}) {
         one == ["operator", "global", "admin"]
         // of the other organization, of both, and of none
         two == ["admin"]
         both == ["global", "admin"]
+        later == both
         none == ["admin"]
         asked.reasonCode == "ADMINISTRATOR"
         asked.reason.includes("john.doe")
@@ -601,5 +628,26 @@ feature("an account's notes follow the organization filters, and with none named
         inScope == true && outOfScope == false
         otherOrganization == false && ownOrganization == true
         noFilter == false
+    }
+})
+
+feature("an identity operator narrows the addresses their own account signs in from, and another widens them", {
+    when() {
+        const addresses = () => rows("moqui.security.UserAccount", {userId: users.Operator})[0].ipAllowed
+        const store = ipAllowed => result(S + "store#Account", {userId: users.Operator, ipAllowed, reason: "Spec addresses",
+            expectedRevision: result(S + "get#Account", {userId: users.Operator}).account.revision})
+        const own = as("sid.operator", () => ({first: store("10.0.*.*"), wider: store("10.*.*.*"), none: store(""), narrower: store("10.0.3.*")}))
+        own.stored = addresses()
+        const chief = as("sid.chief", () => store(""))
+        const reasons = rows("moqui.entity.EntityAuditLog", {changedEntityName: "moqui.security.UserAccount", changedFieldName: "ipAllowed",
+            pkPrimaryValue: users.Operator}).map(row => row.changeReason)
+        return {own, chief, after: addresses(), reasons}
+    },
+    then({own, chief, after, reasons}) {
+        own.first.applied == true
+        [own.wider, own.none].map(out => out.reasonCode) == ["OWN_ACCOUNT", "OWN_ACCOUNT"]
+        own.narrower.applied == true && own.stored == "10.0.3.*"
+        chief.applied == true && !after
+        reasons == ["Spec addresses", "Spec addresses", "Spec addresses"]
     }
 })

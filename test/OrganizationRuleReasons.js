@@ -6,9 +6,11 @@
 // filters do not reach.
 ({
     entities: {
+        "a spec's own, with the filter set the spec makes": ["mantle.test.AudienceRecord"],
         "the same for every organization": [
             "ironstone.admin.LifecycleParticipant", "ironstone.insights.AttentionProvider", "ironstone.insights.DatasetClass",
             "ironstone.insights.FlowTarget", "ironstone.insights.MetricRegistration", "ironstone.insights.ReportCatalogEntry",
+            "ironstone.three.WorldModSetting", "ironstone.three.WorldModState", "ironstone.three.WorldSign",
             "mantle.account.financial.FinancialAccountType", "mantle.account.invoice.SettlementTerm",
             "mantle.approval.ApprovalKind", "mantle.edi.EdiProfile", "mantle.edi.EdiProfileCode",
             "mantle.edi.EdiProfileDocument", "mantle.facility.FacilityGroup", "mantle.humanres.employment.BenefitType",
@@ -22,6 +24,7 @@
             "mantle.ledger.account.GlAccountGroup", "mantle.ledger.account.GlAccountGroupMember",
             "mantle.marketing.tracking.MarketingReportWatermark", "mantle.other.tax.TaxAuthority",
             "mantle.other.tax.TaxAuthorityCategory", "mantle.other.tax.TaxGatewayConfig", "mantle.party.FormPurpose",
+            "mantle.party.HouseholdBundle", "mantle.party.HouseholdBundleApp", "mantle.party.HouseholdBundlePermission",
             "mantle.party.PartyClassification", "mantle.party.PartySettingType", "mantle.party.PartySettingTypeRole",
             "mantle.party.RoleGroupMember", "mantle.party.RoleType", "mantle.party.communication.CommunicationEventType",
             "mantle.party.contact.ContactMechPurpose", "mantle.party.contact.ContactProjection",
@@ -39,11 +42,23 @@
             "mantle.work.effort.WorkFieldRuleRole",
             "mantle.work.maintenance.MaintenanceLookupApplicability", "mantle.work.measurement.MeasurementType"
         ],
+        "it is what is usual of a count, which only an administrator reads and the count's own service is asked before it is used": [
+            "ironstone.three.WorldSourceNormal"
+        ],
+        "it says where a chat room meets in the village, and its readers are asked for: who may join that room's call": [
+            "ironstone.three.WorldRoom"
+        ],
         "no page or service of a person finds it": [
             "mantle.request.support.ServiceAssignmentCursor",
             "mantle.account.method.PaymentGatewayAccessToken", "mantle.edi.EdiControlSequence",
             "mantle.humanres.attendance.KioskDeviceNotice", "mantle.marketing.tracking.MarketingTrackingToken",
             "mantle.shipment.carrier.TestCarrierLabel"
+        ],
+        "only the service that sends a stored message again reads it, for one who may send that message; no generic tool does": [
+            "mantle.party.StoredMessageLink"
+        ],
+        "it is one person's request for work, which the service that runs it reads for them; no generic tool does": [
+            "mantle.record.BackgroundRun"
         ],
         "the row names any kind of record and only the self-approval rule reads it": [
             "mantle.approval.ApprovalContributor"
@@ -102,7 +117,7 @@
             "mantle.smithy.SmithyMergeRequest", "mantle.smithy.SmithyMilestone", "mantle.smithy.SmithyPathRedirect",
             "mantle.smithy.SmithyRedirect", "mantle.smithy.SmithyReleaseAsset", "mantle.smithy.SmithyRepository",
             "mantle.smithy.SmithyRepositoryParty", "mantle.smithy.SmithyRunApproval",
-            "pass.smithy.ReportEvidence", "pass.smithy.ReportReceipt"
+            "pass.smithy.IncidentFiling", "pass.smithy.ReportEvidence", "pass.smithy.ReportReceipt"
         ],
         "the owner is often a person and the shares decide": [
             "mantle.work.calendar.Calendar"
@@ -110,6 +125,9 @@
         "the calendar's shares decide": [
             "mantle.work.calendar.CalendarShare", "mantle.work.calendar.CalendarSubscription",
             "mantle.work.calendar.CalendarWorkEffort"
+        ],
+        "a person's own, which its service alone reads, by their party": [
+            "mantle.work.effort.WorkEffortSnooze"
         ],
         "it is read only through its link to a work effort, which its work holds, and has no key to that work": [
             "mantle.work.effort.Deliverable"
@@ -127,6 +145,9 @@
     },
     views: {
         "a filter on the view itself holds it": ["mantle.party.InternalOrganization"],
+        "an account has no organization; CustomerAccounts.js alone reads it, past the filters, to say that somebody is of one": [
+            "mantle.party.AccountStanding"
+        ],
         "one lot may be in the stock of two organizations and has no owner, and a plain read of Lot gives the same rows": [
             "mantle.product.asset.LotAndMfgParty"
         ],
@@ -167,6 +188,34 @@
     ],
     // the views that find nothing for a user under the filters; read by ClosedViews.spec.js
     closed: {
-        "OrderFinds.js alone reads it, past the filters, with its callers' own scope": ["mantle.order.OrderFindView"]
+        "OrderFinds.js alone reads it, past the filters, with its callers' own scope": ["mantle.order.OrderFindView"],
+        "RecordContent.js alone reads it, past the filters: a user's files count toward the limit in every organization": [
+            "mantle.record.RecordContentUserTotal"
+        ],
+        "EventRegistrationsCalledOff.js alone reads it, past the filters, with the organizations of its caller's marketing scope": [
+            "mantle.work.registration.EventRegistrationOfferCount"
+        ],
+        "MediaCatalog.js alone reads it, past the filters, for the items of a library whose source counts no more": [
+            "mantle.media.MediaItemFile"
+        ],
+        "MediaMap.js alone reads it, past the filters, for the photos that MediaScope.js gives its user": [
+            "mantle.media.MediaItemCell", "mantle.media.MediaItemSpot"
+        ],
+        "MediaMusic.js alone reads it, past the filters, for the songs that MediaScope.js gives its user": [
+            "mantle.media.MediaAlbumArtist", "mantle.media.MediaCreatorCount", "mantle.media.MediaTagCount",
+            "mantle.media.MediaTrackArtist"
+        ],
+        "MediaBooks.js alone reads it, past the filters, for the books that MediaScope.js gives its user": [
+            "mantle.media.MediaBookOrder"
+        ],
+        "MediaBooks.js and MediaVideos.js alone read it, past the filters, for the books or videos that MediaScope.js gives their user": [
+            "mantle.media.MediaSeriesCount"
+        ],
+        "MediaVideos.js alone reads it, past the filters, for the videos that MediaScope.js gives its user": [
+            "mantle.media.MediaVideoPlace"
+        ],
+        "MediaPeople.js alone reads it, past the filters, for what is shared of its user's own libraries": [
+            "mantle.media.MediaItemShare"
+        ]
     }
 })

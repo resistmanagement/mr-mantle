@@ -21,6 +21,7 @@ const routes = {
     adoption: "marketingAdoption",
     // P17: the events (Home's registrations card)
     events: "marketingEvents",
+    registrations: "marketingRegistrations",
     // P2
     campaigns: "marketingCampaigns",
     approvals: "marketingApprovals",
@@ -43,56 +44,8 @@ const routes = {
 }
 // ===== Marketing P9: the sends' cards, upcoming and attention rows =====
 const SEND = "mantle.marketing.campaign.CampaignSend"
-// The sends of the organizations released and waiting for their time or sending now, due within a day.
-function dueSends(context) {
-    if (!context.organizationPartyIds.length) return []
-    const until = new Date(lib.ms(ec.user.nowTimestamp) + dayMs)
-    const cf = ec.entity.conditionFactory
-    return Array.from(
-        find(SEND)
-            .condition("organizationPartyId", "in", context.organizationPartyIds)
-            .condition(
-                cf.makeCondition(
-                    [
-                        cf.makeCondition("statusId", "equals", "CsSending"),
-                        cf.makeCondition(
-                            [
-                                cf.makeCondition("statusId", "equals", "CsScheduled"),
-                                cf.makeCondition("scheduledDate", "<=", until)
-                            ],
-                            "and"
-                        )
-                    ],
-                    "or"
-                )
-            )
-            .orderBy("scheduledDate")
-            .limit(100)
-            .list()
-    )
-}
-// The released sends of the organizations with a failed or uncertain delivery: {row, failed, uncertain}, the most recent first.
-function troubledSends(context) {
-    if (!context.organizationPartyIds.length) return []
-    const found = []
-    for (const row of Array.from(
-        find(SEND)
-            .condition("organizationPartyId", "in", context.organizationPartyIds)
-            .condition("statusId", "in", ["CsSending", "CsPaused", "CsSampleSent", "CsCompletedFailures"])
-            .orderBy("-releasedDate")
-            .limit(100)
-            .list()
-    )) {
-        const count = state =>
-            find("mantle.party.MessageDelivery", {sourceEnumId: "MdsrcCampaignSend", statusId: state})
-                .condition("eventKey", "like", "CampaignSend:" + row.campaignSendId + ":%")
-                .count()
-        const failed = count("MdsFailed"),
-            uncertain = count("MdsUncertain")
-        if (failed || uncertain) found.push({row, failed, uncertain})
-    }
-    return found
-}
+// loaded when a sends card or row runs
+const sends = () => ec.resource.script("component://mr-mantle/service/mantle/marketing/MarketingSends.js")
 // ===== end of Marketing P9 =====
 // loaded when the sending readiness runs (P6)
 const sendingProfiles = () => ec.resource.script("component://mr-mantle/service/mantle/party/MessageSendingProfiles.js")
@@ -170,7 +123,8 @@ const cardSources = [
                       .condition("statusId", "MKTG_CAMP_INPROGRESS")
                       .count()
                 : 0,
-            linkPath: routes.campaigns
+            linkPath: routes.campaigns,
+            parameters: {statusId: "MKTG_CAMP_INPROGRESS"}
         })
     },
     {
@@ -184,15 +138,22 @@ const cardSources = [
         key: "dueSends",
         title: "Sends due",
         phase: "P8",
-        run: context => ({value: dueSends(context).length, linkPath: routes.sends})
+        run: context => ({
+            value: sends().dueSends(context.organizationPartyIds).count(),
+            linkPath: routes.sends,
+            parameters: {attention: "due"}
+        })
     },
     {
         key: "failedDeliveries",
         title: "Failed or uncertain deliveries",
         phase: "P9",
         run: context => ({
-            value: troubledSends(context).reduce((total, found) => total + found.failed + found.uncertain, 0),
-            linkPath: routes.sends
+            value: sends()
+                .troubledSends(context.organizationPartyIds)
+                .reduce((total, found) => total + found.failed + found.uncertain, 0),
+            linkPath: routes.sends,
+            parameters: {attention: "troubled"}
         })
     },
     // P17: the places taken (held, pending the organizer, confirmed) against the seats of the published offers still to come
@@ -275,7 +236,8 @@ function home(p) {
         cardKey: source.key,
         title: source.title,
         value: found?.value ?? null,
-        linkPath: found?.linkPath || null
+        linkPath: found?.linkPath || null,
+        parameters: found?.parameters || null
     }))
     return {cards: answered, failedSources}
 }
@@ -365,7 +327,7 @@ const upcomingSources = [
                 .list()
             return {
                 rows: Array.from(found).map(row => ({
-                    kind: "Send",
+                    kind: "Campaign send",
                     title: row.sendName || row.campaignSendId,
                     date: row.scheduledDate,
                     state: one("moqui.basic.StatusItem", {statusId: row.statusId})?.description || row.statusId,
@@ -403,7 +365,7 @@ function upcoming(p) {
     return {rows, sources: answered.map(({rows, ...source}) => source), failedSources}
 }
 // Attention: the records awaiting adoption (P1, an administrator's: MARKETING_CONFIGURE), approvals awaiting a decision P2,
-// failed and uncertain deliveries P9.
+// failed and uncertain deliveries P9, the open registrations of cancelled events.
 const attentionSources = [
     {
         key: "adoption",
@@ -462,7 +424,8 @@ const attentionSources = [
         phase: "P9",
         admits: context => context.userScope.capabilities.dispatch,
         run: context => ({
-            rows: troubledSends(context)
+            rows: sends()
+                .troubledSends(context.organizationPartyIds)
                 .slice(0, 50)
                 .map(({row, failed, uncertain}) => ({
                     recordKind: "send",
@@ -477,6 +440,32 @@ const attentionSources = [
                         : "",
                     action: uncertain ? "Reconcile" : "Retry",
                     route: routes.delivery
+                }))
+        })
+    },
+    // a cancelled event, or a cancelled date of a recurring one, whose registrations are still open, for its events managers: a count
+    // for each, never an attendee
+    {
+        key: "calledOff",
+        title: "Registrations of cancelled events",
+        admits: context => context.userScope.capabilities.eventManage,
+        run: context => ({
+            rows: ec.resource
+                .script("component://mr-mantle/service/mantle/work/EventRegistrationsCalledOff.js")
+                .waiting(context.organizationPartyIds)
+                .slice(0, 50)
+                .map(found => ({
+                    recordKind: "event",
+                    recordId: found.workEffortId,
+                    recordParameter: "workEffortId",
+                    record: "Event " + found.title + " · " + lib.dateText(found.occurrenceStart),
+                    reason:
+                        found.kindText +
+                        ": " +
+                        found.openCount +
+                        (found.openCount === 1 ? " registration is still open" : " registrations are still open"),
+                    action: found.kind === "ended" ? "Review" : "Cancel its registrations",
+                    route: routes.registrations
                 }))
         })
     }

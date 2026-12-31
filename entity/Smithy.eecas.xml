@@ -6,22 +6,42 @@
     The service returns at once for any other post. -->
 <eecas xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://moqui.org/xsd/mr-entity-eca.xsd">
     <eeca id="SmithyMergeRequestPostVisibility" entity="mantle.forum.ForumPostState" on-update="true" get-original-value="true" run-on-error="false">
-        <condition><expression>originalValue != null &amp;&amp; statusId != null &amp;&amp; statusId != originalValue.statusId</expression></condition>
+        <condition><expression>originalValue != null &amp;&amp; statusId != null &amp;&amp; statusId !== originalValue.statusId</expression></condition>
         <actions><service-call name="mantle.smithy.SmithyReviewServices.sync#MergeRequestHidden"
                 in-map="{communicationEventId:communicationEventId}" disable-authz="true"/></actions>
+    </eeca>
+    <!-- The task of a confidential issue is in its repository's project for them (§8.3), as what the filters of work hide goes by that
+        project: refused are the task's move to another project or out of any, on its own or under another task, an issue marked
+        with its task elsewhere, and another project of the repository, whatever writes them, also with an error
+        pending (ConfidentialTask.js). -->
+    <!-- The conditions say only which operation it is and which field was given: a rule's originalValue and its entire
+        entity are read as the writer may see them, so a row that is hidden from them is not there.
+        ConfidentialTask.js reads what it goes by itself. -->
+    <eeca id="SmithyConfidentialTask" entity="mantle.work.effort.WorkEffort" on-create="true" on-update="true" run-before="true" run-on-error="true">
+        <condition><expression>eecaOperation === 'create' || entityValue.isFieldGiven('rootWorkEffortId')</expression></condition>
+        <actions><script>ec.resource.script('component://mr-mantle/service/mantle/smithy/ConfidentialTask.js').task(
+            workEffortId, rootWorkEffortId, eecaOperation === 'create')</script></actions>
+    </eeca>
+    <eeca id="SmithyConfidentialIssue" entity="mantle.smithy.SmithyIssue" on-create="true" on-update="true" run-before="true" run-on-error="true">
+        <condition><expression>eecaOperation === 'create' || entityValue.isFieldGiven('confidential') || entityValue.isFieldGiven('workEffortId')</expression></condition>
+        <actions><script>ec.resource.script('component://mr-mantle/service/mantle/smithy/ConfidentialTask.js').issueWritten(entityValue)</script></actions>
+    </eeca>
+    <eeca id="SmithyConfidentialProject" entity="mantle.smithy.SmithyRepository" on-update="true" run-before="true" run-on-error="true">
+        <condition><expression>entityValue.isFieldGiven('confidentialWorkEffortId')</expression></condition>
+        <actions><script>ec.resource.script('component://mr-mantle/service/mantle/smithy/ConfidentialTask.js').repository(repositoryId, confidentialWorkEffortId)</script></actions>
     </eeca>
     <!-- DG8 (F6): the framework tells only the account that stored a push mirror of its failure (topic GitMirrorFailure,
         no record); a repository Smithy keeps tells its other Maintainers and Owners too (handle#MirrorFailure's notice has the repository as its record, so this rule leaves it alone) -->
     <eeca id="SmithyMirrorFailure" entity="moqui.security.user.NotificationMessage" on-create="true" run-on-error="false">
-        <condition><expression>topic == 'GitMirrorFailure' &amp;&amp; !recordEntityName</expression></condition>
+        <condition><expression>topic === 'GitMirrorFailure' &amp;&amp; !recordEntityName</expression></condition>
         <actions><service-call name="mantle.smithy.SmithyImportServices.handle#MirrorFailure"
                 in-map="{subTopic:subTopic, messageJson:messageJson}" disable-authz="true"/></actions>
     </eeca>
-    <!-- DG10: the engine tells a deployment's requester, and its environment's approver group when it names one, that it
-        waits for approval (topic GitDeployment, no record); with no approver group the repository's Maintainers and
-        Owners are told too (handle#DeploymentNotice's notice has the repository as its record, so this rule leaves it) -->
+    <!-- DG10: the engine tells a deployment's requester, and those of its environment's approver group who decide it when it
+        names one, that it waits for approval (topic GitDeployment, no record); with no approver group the repository's
+        Maintainers and Owners who decide it are told too (handle#DeploymentNotice's notice has the repository as its record, so this rule leaves it) -->
     <eeca id="SmithyDeploymentNotice" entity="moqui.security.user.NotificationMessage" on-create="true" run-on-error="false">
-        <condition><expression>topic == 'GitDeployment' &amp;&amp; !recordEntityName</expression></condition>
+        <condition><expression>topic === 'GitDeployment' &amp;&amp; !recordEntityName</expression></condition>
         <actions><service-call name="mantle.smithy.SmithyPipelineServices.handle#DeploymentNotice"
                 in-map="{subTopic:subTopic, messageJson:messageJson}" disable-authz="true"/></actions>
     </eeca>
@@ -29,7 +49,7 @@
         proven id when its membership becomes active (handle#MembershipActive; claim#GithubAccount checks the proof) -->
     <eeca id="SmithyClaimOnMembership" entity="mantle.public.PublicSiteParty" on-create="true" on-update="true"
             get-original-value="true" run-on-error="false">
-        <condition><expression>statusId == 'PspActive' &amp;&amp; (originalValue == null || originalValue.statusId != 'PspActive')</expression></condition>
+        <condition><expression>statusId === 'PspActive' &amp;&amp; (originalValue == null || originalValue.statusId !== 'PspActive')</expression></condition>
         <actions><service-call name="mantle.smithy.SmithyImportServices.handle#MembershipActive" in-map="{partyId:partyId}"
                 disable-authz="true"/></actions>
     </eeca>

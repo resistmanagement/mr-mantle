@@ -261,6 +261,71 @@ feature(
     }
 )
 
+feature("no invitation, account of staff or display gives a group for people from outside, nor does one accepted after the group became such; who invites somebody from outside is told", {
+    when() {
+        const S_ = "moqui.security.",
+            outside = "SINV_OUTSIDE",
+            turned = "SINV_TURNED",
+            grant = userGroupId =>
+                call("create#" + S_ + "UserGroupPermission", {userGroupId, userPermissionId: "EXTERNAL_USER", fromDate: effectiveTime - dayMillis})
+        for (const userGroupId of [outside, turned]) {
+            call("create#" + S_ + "UserGroup", {userGroupId, description: "Spec " + userGroupId})
+            call("create#" + S_ + "CapabilityBundle", {userGroupId, appName: "Spec", description: "Spec " + userGroupId})
+        }
+        grant(outside)
+        const named = {firstName: "Ola", lastName: "Outside", bundleGroupIdList: ["SINV_BUNDLE", outside]},
+            refused = [
+                ["invite#User", {...named, emailAddress: email("outside")}],
+                ["create#StaffAccount", {...named, emailAddress: email("outside"), username: "sinv.outside." + run}],
+                ["create#DisplayAccount", {displayName: "Outside", bundleGroupIdList: [outside]}]
+            ].map(([name, params]) => result(S + name, {...params, organizationPartyId: orgId}).reasonCode)
+        invite("turned", {firstName: "Tove", lastName: "Turned", bundleGroupIdList: [turned]}, "john.doe")
+        grant(turned)
+        const accepted = as(null, () =>
+            result(S + "accept#Invitation", {
+                token: tokens.turned,
+                username: "sinv.turned." + run,
+                newPassword: "Harbour-quartz-49!",
+                newPasswordVerify: "Harbour-quartz-49!"
+            })
+        )
+        // the site's identity is a visitor, and is hired
+        const visit = call("create#" + S_ + "UserGroupMember", {userGroupId: outside, userId: users.Site, fromDate: effectiveTime - dayMillis})
+        ec.message.clearAll()
+        login("john.doe")
+        ec.artifactExecution.disableAuthz()
+        const sent = result(S + "invite#User", {
+                emailAddress: "sinv.site." + run + "@example.com",
+                partyId: parties.Site,
+                organizationPartyId: orgId,
+                bundleGroupIdList: ["SINV_BUNDLE"]
+            }),
+            told = String(ec.message.messagesString || "")
+        // by the address alone, with nobody named: the account that has it
+        ec.message.clearAll()
+        const byAddress = result(S + "invite#User", {
+                emailAddress: "sinv.site." + run + "@example.com",
+                organizationPartyId: otherOrgId,
+                bundleGroupIdList: ["SINV_BUNDLE"]
+            }),
+            toldByAddress = String(ec.message.messagesString || "")
+        // as it was, for the features after this one
+        call("delete#" + S_ + "UserGroupMember", {userGroupMemberId: visit.userGroupMemberId})
+        for (const entity of ["UserInvitationGroup", "UserInvitation"])
+            for (const {invitationId} of [sent, byAddress]) ec.entity.find("mantle.party." + entity).condition({userInvitationId: invitationId}).deleteAll()
+        return {refused, accepted, sent, told, byAddress, toldByAddress, made: rows(S_ + "UserAccount", {emailAddress: email("outside")}).length + rows(S_ + "UserAccount", {emailAddress: email("turned")}).length}
+    },
+    then({refused, accepted, sent, told, byAddress, toldByAddress, made}) {
+        assert.deepEqual(refused, ["OUTSIDE_GROUP", "OUTSIDE_GROUP", "OUTSIDE_GROUP"])
+        accepted.applied == false && accepted.reasonCode == "GRANT_CHANGED"
+        made == 0
+        sent.applied == true
+        told.includes("is in SINV_OUTSIDE, for people from outside, and stays an outside one")
+        byAddress.applied == true
+        toldByAddress.includes("is in SINV_OUTSIDE, for people from outside")
+    }
+})
+
 feature("acceptance makes exactly one account, in the invitation's organization with its bundles, and the token is single use", {
     when() {
         return as(null, () => {
@@ -474,9 +539,32 @@ feature("an invitation open for an account's address is revoked when an administ
     }
 })
 
+feature("an invitation open for an account's address is revoked when the account is closed, by who closed it, and stays so when it opens", {
+    when() {
+        const userId = "SINV_CLOSED_" + run
+        call("create#moqui.security.UserAccount", {userId, username: "sinv.closed." + run, emailAddress: email("closed")})
+        invite("closed", {bundleGroupIdList: ["SINV_BUNDLE"]})
+        const before = invitation(invitations.closed).statusId
+        call("update#moqui.security.UserAccount", {userId, disabled: "Y"})
+        const after = invitation(invitations.closed)
+        // sent while it is closed, for the account as it opens again
+        invite("closed", {bundleGroupIdList: ["SINV_BUNDLE"]})
+        call("update#moqui.security.UserAccount", {userId, disabled: "N"})
+        return {before, after, closer: ec.user.userId, newer: invitation(invitations.closed)}
+    },
+    then({before, after, closer, newer}) {
+        before == "UinvPending"
+        after.statusId == "UinvRevoked"
+        after.revokedByUserId == closer
+        newer.statusId == "UinvPending"
+    }
+})
+
 feature("a bundle whose group requires a factor leaves the acceptance at the factor step, a wrong code refused", {
     when() {
-        invite("factor", {firstName: "Fay", lastName: "Factor", bundleGroupIdList: ["SINV_FACTOR"]})
+        const {partyId} = call("mantle.party.PartyServices.create#Person", {firstName: "Fay", lastName: "Factor"})
+        call("update#mantle.party.Party", {partyId, ownerPartyId: orgId})
+        invite("factor", {partyId, bundleGroupIdList: ["SINV_FACTOR"]})
         const steps = as(null, () => {
             const before = result(S + "get#InvitationSummary", {token: tokens.factor})
             const accepted = result(S + "accept#Invitation", {
@@ -499,6 +587,8 @@ feature("a bundle whose group requires a factor leaves the acceptance at the fac
     then({before, accepted, elsewhere, refusedElsewhere, step, wrong}) {
         before.factorRequired == true
         accepted.applied == true && accepted.step == "factor"
+        // a person known before who leaves the display name empty has their own
+        rows("moqui.security.UserAccount", {userId: accepted.userId})[0].userFullName == "Fay Factor"
         elsewhere.step != "factor" && elsewhere.factor == null
         refusedElsewhere.reasonCode == "INVITATION_SPENT"
         step.step == "factor" && step.factor.qrUri.startsWith("otpauth://totp/")

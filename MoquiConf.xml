@@ -53,6 +53,19 @@
         A whole number, 0 for no limit. -->
     <!-- work-commit-text-chars: how many characters are read of the text of a commit, a tag or a merge request for the work items
         that it names (work/WorkCommits.js). A whole number, 0 for no limit. -->
+    <!-- term-end-notice-days: how many days before a fixed-term employment ends its employer's HR editors and identity operators
+        are told that the person's account closes then (party/Lifecycle.js scheduleTermEnds). A whole number, at least 1. -->
+    <!-- leaver-resources-service: the app's service that asks its owners of drives, calendars, schedules and the like what a person
+        who leaves owns (mantle.party.IdentityServices define#LeaverResources), for the steps of their separation. Empty, as it
+        ships, a separation lists nothing; mr-boss sets its own. -->
+    <!-- record-files-per-user, record-bytes-per-user: the most files, and bytes in all, one user may have on records at once (the
+        files they put on a task, an order, a request and the others, a customer's on their own requests too; a removed file is
+        not counted, nor what the server makes, such as an issued invoice). forum-files-per-member, forum-bytes-per-member: the
+        same for the files a member put in posts, waiting ones too, over all the sites. A file past either is refused. Whole
+        numbers, 0 for no limit, as each ships. -->
+    <!-- request-form-min-seconds: the least time, in seconds, between a project's public request form (/r/<token>) being shown and
+        being sent (request/RequestFormTime.js; ASVS 2.4.2). A request that comes sooner makes nothing and its sender is asked to wait
+        and send it again. A whole number, 0 for none, at most 60. The forms of a PASS site have pass@form-min-seconds. -->
     <!-- rate-provider: the exchange rate provider the daily fetch job asks (fetch_ExchangeRates, run#RateFetch; Big-Reviews1
         C1-11), the service of an ExchangeRateProvider enumeration (mantle.ledger.CurrencyServices.get#EcbRates, the European
         Central Bank's reference rates). Empty, the job asks nothing; the job is also seeded paused. It proposes the day's
@@ -60,6 +73,14 @@
         European Central Bank's file is fetched with internal addresses refused, which the HTTP client does only directly,
         never through a proxy named in HTTPS_PROXY: a server that reaches the internet only through a proxy gets no rates
         from the job, and a finance user uploads the bank's file on the Currencies screen instead (refresh#Rates' sourceText). -->
+    <!-- household-account-groups: the user groups, comma separated, that open an application for households and nothing else
+        (IronStone HOME's). A household makes a sign-in code for a child only while the child's account is in no other group
+        (party/HouseholdSignIn.js), so name none that gives access to a business. Empty, as it ships: an account in any group but a
+        household's own is refused one. The application with households sets it in its MoquiConf.xml, and turns the codes on there
+        (user-facade/password@sign-in-codes, false as the framework ships it). -->
+    <!-- household-staff-groups: the user groups, comma separated, whose members work on this server or run it, also with no relationship to
+        a business (party/HouseholdComms.js): who lives in a household here and is in none of them, nor works for a business, is here only at
+        home. ADMIN as it ships. The application with households names the group of its business applications beside it. -->
     <mantle smithy-github-api="https://api.github.com" smithy-agreement-max-commits="" calendar-email-from=""
             content-root="dbresource://mantle/content" content-large-root="dbresource://mantle/content"
             shop-payment-calls="120" shop-payment-forms="10" shop-renewal-resumes="2"
@@ -69,7 +90,16 @@
             forum-drafts-per-member="50" forum-draft-days="90" forum-report-exports-per-day="20"
             forum-owner-invitations-per-day="2000" forum-archive-reads-per-day="20" forum-sender-sites="" allow-test-gateways="false"
             calendar-feed-max-bytes="2097152" rate-provider="" payment-approval-days="7"
-            payment-not-done-days="30" work-commit-text-chars="20000"/>
+            payment-not-done-days="30" work-commit-text-chars="20000" term-end-notice-days="14" leaver-resources-service=""
+            record-files-per-user="0" record-bytes-per-user="0" forum-files-per-member="0" forum-bytes-per-member="0"
+            request-form-min-seconds="0" household-account-groups="" household-staff-groups="ADMIN">
+        <!-- The scans of media libraries and the work on their files (service/mantle/media/MediaScan.js, MediaDetails.js, MediaUpkeep.js).
+            scan-every-minutes: how often a folder of the server is looked through, until who manages the library says otherwise.
+            scans-at-once: on one server. scan-seconds: after which a scan leaves the rest to the next minute.
+            work-seconds: how long the job that reads details and makes pictures goes on in one run.
+            hash-seconds: how long the nightly job reads files that may be the same as another. -->
+        <media-library scan-every-minutes="60" scans-at-once="2" scan-seconds="900" work-seconds="600" hash-seconds="7200"/>
+    </mantle>
     <!-- the framework's CalDAV and CardDAV servers serve Mantle's calendars, tasks and contact books (mr-moqui docs/interfaces/Sync.md) -->
     <dav-server calendar-services="mantle.work.CalendarDavServices" contact-services="mantle.party.ContactDavServices"/>
     <!-- an internal organization's own Constitution for agent runs and readers (service/mantle/party/ConstitutionServices.xml) -->
@@ -81,8 +111,9 @@
     </llm-facade>
     <!-- Smithy's quota for Git LFS (mr-pass plan/design-smithy.md §11 Quotas): asked before an upload is accepted; it
         returns at once for a repository with no SmithyRepository row -->
-    <!-- Smithy over the git host (design-smithy §9.1, §9.3, N-HOOKS): the status contexts agreement/, ci/ and deploy/ are
-        the system's (the agreement check and the engine, its runs and deployments, write them with authorization disabled, a user never); a merge
+    <!-- Smithy over the git host (design-smithy §9.1, §9.3, N-HOOKS): the status contexts agreement/, ci/, deploy/,
+        surface/ and journey/ are the system's (the agreement check, the surface check and the engine, its runs and
+        deployments, write them with authorization disabled, a user never); a merge
         request pushed for review, proposed on a page or opened from a fork starts hidden until Smithy's handler of its
         opened event has passed its text through the post gate (SmithyReviewServices.handle#MergeRequestEvent); and the
         answer to a push names the merge request's page under a root Smithy mount (a path: the host is the server's
@@ -99,7 +130,7 @@
             offer-service="mantle.smithy.SmithyGitServices.add#HostingOffer"
             agreement-check-service="mantle.smithy.SmithyGitServices.check#AuthorSigned"
             review-thread-service="mantle.work.GitServices.handle#GitReviewThread"
-            reserved-status-contexts="agreement/,ci/,deploy/" review-start-hidden="true"
+            reserved-status-contexts="agreement/,ci/,deploy/,surface/,journey/" review-start-hidden="true"
             merge-request-url="/{repositoryPath}/-/merge-requests/{mergeRequestNum}"/>
     <!-- Smithy decides whether a pipeline run may start, waits or is refused, its trust, owner and pool (design-smithy §10,
         DG5), and names the run's page for its statuses -->
@@ -142,6 +173,8 @@
         <servlet name="PassApi" location="component://mr-mantle/script/PassApi.js" max-upload="11m">
             <url-pattern>/rest/s1/pass/v1/sites/*</url-pattern>
         </servlet>
+        <!-- the folders of media libraries on this server's disk are looked through again (docs/Media.md, A scan) -->
+        <after-startup><actions><service-call name="mantle.media.MediaWorkServices.ask#DiskScans"/></actions></after-startup>
     </webapp></webapp-list>
     <!-- Commerce P14: a served feed's check by build, generation and the latest publication change in effect (StoreFeeds.js
         servable); bounded, as each generation change leaves the earlier keys behind -->
@@ -150,6 +183,9 @@
         <!-- a shop's sitemap entries by site, generation and release (ShopCatalog.js getSitemap), for a minute; about 500 KB
             for the most products it lists -->
         <cache name="mantle.product.shopSitemap" type="local" max-elements="50" expire-time-live="60"/>
+        <!-- the words of a published help article by its page, path and published version (request/Knowledge.js articleWords), some KB
+            each; bounded, as each new version leaves the earlier key behind -->
+        <cache name="mantle.request.articleWords" type="local" max-elements="10000" expire-time-idle="604800"/>
         <!-- what a git event's rule has run after its commit (work/WorkCommits.js runAfterEvent) -->
         <cache name="mantle.work.eventPasses" type="local" max-elements="10000" expire-time-live="600"/>
         <!-- Smithy DG7 (SmithySite.js): a docs or landing page rendered, by its blob id, and the component.xml of a commit,

@@ -111,9 +111,14 @@ const minuteMs = 60 * 1000
 // follow-up 5: the facility types a Sales order part ships from
 const shippingFacilityTypes = ["FcTpWarehouse", "FcTpRetailStore", "FcTpPlant"]
 
-const {blank, textOrNull: text, yes: flag, enumText} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {
+    blank,
+    textOrNull: text,
+    yes: flag,
+    enumText,
+    nowMillis: nowMs
+} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const L = value => ec.l10n.localize(value)
-const nowMs = () => ms(ec.user.nowTimestamp)
 const partyName = partyId => (partyId ? lib.partyNames([partyId])[partyId] || partyId : "")
 const userName = userId => {
     if (!userId) return ""
@@ -357,10 +362,11 @@ function facilityOptions(organizationPartyId, term, limit = 30) {
         .limit(limit)
     const searched = text(term)
     if (searched) {
-        const like = "%" + searched.replace(/[\\%_]/g, character => "\\" + character) + "%"
         query = query.condition(
             factory.makeCondition(
-                ["facilityId", "facilityName", "pseudoId"].map(field => factory.makeCondition(field, "like", like).ignoreCase()),
+                ["facilityId", "facilityName", "pseudoId"].map(field =>
+                    factory.makeCondition(field, "contains", searched).ignoreCase()
+                ),
                 "or"
             )
         )
@@ -971,14 +977,13 @@ function withStates(requirements, approval) {
         })
     })
 }
+const ownersOf = quote =>
+    rows(PART_PARTY, {orderId: quote.order.orderId, roleTypeId: salesAccess.quoteRoles.owner}).map(row => row.partyId)
 // The parties and users who may not approve a quote's requirement unless its rule allows it: its owner, who asked for its approval at
 // the revision, who priced the lines it names, and who entered or changed them (for an amount rule, any line) since the last
 // approval (lineEditors, SEC-BAP-113).
 function authorsOf(quote, requirement) {
-    const owner = rows(PART_PARTY, {orderId: quote.order.orderId, roleTypeId: salesAccess.quoteRoles.owner}).map(
-        row => row.partyId
-    )
-    return {partyIds: owner, userIds: [requirement.requestedByUserId].concat(requirement.authorUserIds).filter(Boolean)}
+    return {partyIds: ownersOf(quote), userIds: [requirement.requestedByUserId].concat(requirement.authorUserIds).filter(Boolean)}
 }
 const isMember = (userGroupId, userId) =>
     rows("moqui.security.UserGroupMember", {userGroupId, userId}).some(row => lib.active(row))
@@ -1042,15 +1047,35 @@ function preview(p) {
     const quote = quoteFor(userScope, p.orderId)
     return {approval: approvalOf(userScope, quote)}
 }
-// Whether a free or zero-price line a rep enters on a quote is covered by an approval it will need (the user's call of Nov 13): with
-// no quote rule in effect the manual-price rule covers it; otherwise a rule of the organization must meet it (a free-line rule, a
-// discount rule its calculated price makes it meet, or a floor rule). Used by store#QuoteLine in place of P7's SALES_APPROVE check.
+// Whether a free or zero-price line a rep enters on a quote or an order is covered by an approval it will need (the user's call of
+// Nov 13): a rule of its kind of the organization must meet it (a free-line rule, a discount rule its calculated price makes it meet,
+// or a floor rule). With no quote rule in effect the manual-price rule covers a quote's (or a template's); an order has no such rule,
+// and its rules ask nobody while its seller's approval setting is off.
 function freeLineCovered(quote, candidate) {
-    const rules = rulesOf(quote.organizationPartyId, purposes.quote)
-    if (!rules.length) return true
+    const {unplacedQuote} = ec.resource.script("component://mr-mantle/service/mantle/order/SalesQuoteGuard.js")
+    const ofQuote = unplacedQuote(quote.order) || quote.order.orderPurposeEnumId === salesAccess.templatePurpose
+    const rules = rulesOf(quote.organizationPartyId, ofQuote ? purposes.quote : purposes.order)
+    if (!rules.length) return ofQuote
+    if (!ofQuote && !orderGateOn(quote.organizationPartyId)) return false
     const context = {organizationPartyId: quote.organizationPartyId, currencyUomId: quote.order.currencyUomId}
     const item = Object.assign({orderItemSeqId: "", priceSource: "free", unitAmount: toDecimal(0)}, candidate)
     return rules.some(rule => rule.ruleTypeEnumId !== "SarAmount" && !!lineFinding(rule, item, context))
+}
+// P9: a free line an approval it will need covers is the user's to enter; elsewhere a sales approver's. One rule for store#QuoteLine,
+// store#SalesOrderLine and the older order services (OrderNotes.js personPrice), and for a line nobody priced (unpriced) at the
+// order's placing and approval (OrderNotes.js requirePricedLines).
+function requireFreeLine(quote, candidate) {
+    if (salesAccess.scope().capabilities.approve || freeLineCovered(quote, candidate)) return
+    if (candidate.unpriced)
+        denied(
+            "FREE_LINE_DENIED",
+            "Line " +
+                candidate.orderItemSeqId +
+                " (" +
+                candidate.productId +
+                ") has no price; enter its price, or a sales approver (SALES_APPROVE) places or approves the order with it free"
+        )
+    denied("FREE_LINE_DENIED", "No approval rule covers a free line here; it needs a sales approver (SALES_APPROVE)")
 }
 // get#Quote's approval summary of a quote the caller sees.
 function summary(userScope, quote) {
@@ -1213,7 +1238,34 @@ function decide(p) {
         approved: after.every(row => row.state === "approved")
     }
     if (operation) lib.complete(operation, ORDER, quote.order.orderId, result)
+    if (decision === "refuse" || result.approved) notifyDecision(quote, one(APPROVAL, {approvalId: approval.approvalId}), decision, reason)
     return Object.assign(result, {alreadyApplied: false})
+}
+// The decision on the desk of who asked for it and of the quote's owner (SalesQuoteDecision), but not of who decided: a refusal, or
+// the approval that leaves nothing open. It names the quote, the customer and the reason, never an amount.
+function notifyDecision(quote, approval, decision, reason) {
+    try {
+        const accounts = ownersOf(quote).flatMap(partyId => rows("moqui.security.UserAccount", {partyId}))
+        if (approval?.requestedByUserId) accounts.push(...rows("moqui.security.UserAccount", {userId: approval.requestedByUserId}))
+        const told = accounts.filter(row => row.disabled !== "Y" && row.userId !== ec.user.userId)
+        const userIds = [...new Set(told.map(row => row.userId))]
+        if (!userIds.length) return
+        ec.makeNotificationMessage()
+            .topic("SalesQuoteDecision")
+            .message({
+                orderId: quote.order.orderId,
+                quoteName: quote.order.orderName || "",
+                customerName: partyName(quote.part.customerPartyId),
+                decision: L(decision === "refuse" ? "refused" : "approved"),
+                decidedByName: userName(ec.user.userId),
+                reasonSuffix: reason ? ": " + reason : ""
+            })
+            .record(ORDER, quote.order.orderId)
+            .userIds(userIds)
+            .send()
+    } catch (error) {
+        ec.logger.error("The decision on quote " + quote.order.orderId + " was not sent to who asked for it: " + error.message)
+    }
 }
 // A list of rule keys or step ids (a List parameter or a message's array), or null.
 function keysOf(value) {
@@ -1760,6 +1812,7 @@ const operations = {
     defaultFacilityOf,
     applyDefaultFacility,
     freeLineCovered,
+    requireFreeLine,
     summary,
     // P10: propose#Quote's approval guard and the quote's product lines (SalesQuoteIssues.js)
     requireApproved,

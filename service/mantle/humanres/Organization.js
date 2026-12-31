@@ -44,8 +44,7 @@ const maxDepth = 50
 const pageCap = 2000
 
 const ms = lib.ms
-const nowMs = () => ms(ec.user.nowTimestamp)
-const {text} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {text, nowMillis: nowMs} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const unique = people.unique
 const openAt = lib.active
 const stateOf = (row, at) =>
@@ -661,7 +660,11 @@ function reportingTree(p) {
     // the current employments by the employers, each person once per employer
     const byKey = new Map()
     for (const row of Array.from(people.current(people.employmentFind().condition("toPartyId", "in", employerIds), at).list()))
-        byKey.set(nodeId(row.toPartyId, row.fromPartyId), {partyId: row.fromPartyId, organizationPartyId: row.toPartyId})
+        byKey.set(nodeId(row.toPartyId, row.fromPartyId), {
+            partyId: row.fromPartyId,
+            organizationPartyId: row.toPartyId,
+            thruDate: row.thruDate
+        })
     const employments = Array.from(byKey.values())
     const partyIds = unique(employments.map(row => row.partyId))
     // the line of each employment at its employer (the newest when a person has two there)
@@ -685,20 +688,12 @@ function reportingTree(p) {
         chosen = employments.filter(row => row.partyId === text(p.partyId))
         if (!chosen.length) denied("RECORD_UNAVAILABLE", "Person " + text(p.partyId) + " is not available")
     } else if (text(p.term)) {
-        const factory = ec.entity.conditionFactory
         const matched = partyIds.length
             ? new Set(
                   Array.from(
                       find("mantle.party.Person")
                           .condition("partyId", "in", partyIds)
-                          .condition(
-                              factory.makeCondition(
-                                  ["partyId", "firstName", "lastName", "nickname"].map(field =>
-                                      factory.makeCondition(field, "contains", text(p.term)).ignoreCase()
-                                  ),
-                                  "or"
-                              )
-                          )
+                          .condition(lib.nameCondition(["partyId", "firstName", "lastName", "nickname"], text(p.term)))
                           .selectField("partyId")
                           .list()
                   ).map(row => row.partyId)
@@ -735,7 +730,7 @@ function reportingTree(p) {
             employmentIds[nodeId(row.toPartyId, row.fromPartyId)] =
                 employmentIds[nodeId(row.toPartyId, row.fromPartyId)] || row.partyRelationshipId
     const titles = employees.titlesOf(Object.values(employmentIds))
-    const contacts = employees.contactsOf(unique(shown.map(row => row.partyId)), employees.workPurposes)
+    const contacts = employees.workContactsOf(shown)
     const managerIds = unique(
         shown.map(row => lineOf[nodeId(row.organizationPartyId, row.partyId)]?.managerPartyId).filter(Boolean)
     )
@@ -769,6 +764,7 @@ function reportingTree(p) {
             const assignment = assignments[key]
             out.lineRevision = assignment ? assignmentRevision(assignment.partyRelationshipId) : revisionOf(line)
             out.lineSinceText = line ? dateText(line.fromDate) : ""
+            out.canChangeManager = !people.ownManager(row.partyId)
         }
         return out
     })
@@ -782,7 +778,7 @@ function reportingTree(p) {
 // A dated reporting change (design §4 ChangeManager): the person's line at the employer ends on the date and, with a manager, a
 // new one starts (PrtManager from the manager to the person, F50); without one, the person has no manager there from the date.
 // Refused: a caller without PEOPLE_HR_VIEW and PEOPLE_HR_EDIT (PERMISSION_DENIED); a person the employers the caller reads do
-// not employ (RECORD_UNAVAILABLE), or not on the date (NOT_EMPLOYED); a person employed by two of them with no employer named
+// not employ (RECORD_UNAVAILABLE), or not on the date (NOT_EMPLOYED); the caller's own line (SELF_APPROVAL); a person employed by two of them with no employer named
 // (ORGANIZATION_REQUIRED); the person as their own manager (SELF_REPORTING); a manager the employer does not employ on the date
 // (MANAGER_NOT_EMPLOYED); a manager who reports to the person, directly or not, at that employer (REPORTING_CYCLE); the manager
 // they have (MANAGER_UNCHANGED); a line starting later (MANAGER_SCHEDULED); a line ended or started that is also a line at an
@@ -817,6 +813,7 @@ function changeManager(p) {
     }
     people.requireOrganization(userScope, organizationPartyId)
     if (!employedBy.includes(organizationPartyId)) denied("RECORD_UNAVAILABLE", "Person " + partyId + " is not available")
+    people.refuseOwnManager(partyId)
     const names = people.personNames([partyId])
     const employerName = people.organizationNames([organizationPartyId])[organizationPartyId]
     if (!employedOn(partyId, organizationPartyId, fromMs))

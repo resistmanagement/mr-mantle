@@ -338,6 +338,20 @@ feature("a tax ID has its authority's format, of the organization and of a custo
             pattern: refused({taxIdFormatPattern: "(\\d{8}"}),
             stored: tax("store#Authority", {...authority, partyTaxId: "12345678-STC"}).taxAuthorityId
         }
+        // a number that could not be decrypted holds up only the new row that needs it
+        const lost = tax("store#Authority", {...authority, description: "Spec unread tax", partyTaxId: "12345678-STC"})
+        login("john.doe")
+        const keys = ec.resource.script("component://mr-mantle/test/LostKeys.js")
+        const by = ["TAX_AUTHORITY_PARTY", "PARTY_TAX_ID", "TAX_AUTHORITY_PARTY_ID", lost.taxAuthorityPartyId]
+        const lostNumber = keys.lose(...by)
+        login(f.users.financeadmin)
+        const same = {...authority, taxAuthorityId: lost.taxAuthorityId, description: "Spec unread tax", glAccountId: "224000000"}
+        own.unreadSame = [refused({...same, partyTaxId: "•••• not readable"}), refused(same)]
+        own.unreadNexus = refused({...same, isNexus: "Y"})
+        login("john.doe")
+        own.unreadKept = keys.stored(...by) === lostNumber
+        login(f.users.financeadmin)
+        own.unreadAgain = refused({...same, isNexus: "Y", partyTaxId: "87654321-STC"})
         login(f.users.tax)
         const service = "mantle.account.CustomerFinanceServices.store#CustomerTaxRegistration"
         const registration = (taxAuthorityId, partyTaxId) =>
@@ -355,6 +369,8 @@ feature("a tax ID has its authority's format, of the organization and of a custo
         own.longer.includes("TAX_ID_FORMAT") && own.longer.includes("Spec patterned tax") && !own.longer.includes("12345678-STC")
         own.pattern.includes("TAX_ID_PATTERN_INVALID")
         !!own.stored
+        own.unreadSame == ["", ""] && own.unreadKept && own.unreadAgain == ""
+        own.unreadNexus.includes("TAX_ID_UNREADABLE")
         other.includes("TAX_ID_FORMAT") && !other.includes("3456789")
         same == ""
         unread == ""
@@ -466,6 +482,9 @@ function paidVendor(id, registered, amount, ssn) {
             countryGeoId: "USA"
         })
     }
+    return paidBill(id, amount)
+}
+function paidBill(id, amount) {
     const invoiceId = helper().call("mantle.account.InvoiceServices.create#Invoice", {
         fromPartyId: id,
         toPartyId: f.org,
@@ -505,9 +524,14 @@ feature("1099 data is generated per registered vendor from the year's payments, 
         const again = tax("run#Vendor1099Statements", {organizationPartyId: f.org, timePeriodId: yearId})
         const created = run.created.find(row => row.partyId == "NATIVE_TAX_V_OK")
         const exported = created ? tax("export#Statement", {taxStatementId: created.taxStatementId}) : {text: ""}
-        return {arUser, run, again, exported, payment}
+        // paid more since, as a vendor is that another with payments was merged into
+        login("john.doe")
+        paidBill("NATIVE_TAX_V_OK", "250")
+        login(f.users.tax)
+        const more = tax("run#Vendor1099Statements", {organizationPartyId: f.org, timePeriodId: yearId})
+        return {arUser, run, again, exported, payment, more}
     },
-    then({arUser, run, again, exported, payment}) {
+    then({arUser, run, again, exported, payment, more}) {
         arUser.includes("PERMISSION_DENIED")
         run.created.map(row => row.partyId).join() == "NATIVE_TAX_V_OK"
         run.failures.some(row => row.partyId == "NATIVE_TAX_V_NOTIN" && row.reasonCode == "TIN_MISSING")
@@ -518,6 +542,11 @@ feature("1099 data is generated per registered vendor from the year's payments, 
         payment.statusId == "PmntDelivered"
         exported.text.includes("1099m_07")
         exported.text.includes("700.00")
+        const short = more.failures.find(row => row.partyId == "NATIVE_TAX_V_OK")
+        short.reasonCode == "STATEMENT_INCOMPLETE" && short.message.includes("$700.00 of $950.00")
+        // it was exported, so it is not one to delete
+        short.message.includes("create a new statement")
+        more.created.length == 0
     }
 })
 

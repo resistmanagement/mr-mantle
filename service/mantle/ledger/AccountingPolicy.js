@@ -79,6 +79,8 @@ function capabilities() {
     ].some(Boolean)
     return out
 }
+// A household keeps its own books apart: no accounting user of a business selects one, and it is not one of "every organization".
+const households = ec.resource.script("component://mr-mantle/service/mantle/party/Households.js")
 // Accounting administrators can select any internal organization. A narrow capability opens only its named scope.
 function access(need = "read") {
     const c = capabilities()
@@ -86,9 +88,7 @@ function access(need = "read") {
     const org = domain.organizations()
     let ids, activeId
     if (c.allOrganizations) {
-        ids = Array.from(find("mantle.party.PartyRole", {roleTypeId: "OrgInternal"}).selectField("partyId").list()).map(
-            r => r.partyId
-        )
+        ids = households.businessIds()
         activeId = org.activeOrgId || null
     } else {
         ids = Array.from(org.userOrgIds || [])
@@ -122,6 +122,28 @@ function organization(p, need = "read") {
     const s = scope(p, need)
     if (!s.organizationPartyId) denied("ORGANIZATION_REQUIRED", "Choose an internal organization")
     return s
+}
+// A person's own setup of an organization's accounting (init#PartyAccountingConfiguration) is its finance administration's, from a
+// chart template or another organization whose accounting they administer; store#SetupRun checks its own.
+function requireSetup(organizationPartyId, sourcePartyId) {
+    if (!lib.personCall() || capabilities().systemAdmin) return
+    const s = organization({organizationPartyId}, "admin")
+    if (
+        !s.organizationPartyIds.includes(sourcePartyId) &&
+        !one("mantle.party.PartyRole", {partyId: sourcePartyId, roleTypeId: "OrgAccountingTemplate"})
+    )
+        denied("TEMPLATE_INVALID", "Choose one of the chart templates or one of your organizations")
+}
+// The sources a person's setup may name, for the screen that asks for one: the chart templates and the organizations whose
+// accounting they administer (a system administrator, every one), each with preferences to copy. None for anyone else.
+function setupSources() {
+    const c = capabilities()
+    const ids = rows("mantle.ledger.config.PartyAcctgPreference", {}).map(row => row.organizationPartyId)
+    if (c.systemAdmin) return ids
+    if (!c.admin) return []
+    const templates = rows("mantle.party.PartyRole", {roleTypeId: "OrgAccountingTemplate"}).map(row => row.partyId)
+    const allowed = new Set(templates.concat(access("admin").organizationPartyIds))
+    return ids.filter(id => allowed.has(id))
 }
 // A person's own call on a fiscal period (a screen, REST) needs this authority in the period's organization, and is refused for a
 // period of none; a Mantle service's call and one with no user are their caller's to check (EntityLib.js personCall). Ask it
@@ -184,9 +206,7 @@ function everyOrganizationAdmin(s) {
     if (c.systemAdmin || c.allOrganizations) return true
     if (!c.admin) return false
     const mine = s.organizationPartyIds || []
-    return Array.from(find("mantle.party.PartyRole", {roleTypeId: "OrgInternal"}).selectField("partyId").list()).every(row =>
-        mine.includes(row.partyId)
-    )
+    return households.everyBusiness(mine)
 }
 // Why the scope's user may not change a chart account (its fields, categories and groups), or null when they may: an account
 // assigned to the scope's organization alone takes GL posting; one assigned to other organizations too (the standard chart's
@@ -353,7 +373,7 @@ function query(p) {
         const cf = ec.entity.conditionFactory
         q = q.condition(
             cf.makeCondition(
-                (searchFields[p.kind] || [kind[1]]).map(field => cf.makeCondition(field, "like", "%" + text + "%").ignoreCase()),
+                (searchFields[p.kind] || [kind[1]]).map(field => cf.makeCondition(field, "contains", text).ignoreCase()),
                 "or"
             )
         )
@@ -414,6 +434,8 @@ function record(p, need = "read", lock = false) {
     chartAccountRefusal,
     requireChartAccount,
     requireAssignableAccount,
+    requireSetup,
+    setupSources,
     organizationChain,
     currency,
     dimensions,

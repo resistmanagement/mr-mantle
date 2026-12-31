@@ -17,12 +17,13 @@
 // (requireNewParty), but for a customer, a supplier or a contact, which anyone who may make a party makes.
 //
 // A party's contact information is changed by a person (requirePartyEdit; each ContactServices create#, update#, store#,
-// delete# and undelete# for a party, mr-moqui plans/Big-Reviews1.md 2.1) on their own party and their own personal contact;
+// delete# and undelete# for a party, mr-moqui plans/archive/Big-Reviews1.md 2.1) on their own party and their own personal contact;
 // another user's party only by the account administrator or a contact admin (ADMIN_IDENTITY_MANAGE or CONTACT_ADMIN, the
 // owner's call; and not an account holding access the user lacks); any other party they read (PARTY_UNAVAILABLE): an internal organization or a unit under one by its settings
-// manager who works in it (ADMIN_SETTINGS_MANAGE, as BOSS's check#ContactAccess and MapPlaces.partyAccess), a shared party
+// manager who works in it (ADMIN_SETTINGS_MANAGE, a household's by HOUSEHOLD_SETTINGS_MANAGE there, as BOSS's check#ContactAccess and MapPlaces.partyAccess), a shared party
 // (no owner) by CONTACT_ADMIN alone, anything else by CONTACT_ADMIN, the permission of one of its role kinds above, or
-// Sales' account editor for a contact of an account of their scope (as check#ContactAccess's isSalesEditor). The name,
+// Sales' account editor for a contact of an account of their scope (as check#ContactAccess's isSalesEditor); and in a household's request a
+// contact it shares by HOUSEHOLD_CONTACTS_EDIT there (HouseholdContacts.js). The name,
 // details (PartyDetails.js) and contact information of a shared customer or supplier that is nothing else (tradeOnly) are also
 // changed by who holds the edit permission of its roles: every organization that trades with it reads the correction, and its
 // identification numbers, classes, files, kind, owner and visibility stay the contact admin's. CC0 plus patent grant.
@@ -92,12 +93,26 @@ function roleKind(roleTypeId) {
 }
 const internal = partyId => !!one("mantle.party.PartyRole", {partyId, roleTypeId: "OrgInternal"})
 
+// Whether the party is one the request's household decides (party/Households.js), and how: in a household's request its own records and
+// people are read and no others but the user's; in a business's a household's are nobody's to read by rank. Null: the rules below.
+function byHousehold(party) {
+    const households = ec.resource.script("component://mr-mantle/service/mantle/party/Households.js")
+    if (party.partyId === ec.user.userAccount?.partyId) return null
+    if (party.privateOwnerUserId) return null
+    const mode = households.mode()
+    if (!mode) return [party.partyId, party.ownerPartyId].some(households.foreign) ? false : null
+    const householdPartyId = households.inside(mode) ? mode.householdPartyId : null
+    if (!householdPartyId) return false
+    return [party.partyId, party.ownerPartyId].includes(householdPartyId) || households.peopleOf(householdPartyId).includes(party.partyId)
+}
 // The party, when the user reads it; else PARTY_UNAVAILABLE.
 function readable(partyId) {
     const unavailable = () => denied("PARTY_UNAVAILABLE", "Party " + (partyId || "") + " not found")
     const party = blank(partyId) ? null : one("mantle.party.Party", {partyId: String(partyId)})
     if (!party) unavailable()
-    if (access.systemAdmin && access.systemAdmin()) return party
+    const homes = byHousehold(party)
+    if (homes === false) unavailable()
+    if (homes || (access.systemAdmin && access.systemAdmin())) return party
     if (party.privateOwnerUserId && party.privateOwnerUserId !== ec.user.userId) unavailable()
     // a person who is only an applicant is their recruiters' alone
     if (!ec.resource.script("component://mr-mantle/service/mantle/party/PartyReach.js").withoutApplicants([party]).length) unavailable()
@@ -163,8 +178,14 @@ function requirePartyEdit(partyId, correction = false) {
     if (!party) denied("PARTY_UNAVAILABLE", "Party " + (id || "") + " not found")
     if (id === ec.user.userAccount?.partyId) return party
     if (party.privateOwnerUserId && party.privateOwnerUserId === ec.user.userId) return party
-    if (access.systemAdmin && access.systemAdmin()) return party
+    if (byHousehold(party) !== false && access.systemAdmin && access.systemAdmin()) return party
     readable(id)
+    // a contact that the household in use shares, by who may change those there (HouseholdContacts.js)
+    const home = ec.resource.script("component://mr-mantle/service/mantle/party/HouseholdContacts.js")
+    if (home.isHome() && home.kindsOf([party]).get(id) === "household") {
+        if (!home.mayEdit()) refused(id, "HOUSEHOLD_CONTACTS_EDIT: it is a contact of the household")
+        return party
+    }
     const accounts = rows("moqui.security.UserAccount", {partyId: id}).filter(row => row.userId !== ec.user.userId)
     if (accounts.length) {
         if (!access.has("ADMIN_IDENTITY_MANAGE") && !access.has("CONTACT_ADMIN"))
@@ -177,7 +198,7 @@ function requirePartyEdit(partyId, correction = false) {
     }
     const organizations = internalAbove(id)
     if (organizations.length) {
-        if (!access.has("ADMIN_SETTINGS_MANAGE")) refused(id, "ADMIN_SETTINGS_MANAGE: it is an internal organization's")
+        if (!access.managesSettings(id)) refused(id, "ADMIN_SETTINGS_MANAGE: it is an internal organization's")
         if (!worksIn([id, ...organizations])) refused(id, "work in its organization")
         return party
     }
@@ -289,29 +310,52 @@ function requireMechEdit(contactMechId) {
     })
     if (!editable) denied("PERMISSION_DENIED", "Contact information " + contactMechId + " is not yours to change")
 }
+// Whether the user sets the trust level of contact information (verified, greylisted, blacklisted), which holds back or lets go
+// what is ordered and paid there: finance's, as a payment method's is (PaymentMethodAccess.js), and the contact admin's.
+const trustPermissions = ["PAYMENT_EDIT", "CONTACT_ADMIN"]
+const setsTrust = () => access.systemAdmin() || trustPermissions.some(permission => access.has(permission))
+function requireTrustEdit(contactMechId, trustLevelEnumId) {
+    if (setsTrust()) return
+    const stored = one("mantle.party.contact.ContactMech", {contactMechId})
+    if (text(trustLevelEnumId) !== text(stored?.trustLevelEnumId))
+        denied("TRUST_PROTECTED", "The trust level of contact information is set with " + trustPermissions.join(" or ") + ": ask finance or a contact administrator")
+}
+// The trust level an address check stores: what the carrier found, but for a level that somebody set, which stays
+const setLevels = ["CmtlVerified", "CmtlGreylisted", "CmtlBlacklisted"]
+function checkedLevel(contactMechId, foundEnumId) {
+    const stored = text(one("mantle.party.contact.ContactMech", {contactMechId})?.trustLevelEnumId)
+    return setLevels.includes(stored) ? stored : foundEnumId
+}
+// The party, when the user reads it and what is written about it: in a household's request nobody's of it (HouseholdContacts.js keepsRecords)
+function notable(partyId) {
+    const party = readable(partyId)
+    if (!ec.resource.script("component://mr-mantle/service/mantle/party/HouseholdContacts.js").keepsRecords(party.partyId))
+        denied("PARTY_UNAVAILABLE", "This contact is not available")
+    return party
+}
 // The customer panel of an order or shipment can be open without a right to the party itself.
 function visibleNotes(partyId) {
     if (!partyId || !ec.entity.find(PARTY).condition("partyId", partyId).one()) return []
     try {
-        readable(partyId)
+        notable(partyId)
     } catch (error) {
         if (lib.reasonCode(error) === "PARTY_UNAVAILABLE") return []
         throw error
     }
-    return notes.visibleList(PARTY, partyId, {external: ec.user.hasPermission("PROJECT_CLIENT") || ec.user.hasPermission("EXTERNAL_USER")})
+    return notes.visibleList(PARTY, partyId, {external: ec.resource.script("component://mr-mantle/service/mantle/Access.js").projectClient() || ec.user.hasPermission("EXTERNAL_USER")})
         .map(event => ({...notes.legacy(event), partyId, canEdit: notes.author(event) || access.has("RECORD_NOTE_ADMIN")}))
 }
 function createNote(p) {
-    readable(p.partyId)
+    notable(p.partyId)
     return {communicationEventId: notes.create(PARTY, p.partyId, {body: p.noteText})}
 }
 function updateNote(p) {
-    readable(p.partyId)
+    notable(p.partyId)
     notes.update(PARTY, p.partyId, p.communicationEventId, {body: p.noteText})
     return {}
 }
 function deleteNote(p) {
-    readable(p.partyId)
+    notable(p.partyId)
     notes.remove(PARTY, p.partyId, p.communicationEventId)
     return {}
 }
@@ -460,6 +504,9 @@ const entry = {
     requirePartyEdit,
     requireContactEdit,
     requireMechEdit,
+    setsTrust,
+    requireTrustEdit,
+    checkedLevel,
     shipToContact,
     visibleNotes,
     execute: (op, parameters) => {

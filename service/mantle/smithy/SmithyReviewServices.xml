@@ -68,7 +68,7 @@
     </service>
     <!-- hemp: mr-mantle:process/AcceptChange -->
     <service verb="merge" noun="MergeRequest" authenticate="anonymous-all" allow-remote="false">
-        <description>Merge an open merge request by a method the branch rules allow: by a Maintainer when the target branch is protected by a rule, by a Developer when it is not (Smithy's own rule; the git host asks only for the update right). Refused: Conflict when the head moved since expectedHeadCommitId or it does not merge cleanly; checksRequired; agreementUnsigned where the agreement is required and not signed by everyone; squashFoldsSignature for a squash that would put one person's signature in another's commit; Unprocessable for a method the rules do not allow or missing approvals; and while its text is held.</description>
+        <description>Merge an open merge request by a method the branch rules allow: by a Maintainer when the target branch is protected by a rule, by a Developer when it is not (Smithy's own rule; the git host asks only for the update right). Refused: Conflict when the head moved since expectedHeadCommitId or it does not merge cleanly; checksRequired; agreementUnsigned where the agreement is required and not signed by everyone; squashFoldsSignature for a squash that would put one person's signature in another's commit; Unprocessable for a method the rules do not allow, missing approvals, or a changed protected file whose approval is missing (by a Maintainer other than the author, or by who the site's operators chose: which group is not told); and while its text is held.</description>
         <in-parameters><parameter name="input" type="Map"/></in-parameters>
         <out-parameters><parameter name="result" type="Map"/></out-parameters>
         <actions><script>result = ec.resource.script("component://mr-mantle/service/mantle/smithy/Smithy.js").execute("mergeMergeRequest", input)</script></actions>
@@ -142,5 +142,15 @@
             held = !!posted?.held
             repeated = !!posted?.repeated
         ]]></script></actions>
+    </service>
+    <service verb="settle" noun="ReviewThread" authenticate="anonymous-all" allow-remote="false">
+        <description>A review thread resolved, or opened again (resolved false), from Projects' Code (mantle.work.GitServices.resolve#ReviewThread calls this) by Smithy's own rule (resolve#ReviewThread): the current user is the thread's author, the merge request's author or a Developer of the repository. handled false for a merge request Smithy does not keep, which the caller settles.</description>
+        <in-parameters>
+            <parameter name="mergeRequestId" required="true"/>
+            <parameter name="threadId" required="true"><description>The thread's first comment, the one with the anchor</description></parameter>
+            <parameter name="resolved" type="Boolean" default="true"/>
+        </in-parameters>
+        <out-parameters><parameter name="handled" type="Boolean"/></out-parameters>
+        <actions><script>handled = !!ec.resource.script("component://mr-mantle/service/mantle/smithy/Smithy.js").reviewThreadSettled({mergeRequestId, threadId, resolved})</script></actions>
     </service>
 </services>

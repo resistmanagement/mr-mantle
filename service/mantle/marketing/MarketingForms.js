@@ -42,8 +42,12 @@ const limits = {rows: 200, stats: 5000, invitationDays: 30}
 const accessTexts = {FpaInvited: "Invited recipients", FpaAnonymous: "Anyone with the link", FpaAccount: "Signed-in accounts"}
 const repeatTexts = {FprOnce: "Once", FprMany: "Several times"}
 
-const {blank, textOrNull: text, enumText} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
-const nowMs = () => Number(ms(ec.user.nowTimestamp))
+const {
+    blank,
+    textOrNull: text,
+    enumText,
+    nowMillis: nowMs
+} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const L = words => ec.l10n.localize(words)
 // a party's name, another user's personal contact by its ID (EntityLib partyName)
 const partyName = partyId => lib.partyName(partyId)
@@ -427,10 +431,7 @@ function respondentText(userScope, submission) {
     return userScope.capabilities.audienceRead ? partyName(submission.partyId) : L("A respondent")
 }
 // A response's answers keyed by field (its FormResponseAnswer rows).
-const answerMapOf = formResponseId =>
-    Object.fromEntries(
-        rows("moqui.screen.form.FormResponseAnswer", {formResponseId}).map(answer => [answer.fieldName, answer.valueText])
-    )
+const answerMapOf = formResponseId => forms().answerMapOf(formResponseId)
 // The form as of a date, cached per run of a summary by the rows in effect (a version), so each response reads its own questions.
 function versionedForm(formId) {
     const definitions = forms()

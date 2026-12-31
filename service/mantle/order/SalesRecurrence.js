@@ -375,12 +375,11 @@ function findRecurringSalesOrders(p) {
     if (text(p.agreementId)) query = query.condition("recurAgreementId", text(p.agreementId))
     if (text(p.text)) {
         const cf = ec.entity.conditionFactory
-        const like = "%" + text(p.text).replace(/[\\%_]/g, character => "\\" + character) + "%"
         query = query.condition(
             cf.makeCondition(
-                cf.makeCondition("orderId", "like", like).ignoreCase(),
+                cf.makeCondition("orderId", "contains", text(p.text)).ignoreCase(),
                 "or",
-                cf.makeCondition("orderName", "like", like).ignoreCase()
+                cf.makeCondition("orderName", "contains", text(p.text)).ignoreCase()
             )
         )
     }
@@ -859,12 +858,11 @@ function recurrenceSourceOptions(term, selected) {
         .orderBy("-orderId")
         .limit(200)
     if (text(term)) {
-        const like = "%" + text(term).replace(/[\\%_]/g, character => "\\" + character) + "%"
         query = query.condition(
             cf.makeCondition(
-                cf.makeCondition("orderId", "like", like).ignoreCase(),
+                cf.makeCondition("orderId", "contains", text(term)).ignoreCase(),
                 "or",
-                cf.makeCondition("orderName", "like", like).ignoreCase()
+                cf.makeCondition("orderName", "contains", text(term)).ignoreCase()
             )
         )
     }
@@ -909,8 +907,9 @@ function invoiceRecurringOrder(p) {
         try {
             // each part in its own transaction under its lock, read again there: two approvals' rules (a re-approval, two at
             // once on the service workers) bill it once
-            ec.transaction.runRequireNew(null, "Invoicing recurring order " + order.orderId + " failed", () => {
-                const part = find(PART, {orderId: order.orderId, orderPartSeqId: listed.orderPartSeqId}).forUpdate(true).one()
+            const locks = ec.resource.script("component://mr-mantle/service/mantle/order/OrderLocks.js")
+            const invoicing = () => {
+                const part = one(PART, {orderId: order.orderId, orderPartSeqId: listed.orderPartSeqId})
                 if (!part || part.statusId !== "OrderApproved" || !salesAccess.isInternal(part.vendorPartyId)) return
                 const billed = find("mantle.order.OrderItemBillingDetail", {
                     orderId: order.orderId,
@@ -922,7 +921,10 @@ function invoiceRecurringOrder(p) {
                     orderPartSeqId: part.orderPartSeqId
                 })
                 if (made.invoiceId) invoiceIds.push(made.invoiceId)
-            })
+            }
+            ec.transaction.runRequireNew(null, "Invoicing recurring order " + order.orderId + " failed", () =>
+                locks.withOrder(order.orderId, invoicing)
+            )
         } catch (error) {
             ec.logger.error(
                 "Recurring order " +

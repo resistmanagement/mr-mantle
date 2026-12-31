@@ -11,11 +11,13 @@
 // - restore (global): the account enabled again and its end date cleared; no revoked credential, ended membership or paused
 //   schedule comes back.
 // A disable, and a removal that leaves no organization, also record the participants' steps the app supplies (participantSteps:
-// a registered owner's pause, run now, and each owned resource, waiting for a new owner). A participant step names only a service
+// a registered owner's pause, run now or, for a later date, by the daily job on it as the operator who asked (runDuePauses), and
+// each owned resource, waiting for a new owner). A participant step names only a service
 // carrying the owned-resource contract of org.moqui.admin.IdentityServices (define#OwnedResourceTransfer or
 // define#OwnedResourcePause), called through the framework's call#OwnedResourceService so it runs under its own authorization,
 // never this service's inheritable grant: Mantle reads no app's registry and calls no service written for something else, nor one
-// the caller could not call directly. One failed step
+// the caller could not call directly. What a person who leaves by a separation owns is looked up by the system (readLeaverResources)
+// and waits in its operation in the same way. One failed step
 // leaves the others, and the revocation, in place, and stays to be retried (retry#LifecycleStep); a transfer step is retried with
 // the new owner, whom the owner's service checks.
 //
@@ -47,10 +49,12 @@ const kindNames = {
     UlkDisable: "Disable",
     UlkOrgRemoval: "Organization removal",
     UlkRestore: "Restore",
-    UlkProvision: "Provisioning"
+    UlkProvision: "Provisioning",
+    UlkHandOver: "Hand-over"
 }
-// the kinds an operation is listed by: start#Lifecycle's, and People's provisioning (request#Provisioning; impl-people P7)
-const kindFilters = Object.assign({provision: "UlkProvision"}, kinds)
+// the kinds an operation is listed by: start#Lifecycle's, People's provisioning (request#Provisioning; impl-people P7) and the
+// hand-over of an organization's own things alone (startHandOver)
+const kindFilters = Object.assign({provision: "UlkProvision", handOver: "UlkHandOver"}, kinds)
 const kindOf = enumId => Object.keys(kindFilters).find(key => kindFilters[key] === enumId)
 const statusNames = {
     UlopCompleted: "Completed",
@@ -65,6 +69,11 @@ const stepNames = {
     UlstSkipped: "Skipped",
     UlstScheduled: "On the date"
 }
+// What a failed step says of its error, without the "Error: " that a call's errors thrown again begin with
+const reasonOf = error =>
+    String(error.message)
+        .replace(/^(Error: )+/, "")
+        .slice(0, 1000)
 // the steps that close the account of a separated person (closingSteps, requestAccessEnd)
 const closingKinds = ["revokeAccess", "disableAccount", "endDate"]
 const stepTitles = {
@@ -79,24 +88,23 @@ const stepTitles = {
     membership: "Organization membership",
     invite: "Invitation",
     grants: "Access granted",
-    notify: "The person told"
+    notify: "The person told",
+    // what a leaver owns, when some of it could not be looked up (readLeaverResources)
+    lookup: "What they own"
 }
 // the owned-resource contract a participant step's service carries (org.moqui.admin.IdentityServices define#OwnedResource*):
 // the in-parameters and out-parameters an implementing service gets from the interface
 const contracts = {transfer: [["fromUserId", "toUserId"], ["transferred"]], pause: [["userId"], ["pausedCount"]]}
 const contractNames = ["userId", "fromUserId", "toUserId", "reason"]
 
-const ms = value =>
-    value == null || value === ""
-        ? null
-        : value instanceof Date
-          ? value.getTime()
-          : /^-?\d+$/.test(String(value))
-            ? Number(value)
-            : Date.parse(String(value))
-const nowMs = () => ms(ec.user.nowTimestamp)
 const iso = value => (value == null ? null : new Date(value).toISOString())
-const {text, refusal: refused} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {
+    blank,
+    text,
+    refusal: refused,
+    nowMillis: nowMs,
+    toMillis: ms
+} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const stamp = row => String(ms(row?.lastUpdatedStamp) ?? "")
 const openAt = lib.active
 const timeText = value => (value == null ? "" : ec.l10n.format(Number(value), "yyyy-MM-dd HH:mm"))
@@ -175,8 +183,28 @@ function relationshipsTo(partyId, organizationPartyId, at) {
         row => membershipRelationships.includes(row.relationshipTypeEnumId) && (ms(row.thruDate) ?? Infinity) > at
     )
 }
+// one that begins at the date or later: a separation of that date is not of it
+const beginsFrom = (row, at) => (ms(row.fromDate) ?? -Infinity) >= at
+// Those that an operation lists and ends: not what the account has by being in a household, which only the household ends. The mark
+// (byHousehold) counts in a household's groups alone, so on a business's it keeps nothing
 function currentMemberships(userId, at) {
-    return rows(MEMBER, {userId}).filter(row => (ms(row.thruDate) ?? Infinity) > Math.max(at, ms(row.fromDate) ?? at))
+    return rows(MEMBER, {userId}).filter(
+        row =>
+            (ms(row.thruDate) ?? Infinity) > Math.max(at, ms(row.fromDate) ?? at) &&
+            !(row.byHousehold === "Y" && households().isHouseholdGroup(row.userGroupId))
+    )
+}
+// ----- a person who is also in a household of this server (Households.js) -----
+// A household is no employer: it keeps nobody's groups of a business, and no operation, step or notice names it. The end of the
+// person's work ends what they had by it, as for anybody. Their account is theirs at home too, so it is not closed, its
+// schedules run on, and what belongs to the household or to no organization stays with them. An operator's disable still closes it.
+const households = () => ec.resource.script("component://mr-mantle/service/mantle/party/Households.js")
+const isHousehold = partyId => households().isHousehold(partyId)
+const atHome = partyId => households().membershipsOf(partyId).length > 0
+const keptOpen = {
+    statusId: "UlstSkipped",
+    reasonCode: "USED_BESIDE",
+    reason: "The account is also used for something other than this work: it stays open, without what the work gave it"
 }
 // a membership's period as a step keeps it (membershipEndsJson), with shortened on one the step itself ended
 const periodOf = row => ({
@@ -204,8 +232,8 @@ function plan(p) {
     const found = identityLib.identity(p.userId)
     const account = found.account
     const now = nowMs()
-    const effective = p.effectiveDate != null && p.effectiveDate !== "" ? ms(p.effectiveDate) : null
-    if (effective != null && !Number.isFinite(effective)) throw new Error("The effective date is not a date")
+    const effective = ms(p.effectiveDate)
+    if (effective == null && !blank(p.effectiveDate)) throw new Error("The effective date is not a date")
     const future = effective != null && effective > now + 60000
     if (effective != null && effective < now - 60000) throw new Error("A lifecycle operation takes effect now or later")
     const at = future ? effective : now
@@ -238,7 +266,7 @@ function plan(p) {
         result.relationships = account.partyId ? relationshipsTo(account.partyId, organizationPartyId, at) : []
         if (!result.relationships.length)
             refuse("NOT_A_MEMBER", userName(account.userId) + " does not work for " + partyName(organizationPartyId))
-        result.leavesOrganizations = found.owners.filter(id => id !== organizationPartyId)
+        result.leavesOrganizations = found.owners.filter(id => id !== organizationPartyId && !isHousehold(id))
         result.endsMemberships = !result.leavesOrganizations.length
         if (result.endsMemberships) {
             const held = frameworkIdentity().heldBeyond(account.userId)
@@ -312,7 +340,7 @@ function previewLifecycle(p) {
             consequences.push("The account is disabled: sign-in is refused until it is restored")
         }
         consequences.push("Group memberships and organization relationships stay on record, unchanged")
-        consequences.push("Owned shared resources wait for a new owner; registered schedules pause")
+        consequences.push("Owned shared resources wait for a new owner; registered schedules pause" + when)
     } else if (kind === "removeOrganization") {
         consequences.push(
             planned.relationships.length + " relationship(s) with " + partyName(planned.organizationPartyId) + " end" + when
@@ -320,7 +348,11 @@ function previewLifecycle(p) {
         if (planned.endsMemberships) {
             consequences.push("It works for no other organization: its " + memberships.length + " group membership(s) end" + when)
             if (!planned.future) consequences.push("Signed out everywhere, so the ended access applies at once")
-            consequences.push("Owned shared resources wait for a new owner; registered schedules pause")
+            consequences.push(
+                atHome(account.partyId)
+                    ? keptOpen.reason + ". What belongs to an organization waits for a new owner"
+                    : "Owned shared resources wait for a new owner; registered schedules pause" + when
+            )
         } else
             consequences.push(
                 "It still works for " +
@@ -448,7 +480,9 @@ const identitySteps = {
     },
     endRelationships(operation, reasonText) {
         const at = ms(operation.effectiveDate) ?? nowMs()
-        const ended = relationshipsTo(operation.partyId, operation.organizationPartyId, at)
+        const ended = relationshipsTo(operation.partyId, operation.organizationPartyId, at).filter(
+            row => !isSeparation(operation) || !beginsFrom(row, at)
+        )
         if (reasonText) ec.context.putAll({thruDate_changeReason: reasonText})
         for (const row of ended) {
             const value = ec.entity.makeValue(RELATIONSHIP)
@@ -517,10 +551,20 @@ const identitySteps = {
     grants(operation) {
         const account = operation.partyId ? one(ACCOUNT, {partyId: operation.partyId}) : null
         if (!account) return "Given when the invitation is accepted"
+        // it may have waited: the person works there still, and the account is open now (an end date to come may be a separation's
+        // at another employer, taken back on its date)
+        requireEmployed(operation)
+        if (closedAt(account, null)) throw new Error(closedText(account))
         const mine = identityLib.scope().organizationIds
-        if (identityLib.partyOrganizations(operation.partyId).some(id => !mine.includes(id)) && !ec.user.hasPermission(GLOBAL))
-            throw new Error(
-                partyName(operation.partyId) + " also works for an organization you do not administer: giving them access needs " + GLOBAL
+        if (identityLib.partyOrganizations(operation.partyId, true).some(id => !mine.includes(id)) && !ec.user.hasPermission(GLOBAL))
+            throw Object.assign(
+                new Error(
+                    partyName(operation.partyId) +
+                        " also works, or starts later, for an organization you do not administer: giving them access needs " +
+                        GLOBAL +
+                        ", and those who may give it are told"
+                ),
+                {stepCode: "IDENTITY_GLOBAL"}
             )
         const ids = proposalOf(operation)
         const give = (bundleGroupIdList, fromDate = null) => {
@@ -570,7 +614,11 @@ function runIdentityStep(operation, stepKind, reasonText, previousEnds = null) {
     } catch (error) {
         ec.logger.error("Lifecycle " + operation.userLifecycleOperationId + " step " + stepKind + " failed: " + error.message)
         ec.message.clearErrors()
-        outcome = {statusId: "UlstFailed", reasonCode: "STEP_FAILED", reason: String(error.message).slice(0, 1000)}
+        outcome = {
+            statusId: "UlstFailed",
+            reasonCode: error.stepCode || "STEP_FAILED",
+            reason: reasonOf(error)
+        }
     }
     if (earlierEnd != null && outcome.statusId === "UlstDone") outcome.resourceId = String(earlierEnd)
     // A failed step may already have shortened some periods. Preserve those across retries.
@@ -585,7 +633,7 @@ function runPause(operation, step, reasonText) {
         return {statusId: "UlstDone", reason: Number(out.pausedCount || 0) + " paused"}
     } catch (error) {
         ec.logger.error("Lifecycle " + operation.userLifecycleOperationId + " pause " + step.providerKey + " failed: " + error.message)
-        return {statusId: "UlstFailed", reasonCode: "STEP_FAILED", reason: String(error.message).slice(0, 1000)}
+        return {statusId: "UlstFailed", reasonCode: "STEP_FAILED", reason: reasonOf(error)}
     }
 }
 function refreshStatus(operationId) {
@@ -601,8 +649,53 @@ function refreshStatus(operationId) {
         value.setFields({userLifecycleOperationId: operationId, statusId}, true, null, null)
         value.update()
     }
+    if (!steps.some(step => step.statusId === "UlstFailed" || (step.statusId === "UlstWaiting" && step.reasonCode === "OPERATOR_REQUIRED")))
+        operatorNoticesRead(operation)
     return statusId
 }
+// The notices that an operation waits for an operator (tellOperators) are read for all who were told, once none of its steps does or
+// it is withdrawn: what waits then, an invitation's answer or a new owner, is on the operation.
+function operatorNoticesRead(operation) {
+    if (!operation.waitsForUserIds) return
+    const NOTICE_USER = "moqui.security.user.NotificationMessageUser"
+    const notices = rows("moqui.security.user.NotificationMessage", {
+        topic: OPERATOR_TOPIC,
+        recordEntityName: OPERATION,
+        recordId: operation.userLifecycleOperationId
+    })
+    recordWrite(() => {
+        for (const {notificationMessageId} of notices)
+            for (const {userId} of rows(NOTICE_USER, {notificationMessageId}).filter(row => !row.viewedDate)) {
+                const value = ec.entity.makeValue(NOTICE_USER)
+                value.setFields({notificationMessageId, userId, viewedDate: ec.user.nowTimestamp}, true, null, null)
+                value.update()
+            }
+    })
+}
+// A participant's step as the app supplies it (participantSteps): its fields
+const participantFields = given => ({
+    stepKind: text(given?.action) === "pause" ? "pause" : "transfer",
+    providerKey: text(given?.providerKey).slice(0, 255) || "participant",
+    ownerApp: text(given?.ownerApp).slice(0, 60) || null,
+    title: text(given?.title).slice(0, 255) || null,
+    resourceKind: text(given?.resourceKind).slice(0, 60) || null,
+    resourceId: text(given?.resourceId).slice(0, 255) || null,
+    resourceName: text(given?.resourceName).slice(0, 255) || null,
+    actionService: text(given?.actionService).slice(0, 255) || null,
+    resourceParameter: text(given?.resourceParameter).slice(0, 60) || null,
+    requiredPermission: text(given?.requiredPermission).slice(0, 255) || null
+})
+// and the outcome of one that names no service of the owned-resource contract or no resource, null for a good one
+function participantProblem(operationId, action, fields) {
+    const failed = reason => ({statusId: "UlstFailed", reasonCode: "NOT_A_PARTICIPANT", reason})
+    if (!["pause", "transfer"].includes(action) || !carriesContract(fields.actionService, action)) {
+        ec.logger.error("Lifecycle " + operationId + ": participant " + fields.providerKey + " names no lifecycle " + action)
+        return failed("Not a registered lifecycle action")
+    }
+    const named = fields.resourceId && fields.resourceParameter && !contractNames.includes(fields.resourceParameter)
+    return action === "transfer" && !named ? failed("The resource is not named") : null
+}
+const waitingForOwner = {statusId: "UlstWaiting", attemptCount: 0, reasonCode: null, reason: "Waiting for a new owner"}
 // start#Lifecycle: the operation recorded and its steps run, each on its own.
 function startLifecycle(p) {
     requirePermission(MANAGE)
@@ -675,35 +768,47 @@ function startLifecycle(p) {
         )
     }
     // the participants' steps the app supplies: a disable, or a removal that leaves no organization (the identity leaves the staff)
-    const participantSteps = kind === "disable" || planned.endsMemberships ? Array.from(p.participantSteps || []) : []
+    // what a household owns is nobody's to hand on here
+    const participantSteps =
+        kind === "disable" || planned.endsMemberships
+            ? Array.from(p.participantSteps || []).filter(given => !isHousehold(text(given?.organizationPartyId)))
+            : []
+    const staysHome = kind === "removeOrganization" && atHome(account.partyId)
+    // what waits in an earlier operation of the person, as a separation's, waits in this one from now on, never in both
+    const waitingBefore = participantSteps.length ? openResourceSteps(record) : new Map()
     for (const given of participantSteps) {
         const action = text(given?.action)
-        const fields = {
-            stepKind: action === "pause" ? "pause" : "transfer",
-            providerKey: text(given?.providerKey).slice(0, 255) || "participant",
-            ownerApp: text(given?.ownerApp).slice(0, 60) || null,
-            title: text(given?.title).slice(0, 255) || null,
-            resourceKind: text(given?.resourceKind).slice(0, 60) || null,
-            resourceId: text(given?.resourceId).slice(0, 255) || null,
-            resourceName: text(given?.resourceName).slice(0, 255) || null,
-            actionService: text(given?.actionService).slice(0, 255) || null,
-            resourceParameter: text(given?.resourceParameter).slice(0, 60) || null
+        const fields = participantFields(given)
+        let outcome = participantProblem(operationId, action, fields)
+        if (!outcome && staysHome && (action === "pause" || !text(given.organizationPartyId)))
+            outcome = {...keptOpen, reason: "Not of " + partyName(planned.organizationPartyId) + ": it stays with them"}
+        else if (!outcome && action === "pause")
+            // the person works on until the date, and so do their schedules
+            outcome = planned.future
+                ? {statusId: "UlstScheduled", attemptCount: 0, reason: "On " + timeText(planned.effective)}
+                : runPause(record, fields, reasonText)
+        else if (!outcome) {
+            outcome = waitingForOwner
+            const before = waitingBefore.get(resourceKey(fields))
+            if (before)
+                recordWrite(() => {
+                    keepOnStep(before, {
+                        ...takenOver,
+                        reason: "Waits in operation " + operationId + " (" + kindNames[kinds[kind]] + ")"
+                    })
+                    refreshStatus(before.userLifecycleOperationId)
+                })
         }
-        let outcome
-        if (!["pause", "transfer"].includes(action) || !carriesContract(fields.actionService, action)) {
-            ec.logger.error("Lifecycle " + operationId + ": participant " + fields.providerKey + " names no lifecycle " + action)
-            outcome = {statusId: "UlstFailed", reasonCode: "NOT_A_PARTICIPANT", reason: "Not a registered lifecycle action"}
-        } else if (action === "pause") outcome = runPause(record, fields, reasonText)
-        else if (!fields.resourceId || !fields.resourceParameter || contractNames.includes(fields.resourceParameter))
-            outcome = {statusId: "UlstFailed", reasonCode: "NOT_A_PARTICIPANT", reason: "The resource is not named"}
-        else outcome = {statusId: "UlstWaiting", attemptCount: 0, reason: "Waiting for a new owner"}
         makeStep(
             operationId,
             ++seq,
             Object.assign(fields, outcome, {completedDate: outcome.statusId === "UlstDone" ? ec.user.nowTimestamp : null})
         )
     }
-    const statusId = recordWrite(() => refreshStatus(operationId))
+    const statusId = recordWrite(() => {
+        if (kind === "restore" && !closedAt(one(ACCOUNT, {userId: account.userId}), null)) keepForReopened(record)
+        return refreshStatus(operationId)
+    })
     ec.logger.warn(
         "Lifecycle " +
             operationId +
@@ -730,8 +835,13 @@ function scopedOperation(operationId, userScope = identityLib.scope()) {
     if (!visible) denied("RECORD_UNAVAILABLE", "Lifecycle operation " + text(operationId) + " is not available")
     return row
 }
+// Whom or what a waiting step waits for: only a transfer waits for a new owner, and a person is told with their invitation
+const waitsFor = step =>
+    step.reasonCode === "OPERATOR_REQUIRED" ? "an identity operator" : step.stepKind === "notify" ? "the invitation" : "a new owner"
+// requiredPermission: who may not read the owner's records reads the kind of the thing, not its name
 function stepView(step, canManage) {
     const retryable = canManage && (step.statusId === "UlstFailed" || step.statusId === "UlstWaiting")
+    const named = !step.requiredPermission || access.has(step.requiredPermission)
     return {
         stepSeqId: step.stepSeqId,
         stepKind: step.stepKind,
@@ -739,28 +849,27 @@ function stepView(step, canManage) {
         ownerApp: step.ownerApp || "",
         title: step.title || stepTitles[step.stepKind] || step.stepKind,
         resourceKind: step.resourceKind || "",
-        resourceName: step.resourceName || "",
+        resourceName: named ? step.resourceName || "" : "",
+        nameWithheld: !named && !!step.resourceName,
         statusId: step.statusId,
-        statusText:
-            step.statusId === "UlstWaiting" && step.reasonCode === "OPERATOR_REQUIRED"
-                ? "Waiting for an identity operator"
-                : stepNames[step.statusId] || step.statusId,
+        statusText: step.statusId === "UlstWaiting" ? "Waiting for " + waitsFor(step) : stepNames[step.statusId] || step.statusId,
         attemptCount: Number(step.attemptCount || 0),
         reasonCode: step.reasonCode || null,
-        reason: step.reason || "",
+        // an owner's refusal may name what it is about
+        reason: named || step.statusId !== "UlstFailed" ? step.reason || "" : "",
         toUserName: userName(step.toUserId),
         completedDate: ms(step.completedDate),
         lastAttemptDate: ms(step.lastAttemptDate),
         participant: step.providerKey !== "identity",
-        canTransfer: retryable && step.stepKind === "transfer",
+        canTransfer: retryable && named && step.stepKind === "transfer",
         canRetry: retryable && step.stepKind !== "transfer"
     }
 }
 function operationView(row, steps) {
     const done = steps.filter(step => step.statusId === "UlstDone" || step.statusId === "UlstSkipped").length
     const failed = steps.filter(step => step.statusId === "UlstFailed").length
-    const waiting = steps.filter(step => step.statusId === "UlstWaiting").length
-    const operatorWaits = steps.filter(step => step.statusId === "UlstWaiting" && step.reasonCode === "OPERATOR_REQUIRED").length
+    const waiting = steps.filter(step => step.statusId === "UlstWaiting").map(waitsFor)
+    const waitCount = whom => waiting.filter(name => name === whom).length
     return {
         operationId: row.userLifecycleOperationId,
         userId: row.userId,
@@ -774,23 +883,22 @@ function operationView(row, steps) {
         effectiveDate: ms(row.effectiveDate),
         reason: row.reason || "",
         sourceReference: row.sourceReference || "",
-        sourceText: row.sourceReference ? "People " + row.sourceReference : "Admin",
-        requestedByName: userName(row.requestedByUserId),
+        sourceText: row.sourceReference ? "People " + row.sourceReference : isHandOver(row) ? "People" : "Admin",
+        requestedByName: row.requestedByUserId ? userName(row.requestedByUserId) : "The system",
         requestedDate: ms(row.requestedDate),
         statusId: row.statusId,
         statusText: statusNames[row.statusId] || row.statusId,
         stepCount: steps.length,
         doneCount: done,
         failedCount: failed,
-        waitingCount: waiting,
+        waitingCount: waiting.length,
         progressText: done + " of " + steps.length + " done",
         nextText: failed
             ? failed + " failed: retry"
-            : operatorWaits
-              ? operatorWaits + " waiting for an identity operator"
-              : waiting
-                ? waiting + " waiting for a new owner"
-                : "",
+            : ["an identity operator", "the invitation", "a new owner"]
+                  .filter(waitCount)
+                  .map(whom => waitCount(whom) + " waiting for " + whom)
+                  .join(", "),
         accountRevision: row.accountRevision || "",
         revision: stamp(row)
     }
@@ -799,7 +907,9 @@ function operationView(row, steps) {
 function getLifecycle(p) {
     requirePermission(VIEW)
     const row = scopedOperation(p.operationId)
-    const steps = rows(STEP, {userLifecycleOperationId: row.userLifecycleOperationId}).sort((a, b) => a.stepSeqId.localeCompare(b.stepSeqId))
+    const steps = rows(STEP, {userLifecycleOperationId: row.userLifecycleOperationId}).sort(
+        (a, b) => stepNumber(a) - stepNumber(b)
+    )
     const canManage = access.has(MANAGE)
     return {operation: operationView(row, steps), stepList: steps.map(step => stepView(step, canManage)), canManage}
 }
@@ -895,14 +1005,31 @@ function retryLifecycleStep(p) {
             const reauth = recentAuthRefusal()
             if (reauth) return reauth
         }
-        // a separation ends neither the account nor its memberships for a person who works for an internal organization again
-        const ends = isSeparation(operation) && closingKinds.concat("endMemberships").includes(step.stepKind)
+        // a separation, or a term's end, ends neither the account nor its memberships for a person who works for an internal
+        // organization again
+        const ends = (isSeparation(operation) || isTermEnd(operation)) && closingKinds.concat("endMemberships").includes(step.stepKind)
         const stays = ends ? staysOpen(operation) : null
         outcome = stays
             ? {statusId: "UlstSkipped", reasonCode: "WORKS_AGAIN", reason: stays}
-            : runIdentityStep(operation, step.stepKind, reasonText, step.membershipEndsJson)
+            : ends && closingKinds.includes(step.stepKind) && atHome(operation.partyId)
+              ? keptOpen
+              : runIdentityStep(operation, step.stepKind, reasonText, step.membershipEndsJson)
     } else if (step.stepKind === "pause") {
         outcome = runPause(operation, step, reasonText)
+    } else if (step.stepKind === "lookup") {
+        // looked up again by the system, which writes the step
+        ec.artifactExecution.runAsSystem(() =>
+            ownCall("mantle.party.IdentityServices.read#LeaverResources", {operationId: operation.userLifecycleOperationId})
+        )
+        const read = one(STEP, {userLifecycleOperationId: step.userLifecycleOperationId, stepSeqId: step.stepSeqId})
+        const done = read.statusId !== "UlstFailed"
+        return {
+            applied: done,
+            reasonCode: done ? null : read.reasonCode,
+            reason: done ? null : read.reason,
+            stepStatusId: read.statusId,
+            statusId: one(OPERATION, {userLifecycleOperationId: operation.userLifecycleOperationId}).statusId
+        }
     } else {
         toUserId = text(p.toUserId)
         if (!toUserId) throw new Error("Choose the new owner")
@@ -925,13 +1052,20 @@ function retryLifecycleStep(p) {
                     reason: reasonText
                 })
                 outcome = out.transferred
-                    ? {statusId: "UlstDone", reasonCode: null, reason: "Now " + userName(toUserId) + "'s"}
+                    ? {
+                          statusId: "UlstDone",
+                          reasonCode: null,
+                          reason: ["Now " + userName(toUserId) + "'s", text(out.note)].filter(Boolean).join(". ").slice(0, 1000)
+                      }
                     : {statusId: "UlstFailed", reasonCode: "NOT_TRANSFERRED", reason: "The owner did not move it"}
             } catch (error) {
                 ec.logger.error(
                     "Lifecycle " + operation.userLifecycleOperationId + " transfer of " + step.resourceId + " failed: " + error.message
                 )
-                outcome = {statusId: "UlstFailed", reasonCode: "STEP_FAILED", reason: String(error.message).slice(0, 1000)}
+                // what the operator may not move waits for one who may
+                outcome = error.moquiErrorKind === "Unauthorized" || isTheirs(operation, step)
+                    ? {statusId: "UlstFailed", reasonCode: "STEP_FAILED", reason: reasonOf(error)}
+                    : nothingToHandOn
             }
     }
     const value = ec.entity.makeValue(STEP)
@@ -954,6 +1088,12 @@ function retryLifecycleStep(p) {
         value.update()
         return refreshStatus(operation.userLifecycleOperationId)
     })
+    // the schedules of a leaver pause once their access is ended, which this step may have done
+    if (fromPeople(operation) && endsAccess.includes(step.stepKind) && outcome.statusId === "UlstDone")
+        runPausesOf(operation.userLifecycleOperationId, new Set())
+    // a hire's groups its operator may not give wait for one who may, told once
+    if (outcome.reasonCode === "IDENTITY_GLOBAL" && step.reasonCode !== "IDENTITY_GLOBAL")
+        notifyOperators(operation.userLifecycleOperationId, "provision")
     return {
         applied: outcome.statusId === "UlstDone",
         reasonCode: outcome.statusId === "UlstDone" ? null : outcome.reasonCode || "STEP_FAILED",
@@ -996,6 +1136,16 @@ const INVITATION = "mantle.party.UserInvitation"
 const peopleSource = changeId => "EmploymentChange:" + changeId
 const isSeparation = operation =>
     operation.kindEnumId === "UlkOrgRemoval" && text(operation.sourceReference).startsWith(peopleSource(""))
+// the end of a fixed term, with no separation (scheduleTermEnds): its operation is of the employment
+const termSource = partyRelationshipId => "Employment:" + partyRelationshipId
+const isTermEnd = operation =>
+    operation.kindEnumId === "UlkOrgRemoval" && text(operation.sourceReference).startsWith(termSource(""))
+// a hand-over (startHandOver) has no step of the account, so nothing that closes one, ends its groups or signs it out takes it up:
+// of a term's end, or of an organization whose things another organization's leaver has
+const isHandOver = operation => operation.kindEnumId === "UlkHandOver"
+const ofTerm = operation => isTermEnd(operation) || (isHandOver(operation) && !!text(operation.sourceReference))
+// an operation People asked for as an employment ends
+const fromPeople = operation => isSeparation(operation) || isTermEnd(operation) || isHandOver(operation)
 // The change the request is for and whether the caller may make it: an applied change of the kind, asked for by the caller, or
 // the caller an HR editor of its employer (People's scope), an identity operator of the organization or the one whose decision
 // applied it. Refused alike when missing (RECORD_UNAVAILABLE).
@@ -1013,6 +1163,12 @@ function peopleChange(p, kinds) {
         decidedBy(change.employmentChangeId)
     if (!allowed) denied("RECORD_UNAVAILABLE", "Employment change " + id + " is not available")
     return change
+}
+// The person of a change as the employment has them now: a merge moves both (merge#Parties), but one that was done before it moved the
+// changes left them with whom they were made for
+function personOf({partyRelationshipId, partyId}) {
+    const employment = partyRelationshipId ? one(RELATIONSHIP, {partyRelationshipId}) : null
+    return employment?.fromPartyId || partyId
 }
 function hrEditorOf(organizationPartyId) {
     if (!ec.user.hasPermission("PEOPLE_HR_EDIT") || !ec.user.hasPermission("PEOPLE_HR_VIEW")) return false
@@ -1037,31 +1193,73 @@ function closedAt(account, at) {
 }
 const closedText = account =>
     "The account " + (account.username || account.userId) + " is closed: restore it, then run this step"
+// The person's email addresses on record now: of a purpose, else of any.
+function emailsOf(partyId, contactMechPurposeId = null) {
+    const mechIds = rows("mantle.party.contact.PartyContactMech", {partyId, ...(contactMechPurposeId && {contactMechPurposeId})})
+        .filter(row => openAt(row))
+        .map(row => row.contactMechId)
+    if (!mechIds.length) return []
+    return Array.from(find("mantle.party.contact.ContactMech").condition("contactMechId", "in", mechIds).list())
+        .map(row => text(row.infoString).toLowerCase())
+        .filter(address => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(address))
+}
 // The person's work address (EmailWork, else EmailPrimary), for an invitation.
-function workAddress(partyId) {
-    for (const purpose of ["EmailWork", "EmailPrimary"]) {
-        const mechIds = rows("mantle.party.contact.PartyContactMech", {partyId, contactMechPurposeId: purpose})
-            .filter(row => openAt(row))
-            .map(row => row.contactMechId)
-        if (!mechIds.length) continue
-        const mech = Array.from(find("mantle.party.contact.ContactMech").condition("contactMechId", "in", mechIds).list()).find(
-            row => /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(text(row.infoString))
-        )
-        if (mech) return text(mech.infoString).toLowerCase()
-    }
-    return null
+const workAddress = partyId => emailsOf(partyId, "EmailWork")[0] || emailsOf(partyId, "EmailPrimary")[0] || null
+// The address a hire's invitation goes to: the one HR gave or confirmed with the hire (accessEmailAddress), which is on the person's
+// record still; for a hire with none, the work address added since. {address}, or {problem} with what to do.
+function invitationAddress(change, partyId) {
+    const confirmed = text(change?.accessEmailAddress).toLowerCase()
+    if (confirmed && !emailsOf(partyId).includes(confirmed))
+        return {
+            problem:
+                "The address confirmed with the hire, " + confirmed + ", is no longer the person's: invite them from Invitations, at their own address"
+        }
+    const address = confirmed || workAddress(partyId)
+    return address ? {address} : {problem: "No work email: add one to the person, then retry"}
+}
+const changeOf = operation => {
+    const employmentChangeId = text(operation.sourceReference).replace(peopleSource(""), "")
+    return employmentChangeId ? one(CHANGE, {employmentChangeId}) : null
 }
 // the grant proposal the operation carries (its grants step's resource)
 function proposalOf(operation) {
     const step = rows(STEP, {userLifecycleOperationId: operation.userLifecycleOperationId, stepKind: "grants"})[0]
     return text(step?.resourceId).split(",").map(text).filter(Boolean)
 }
-const invitationKey = operation => "people-invite-" + operation.userLifecycleOperationId
+const INVITATION_KEY = "people-invite-"
+const invitationKey = operation => INVITATION_KEY + operation.userLifecycleOperationId
+// The hire an invitation was sent for (inviteFor): its operation, the person and their addresses now; null for any other invitation
+function hireOf(invitation) {
+    const key = text(invitation.operationKey)
+    const operation = key.startsWith(INVITATION_KEY)
+        ? one(OPERATION, {userLifecycleOperationId: key.slice(INVITATION_KEY.length)})
+        : null
+    if (operation?.kindEnumId !== "UlkProvision") return null
+    const partyId = invitation.partyId || operation.partyId
+    return {operation, partyId, addresses: emailsOf(partyId)}
+}
+// The invitation of a hire was revoked, as the employment ends or for a later hire: said on its step
+const endedOutcome = {
+    reasonCode: "INVITATION_ENDED",
+    reason: "The invitation ended as the employment ends: if the person stays, invite them again from Invitations"
+}
+const replacedOutcome = {
+    reasonCode: "INVITATION_REPLACED",
+    reason: "The person was hired again: the invitation of the later hire took its place"
+}
+function invitationEnded(invitation, replaced = false) {
+    const hire = hireOf(invitation)
+    if (!hire) return
+    const {userLifecycleOperationId} = hire.operation
+    for (const step of rows(STEP, {userLifecycleOperationId}).filter(step => ["invite", "notify"].includes(step.stepKind)))
+        keepOnStep(step, {statusId: "UlstSkipped", ...(replaced ? replacedOutcome : endedOutcome)})
+    refreshStatus(userLifecycleOperationId)
+}
 const invitationOf = operation => one(INVITATION, {operationKey: invitationKey(operation)})
 // The employment is the organization membership (F49): the PrtEmployee relationship from the person to the organization, open
-// at the operation's date or later.
+// at the operation's date or now, whichever is later.
 function membershipReason(operation) {
-    const at = ms(operation.effectiveDate) ?? nowMs()
+    const at = Math.max(ms(operation.effectiveDate) ?? 0, nowMs())
     const open = rows(RELATIONSHIP, {
         relationshipTypeEnumId: "PrtEmployee",
         fromPartyId: operation.partyId,
@@ -1071,14 +1269,24 @@ function membershipReason(operation) {
         ? {ok: true, text: "The employment is the organization membership"}
         : {ok: false, text: "The person is not employed by " + partyName(operation.organizationPartyId)}
 }
-// The invitation (invite#User as the caller, under a key of the operation, so a retry answers it): the person's work address,
+// What gives something to a hired person: only while they are employed there, as it may have waited
+function requireEmployed(operation) {
+    const employed = membershipReason(operation)
+    if (!employed.ok) throw new Error(employed.text + " any more: nothing is given. Hire them again to give them access")
+}
+// The invitation (invite#User as the caller, under a key of the operation, so a retry answers it): the hire's address (invitationAddress),
 // the employer and the grant proposal; the invite and notify steps follow its outcome.
 function inviteFor(operation) {
+    requireEmployed(operation)
     const account = operation.partyId ? one(ACCOUNT, {partyId: operation.partyId}) : null
     if (account && closedAt(account, ms(operation.effectiveDate))) throw new Error(closedText(account))
     if (account) return "Has the account " + (account.username || account.userId)
-    const address = workAddress(operation.partyId)
-    if (!address) throw new Error("No work email: add one to the person, then retry")
+    const {address, problem} = invitationAddress(changeOf(operation), operation.partyId)
+    if (problem) throw new Error(problem)
+    // an earlier hire's, whose access is not this one's, in a transaction of its own as the invitation is
+    ec.transaction.runRequireNew(null, "Error ending the invitation of an earlier hire", () =>
+        ec.resource.script("component://mr-mantle/service/mantle/party/Invitations.js").endOfEarlierHires(operation)
+    )
     const out = ownCall("mantle.party.IdentityServices.invite#User", {
         emailAddress: address,
         partyId: operation.partyId,
@@ -1108,7 +1316,7 @@ function inviteFor(operation) {
             )
             value.update()
         })
-    return "Sent to " + address + (out.linkPending ? "; show its link from Invitations" : "")
+    return out.linkPending ? "Not mailed: Resend in Invitations shows the link to give " + address : "Sent to " + address
 }
 // A step now (an identity operator) or waiting for one; its outcome, never an exception.
 function stepOutcome(operation, stepKind, runNow, reasonText) {
@@ -1183,14 +1391,17 @@ function earlierAnswer(change, operationKey) {
 }
 // ===== the identity operators told (the user's call, Nov 11) =====
 // A People request whose steps wait for an identity operator (OPERATOR_REQUIRED), or for one who may act on an account the requester
-// may not (IDENTITY_PRIVILEGED), notifies the employer's operators on the IdentityOperatorRequest topic
+// may not (waitsForAnother: IDENTITY_PRIVILEGED, or IDENTITY_GLOBAL for a hire's groups), notifies the employer's operators on the IdentityOperatorRequest topic
 // (data/10-seed/PartyAndIdentity.xml), so they act from the tray or LifecycleOperations: each user holding ADMIN_IDENTITY_MANAGE
 // through a group granted it (not ADMIN's every permission), whose account is usable and whose organizations
 // (PartyServices.get#PartyInternalOrgIds, as the MANTLE_USER_ORG filter has them) include the employer, never the requester or the
-// person. An access end tells those who may act on the account, members of ADMIN among them for an administrator's (accessEnders).
+// person. An access end tells those who may act on the account, members of ADMIN among them for an administrator's (accessEnders),
+// and a hire of a person with an account those who may give it groups (granters).
 // The title names the person and the employer only, which an operator reads on the operation; no email, reason or terms. The
 // operation keeps whom it told (waitsForUserIds, accessEndWaits). A failure is logged and never the request's.
 const OPERATOR_TOPIC = "IdentityOperatorRequest"
+// the codes of a failed step that another operator can run
+const waitsForAnother = ["IDENTITY_PRIVILEGED", "IDENTITY_GLOBAL"]
 // the accounts of the groups' members that can sign in
 const usable = (account, at) => account.disabled !== "Y" && (ms(account.terminateDate) ?? Infinity) > at
 function usableMembers(groupIds, exceptUserIds, at) {
@@ -1205,29 +1416,46 @@ function usableMembers(groupIds, exceptUserIds, at) {
     if (!userIds.length) return []
     return Array.from(find(ACCOUNT).condition("userId", "in", userIds).list()).filter(account => usable(account, at))
 }
-function identityOperators(organizationPartyId, exceptUserIds) {
+const identityOperators = (organizationPartyId, exceptUserIds) => holdersFor(MANAGE, organizationPartyId, exceptUserIds)
+// The users who hold the permission through a group granted it (not ADMIN's every permission) and administer the organization
+function holdersFor(userPermissionId, organizationPartyId, exceptUserIds) {
     const at = nowMs()
     const groupIds = Array.from(
         new Set(
-            rows("moqui.security.UserGroupPermission", {userPermissionId: MANAGE})
+            rows("moqui.security.UserGroupPermission", {userPermissionId})
                 .filter(row => openAt(row, at) && row.userGroupId !== "ADMIN")
                 .map(row => row.userGroupId)
         )
     )
-    const operators = []
-    for (const account of usableMembers(groupIds, exceptUserIds, at)) {
-        if (!account.partyId) continue
-        const orgIds = Array.from(
-            ec.service
-                .sync()
-                .name("mantle.party.PartyServices.get#PartyInternalOrgIds")
-                .parameters({partyId: account.partyId})
-                .disableAuthz()
-                .call()?.userOrgIds || []
-        )
-        if (orgIds.includes(organizationPartyId)) operators.push(account.userId)
-    }
-    return operators
+    return usableMembers(groupIds, exceptUserIds, at)
+        .filter(account => organizationsOf(account).includes(organizationPartyId))
+        .map(account => account.userId)
+}
+// The organizations an account administers, as the MANTLE_USER_ORG filter has them
+function organizationsOf(account) {
+    if (!account?.partyId) return []
+    const out = ec.service
+        .sync()
+        .name("mantle.party.PartyServices.get#PartyInternalOrgIds")
+        .parameters({partyId: account.partyId})
+        .disableAuthz()
+        .call()
+    return Array.from(out?.userOrgIds || [])
+}
+// Whom the groups of a person with an account wait for: the employer's operators who may give them (the grants step's rule: of
+// every organization the person works for or starts at later, or holding ADMIN_IDENTITY_GLOBAL), else the members of ADMIN.
+function granters(operation, exceptUserIds) {
+    const operators = identityOperators(operation.organizationPartyId, exceptUserIds)
+    const organizations = identityLib.partyOrganizations(operation.partyId, true)
+    const global = new Set(access.heldBy(operators, [GLOBAL]))
+    const able = operators.filter(userId => {
+        if (global.has(userId)) return true
+        const mine = organizationsOf(one(ACCOUNT, {userId}))
+        return organizations.every(id => mine.includes(id))
+    })
+    if (able.length) return able
+    const administrators = usableMembers(["ADMIN"], exceptUserIds, nowMs()).map(account => account.userId)
+    return administrators.length ? administrators : operators
 }
 // Those of operatorIds who may act on the account, asked as each of them: what retry#LifecycleStep asks of the one who runs it
 const mayActOn = (userId, operatorIds) =>
@@ -1251,12 +1479,25 @@ function accessEnders(operation, exceptUserIds) {
     return enders.length ? enders : operators
 }
 // For the People record of a separation (Employment.js, an HR editor's read): that its access end is still open and whom it waits
-// for, or "" when nothing of the account's waits.
+// for, or "" when nothing of the account's waits; of a person with more accounts the first that waits.
 function accessEndWaits(operationId) {
     const operation = operationId ? one(OPERATION, {userLifecycleOperationId: operationId}) : null
-    if (operation?.statusId !== "UlopAttention") return ""
-    const open = rows(STEP, {userLifecycleOperationId: operationId}).some(
-        step => ["UlstWaiting", "UlstFailed"].includes(step.statusId) && step.stepKind !== "endRelationships"
+    if (!operation) return ""
+    const {sourceReference, kindEnumId} = operation
+    const others = isSeparation(operation)
+        ? rows(OPERATION, {sourceReference, kindEnumId}).filter(other => other.userLifecycleOperationId !== operationId)
+        : []
+    for (const each of [operation, ...others]) {
+        const waits = operationWaits(each)
+        if (waits) return waits
+    }
+    return ""
+}
+function operationWaits(operation) {
+    if (operation.statusId !== "UlopAttention") return ""
+    // what they own waits apart (resourcesWaiting)
+    const open = rows(STEP, {userLifecycleOperationId: operation.userLifecycleOperationId}).some(
+        step => isOpen(step) && step.providerKey === "identity" && step.stepKind !== "endRelationships"
     )
     // a person who works on keeps the account: nothing of it waits
     if (!open || staysOpen(operation)) return ""
@@ -1276,30 +1517,73 @@ function accessEndWaits(operationId) {
               : "Access is still open"
     return state + ": waits for " + (who || "an administrator")
 }
+// For the same record: the kinds of what the person owns that waits for a new owner, in this operation, another of the employer's or a
+// disable of the account, by the name of the kind alone: HR reads no other application's records, so no thing is named or counted. And
+// that some of it could not be looked up. "" for none, and for all but the employer's last separation, or term's end, that stands. Of a
+// person who works on, a disable counts for what the employer's own operation says waits there: the rest is the other organization's.
+// So of a fixed term that ends after a disable that lists all of the employer's, "" is read, as no operation is made for the term then.
+const resourcesWaiting = operationId => kindsWaiting(operationId ? one(OPERATION, {userLifecycleOperationId: operationId}) : null)
+// and for the record of the employment itself, once its fixed term has ended
+const termResourcesWaiting = partyRelationshipId =>
+    kindsWaiting(
+        rows(OPERATION, {sourceReference: termSource(partyRelationshipId)}).find(row => row.statusId !== "UlopWithdrawn")
+    )
+function kindsWaiting(operation) {
+    if (!operation) return ""
+    const {organizationPartyId, sourceReference} = operation
+    const standing = personOperations(operation)
+    const last = standing.find(row => row.organizationPartyId === organizationPartyId && (isSeparation(row) || ofTerm(row)))
+    if (last?.sourceReference !== sourceReference) return ""
+    const stepsOf = found => found.flatMap(row => rows(STEP, {userLifecycleOperationId: row.userLifecycleOperationId}))
+    const own = stepsOf(standing.filter(row => row.organizationPartyId === organizationPartyId && row.isGlobal !== "Y"))
+    const passedOn = new Set(own.filter(step => step.reasonCode === takenOver.reasonCode).map(resourceKey))
+    const worksOn = worksFor(operation).length > 0
+    const disables = stepsOf(standing.filter(row => row.isGlobal === "Y")).filter(
+        step => !worksOn || passedOn.has(resourceKey(step))
+    )
+    const open = own.concat(disables).filter(isOpen)
+    const titles = open.filter(step => step.stepKind === "transfer").map(step => ec.l10n.localize(step.title || "Other"))
+    return [
+        titles.length ? "What they own waits for a new owner: " + Array.from(new Set(titles)).sort().join(", ") : "",
+        open.some(step => step.stepKind === "lookup") ? "Not all of what they own could be looked up" : ""
+    ]
+        .filter(Boolean)
+        .join(" · ")
+}
 // failedToo: a step that failed for another reason tells them too, as one of the date's does, which no one was there to see.
 function notifyOperators(operationId, kind, failedToo = false) {
     const operation = one(OPERATION, {userLifecycleOperationId: operationId})
     const waiting = rows(STEP, {userLifecycleOperationId: operationId}).some(
         step =>
             (step.statusId === "UlstWaiting" && step.reasonCode === "OPERATOR_REQUIRED") ||
-            (step.statusId === "UlstFailed" && (failedToo || step.reasonCode === "IDENTITY_PRIVILEGED"))
+            (step.statusId === "UlstFailed" && (failedToo || waitsForAnother.includes(step.reasonCode)))
     )
     if (!operation || !waiting) return 0
     const actionText = kind === "provision" ? "An account to set up" : "Access to end"
     return tellOperators(operation, operation.organizationPartyId, {kind, actionText}, true)
 }
 // The operators of the organization told of the operation: what for (actionText), the person and the organization. waits: the
-// operation waits for those told, so an access end tells those who may act on the account (accessEnders) and the operation keeps
-// whom; not for a notice about the person's account at another organization.
+// operation waits for those told, so an access end tells those who may act on the account (accessEnders), a hire of a person with
+// an account those who may give it groups (granters), and the operation keeps whom; not for a notice about the person's account at another organization.
 function tellOperators(operation, organizationPartyId, fields, waits = false) {
     const operationId = operation.userLifecycleOperationId
     try {
         const person = operation.partyId ? one(ACCOUNT, {partyId: operation.partyId}) : null
         const exceptUserIds = [ec.user.userId, operation.userId, person?.userId].filter(Boolean)
-        const userIds =
-            waits && fields.kind === "accessEnd" && operation.userId
-                ? accessEnders(operation, exceptUserIds)
-                : identityOperators(organizationPartyId, exceptUserIds)
+        const waitsFor = waits && operation.userId ? {accessEnd: accessEnders, provision: granters}[fields.kind] : null
+        let userIds = waitsFor
+            ? waitsFor(operation, exceptUserIds)
+            : identityOperators(organizationPartyId, exceptUserIds)
+        if (!userIds.length) {
+            ec.logger.warn(
+                "Lifecycle operation " +
+                    operationId +
+                    ": " +
+                    organizationPartyId +
+                    " has no identity operator to tell, so the members of ADMIN are"
+            )
+            userIds = usableMembers(["ADMIN"], exceptUserIds, nowMs()).map(account => account.userId)
+        }
         if (!userIds.length) {
             ec.logger.warn("Lifecycle operation " + operationId + ": no identity operator to tell")
             return 0
@@ -1310,7 +1594,11 @@ function tellOperators(operation, organizationPartyId, fields, waits = false) {
                 value.setFields({userLifecycleOperationId: operationId, waitsForUserIds: userIds.join(",")}, true, null, null)
                 value.update()
             })
-        ec.makeNotificationMessage()
+        const notice = ec.makeNotificationMessage()
+        // found again when the operation waits no more (operatorNoticesRead); one of things to hand on is about what waits for a new
+        // owner, so it stays until it is read
+        if (waits && fields.kind !== "handOver") notice.record(OPERATION, operationId)
+        notice
             .topic(OPERATOR_TOPIC)
             .message({
                 operationId,
@@ -1345,6 +1633,8 @@ function requestProvisioning(p) {
         )
     )
     if (!ids.length) throw new Error("Name the access the account is proposed")
+    const outside = ec.resource.script("component://mr-mantle/service/mantle/party/CustomerAccounts.js").againstStaff(ids)
+    if (outside) return refused("OUTSIDE_GROUP", outside)
     // each a registered bundle the caller may give, by Admin's delegation rule (its delegable permission held; never ADMIN or a
     // privileged group, which an invitation never gives), so a direct call proposes no more than the app's own entry (P7 review)
     const privileged = new Set(Array.from(UserSecurityChecks.privilegedGroups()))
@@ -1359,13 +1649,14 @@ function requestProvisioning(p) {
             return refused("GRANT_NOT_YOURS", (bundle.description || groupId) + " is not yours to give")
     }
     const org = change.organizationPartyId
-    const account = one(ACCOUNT, {partyId: change.partyId})
+    const partyId = personOf(change)
+    const account = one(ACCOUNT, {partyId})
     const runNow = canOperate(org) && account?.userId !== ec.user.userId
     const reasonText = text(p.reason).slice(0, 255) || "Hired"
     const operation = recordWrite(() =>
         newOperation({
             userId: account?.userId || null,
-            partyId: change.partyId,
+            partyId,
             kindEnumId: "UlkProvision",
             organizationPartyId: org,
             effectiveDate: change.effectiveDate,
@@ -1404,17 +1695,13 @@ function requestProvisioning(p) {
         attemptCount: 0,
         reason: account ? "Has an account" : "Sent with the invitation"
     })
+    const noAddress = account ? null : invitationAddress(change, partyId).problem
     let accountOutcome
     // a person hired again whose account closed with a separation: an operator restores it
     if (account && closedAt(account, ms(change.effectiveDate)))
         accountOutcome = {statusId: "UlstWaiting", attemptCount: 0, reasonCode: "OPERATOR_REQUIRED", reason: closedText(account)}
     else if (account) accountOutcome = {statusId: "UlstSkipped", reason: "Has the account " + (account.username || account.userId)}
-    else if (!workAddress(change.partyId))
-        accountOutcome = {
-            statusId: "UlstFailed",
-            reasonCode: "NO_EMAIL",
-            reason: "No work email: add one to the person, then retry"
-        }
+    else if (noAddress) accountOutcome = {statusId: "UlstFailed", reasonCode: "NO_EMAIL", reason: noAddress}
     else accountOutcome = stepOutcome(operation, "invite", runNow, reasonText)
     record(
         2,
@@ -1441,10 +1728,10 @@ function requestProvisioning(p) {
     const statusId = recordWrite(() => refreshStatus(operationId))
     recordWrite(() => recordOnChange(change, operationId))
     notifyOperators(operationId, "provision")
-    ec.logger.info("Provisioning " + operationId + " of " + partyName(change.partyId) + " (" + statusId + ") for a People hire")
+    ec.logger.info("Provisioning " + operationId + " of " + partyName(partyId) + " (" + statusId + ") for a People hire")
     return {applied: true, reasonCode: null, reason: null, operationId, statusId, retried: false}
 }
-// The internal organizations the person works for at the date other than the one, by any membership relationship.
+// The internal organizations the person works for at the date other than the one, by any membership relationship; no household.
 function otherOrganizations(partyId, organizationPartyId, at) {
     const ids = rows(RELATIONSHIP, {fromPartyId: partyId})
         .filter(
@@ -1454,48 +1741,85 @@ function otherOrganizations(partyId, organizationPartyId, at) {
                 (ms(row.thruDate) ?? Infinity) > at
         )
         .map(row => row.toPartyId)
-    return Array.from(new Set(ids)).filter(id => !!one("mantle.party.PartyRole", {partyId: id, roleTypeId: "OrgInternal"}))
+    return Array.from(new Set(ids)).filter(
+        id => !!one("mantle.party.PartyRole", {partyId: id, roleTypeId: "OrgInternal"}) && !isHousehold(id)
+    )
 }
-// The internal organizations a separated person works for from the separation's date on: another one, or the employer that hired
-// them again.
+// The internal organizations a separated person works for from the separation's date on: another one, or the employer that has
+// them back, as an employee or in any relationship that begins on the date or later (a contractor's). A separation ends their
+// other relationships with the employer; the end of a term does not, so one that goes on counts too.
 function worksFor(operation) {
-    const at = Math.max(ms(operation.effectiveDate) ?? 0, nowMs())
-    const hiredAgain = rows(RELATIONSHIP, {
-        relationshipTypeEnumId: "PrtEmployee",
-        fromPartyId: operation.partyId,
-        toPartyId: operation.organizationPartyId
-    }).some(row => (ms(row.thruDate) ?? Infinity) > at)
+    const date = ms(operation.effectiveDate) ?? 0
+    const at = Math.max(date, nowMs())
+    const hiredAgain = relationshipsTo(operation.partyId, operation.organizationPartyId, at).some(
+        row => ofTerm(operation) || isHandOver(operation) || row.relationshipTypeEnumId === "PrtEmployee" || beginsFrom(row, date)
+    )
     return otherOrganizations(operation.partyId, operation.organizationPartyId, at).concat(
         hiredAgain ? [operation.organizationPartyId] : []
     )
 }
-// Why a separated person's account stays open, else null. Only a separation closes it: no fixed term's end does.
+// Why the account of a person whose separation or fixed term's end comes stays open, else null.
 function staysOpen(operation) {
     const works = worksFor(operation).map(partyName).join(", ")
     return works ? "Works for " + works + ": the account stays open until they are separated there" : null
 }
+const accessEndKey = change => "people-access-end-" + change.employmentChangeId
+// The person's accounts that are open, in a fixed order: a merge may leave more than one, and the end of an employment is of each
+const openAccounts = partyId =>
+    rows(ACCOUNT, {partyId})
+        .filter(account => !closedAt(account, null))
+        .sort((a, b) => a.userId.localeCompare(b.userId))
 // request#AccessEnd: a separation applied.
 function requestAccessEnd(p) {
     const change = peopleChange(p, ["EckSeparation"])
-    const account = one(ACCOUNT, {partyId: change.partyId})
-    if (!account) return refused("NO_ACCOUNT", "The person has no account: there is no access to end")
-    const operationKey = text(p.operationKey).slice(0, 255) || "people-access-end-" + change.employmentChangeId
+    const partyId = personOf(change)
+    const open = openAccounts(partyId)
+    const accounts = open.length ? open : rows(ACCOUNT, {partyId}).slice(0, 1)
+    if (!accounts.length) return refused("NO_ACCOUNT", "The person has no account: there is no access to end")
+    const operationKey = text(p.operationKey).slice(0, 255) || accessEndKey(change)
     const earlier = earlierAnswer(change, operationKey)
     if (earlier) return earlier
+    const operates = canOperate(change.organizationPartyId)
+    return endEachAccess(change, accounts, operationKey, account => {
+        const runNow = operates && account.userId !== ec.user.userId
+        // an account the operator may not act on: its steps wait for someone who may, and the operators are told (notifyOperators)
+        return {runNow, held: runNow ? frameworkIdentity().heldBeyond(account.userId) : null, reason: text(p.reason)}
+    })[0]
+}
+// An operation for each account: the first has the key, and the change names it; the key of another one names its account too, so
+// that a repeat of the request answers the first.
+function endEachAccess(change, accounts, operationKey, how) {
+    const ended = accounts.map(account => {
+        const first = !one(OPERATION, {operationKey})
+        const ofAccount = ":" + account.userId
+        const key = first ? operationKey : operationKey.slice(0, 255 - ofAccount.length) + ofAccount
+        return endAccess(change, account, {...how(account), operationKey: key, first})
+    })
+    // what they own, of these and of a separation at another employer, for which this one changes what stays with them
+    const made = ended.map(out => out.operationId)
+    const others = made.length ? standingSeparations(one(OPERATION, {userLifecycleOperationId: made[0]})) : []
+    for (const operationId of made) readOnCommit(operationId, true)
+    for (const operationId of others.filter(id => !made.includes(id))) readOnCommit(operationId)
+    return ended
+}
+// The access end of a separation recorded, and its steps run now (runNow), left to an identity operator, or, for an account the one
+// who ends it may not act on (held, the reason), to one who may.
+function endAccess(change, account, {operationKey, first, runNow, held, reason, requestedByUserId = ec.user.userId}) {
     const org = change.organizationPartyId
     const at = ms(change.effectiveDate) ?? nowMs()
     const future = at > nowMs()
     const closes = change.closeAccount === "Y"
-    const runNow = canOperate(org) && account.userId !== ec.user.userId
-    const reasonText = text(p.reason).slice(0, 255) || "Separated"
+    const home = atHome(account.partyId)
+    const reasonText = reason.slice(0, 255) || "Separated"
     const operation = recordWrite(() =>
         newOperation({
             userId: account.userId,
-            partyId: change.partyId,
+            partyId: account.partyId,
             kindEnumId: "UlkOrgRemoval",
             organizationPartyId: org,
             effectiveDate: change.effectiveDate,
-            reason: text(p.reason) || null,
+            reason: reason || null,
+            requestedByUserId,
             sourceReference: peopleSource(change.employmentChangeId),
             accountRevision: stamp(account),
             statusId: at > nowMs() ? "UlopScheduled" : "UlopCompleted",
@@ -1520,15 +1844,15 @@ function requestAccessEnd(p) {
                 )
             )
         )
-    // the employer's other relationships of the person (the employment itself ended with the separation)
-    const others = relationshipsTo(change.partyId, org, at)
+    // the employer's other relationships of the person (the employment itself ended with the separation), not one that has them back
+    const others = relationshipsTo(account.partyId, org, at).filter(row => !beginsFrom(row, at))
     record(
         "endRelationships",
         others.length
             ? stepOutcome(operation, "endRelationships", runNow, reasonText)
             : {statusId: "UlstDone", reason: "The employment ended with the separation"}
     )
-    const elsewhere = otherOrganizations(change.partyId, org, Math.max(at, nowMs()))
+    const elsewhere = worksFor(operation)
     if (elsewhere.length && !future)
         record("endMemberships", {
             statusId: "UlstSkipped",
@@ -1540,7 +1864,7 @@ function requestAccessEnd(p) {
         const kindsOnDate = (closes ? ["endDate", "revokeAccess", "disableAccount"] : []).concat("endMemberships")
         const decided =
             runNow &&
-            !frameworkIdentity().heldBeyond(account.userId) &&
+            !held &&
             !kindsOnDate.some(stepKind => pathRefusal(operation, stepKind))
         for (const stepKind of kindsOnDate)
             record(stepKind, {
@@ -1558,16 +1882,14 @@ function requestAccessEnd(p) {
     } else {
         // now: the access revoked first, so it stays revoked whatever follows; for a later date the account's end date
         const kindsInOrder = future
-            ? (closes ? ["endDate"] : []).concat("endMemberships")
-            : closes
+            ? (closes && !home ? ["endDate"] : []).concat("endMemberships")
+            : closes && !home
               ? ["revokeAccess", "disableAccount", "endMemberships"]
               : ["revokeSessions", "endMemberships"]
         // ending the sessions now needs the operator's sign-in in the last five minutes (require#RecentAuth in
         // revoke#AccountAccess); without it the account's steps wait for an operator, as for an HR editor without identity
         // rights, and the separation itself is never refused
         const accessNow = runNow && (future || recentSignIn())
-        // an account the operator may not act on: its steps wait for someone who may, and the operators are told (notifyOperators)
-        const held = runNow ? frameworkIdentity().heldBeyond(account.userId) : null
         const openText = {
             revokeSessions: "the person stays signed in",
             revokeAccess: "the person stays signed in and their keys work",
@@ -1590,13 +1912,14 @@ function requestAccessEnd(p) {
                       : stepOutcome(operation, stepKind, accessNow, reasonText)
             )
         }
-        // done on the date (closeDueAccounts)
+        if (closes && home && !future) record("disableAccount", keptOpen)
+        // done on the date (closeDueAccounts), when the account is asked about again
         if (future && closes)
             for (const stepKind of ["revokeAccess", "disableAccount"])
                 record(stepKind, {statusId: "UlstScheduled", attemptCount: 0, reason: "On " + timeText(at)})
     }
     const statusId = recordWrite(() => refreshStatus(operationId))
-    recordWrite(() => recordOnChange(change, operationId))
+    if (first) recordWrite(() => recordOnChange(change, operationId))
     notifyOperators(operationId, "accessEnd")
     ec.logger.warn(
         "Access end " + operationId + " of " + userName(account.userId) + " (" + statusId + ") for a People separation"
@@ -1604,21 +1927,320 @@ function requestAccessEnd(p) {
     return {applied: true, reasonCode: null, reason: null, operationId, statusId, retried: false}
 }
 
-// ===== the accounts of separations whose date has come =====
+// ===== the end of a fixed term =====
+// A fixed term is an employment whose end HR set (Employment.termEndDate, the relationship's thruDate still): one that ended in
+// any other way, as by an operator's End of the membership or an import, closes nothing here. With no separation it closes the
+// person's account on the date as a separation does, unless it is extended or renewed by then. The person signs in until that
+// date: no end date is set on the account ahead of it, as a separation's is. People's daily job sets the close some days ahead
+// (mantle@term-end-notice-days): an operation of the employer with the closing steps for the date, which closeDueAccounts runs,
+// or skips for a person who works on, and tells the employer's HR editors (PeopleTermEnding) and identity operators, once. No
+// account is closed without that notice: the steps of a term first seen once it has ended (entered late, or the job did not run)
+// wait for an identity operator. A term that ended more than TERM_LOOK_BACK_DAYS ago with no operation is only logged. An
+// operation whose term was moved, or ended by a separation, which says itself what becomes of the account, is withdrawn; when the
+// account closed with it before the term was extended, the operators are told that the person works again. A person with no
+// account, or one closed by then, and one who works for an internal organization from the date on have nothing to close: what the
+// employer's own of theirs is waits in a hand-over (handOverOfTerm). With employments given, only the terms of those.
+const DAY = 86400000
+// how long after its end a term is still seen here
+const TERM_LOOK_BACK_DAYS = 90
+const EMPLOYMENT = "mantle.humanres.employment.Employment"
+function noticeDays() {
+    const days = Number(ec.factory.getConfValue("mantle@term-end-notice-days"))
+    if (!Number.isInteger(days) || days < 1) throw new Error("mantle@term-end-notice-days is not a count of days, at least 1")
+    return days
+}
+const separationsOf = partyRelationshipId =>
+    rows(CHANGE, {partyRelationshipId, changeKindEnumId: "EckSeparation", statusId: "EchApplied"})
+const separated = partyRelationshipId => separationsOf(partyRelationshipId).length > 0
+// whether the employment's separation was recorded at the time or later
+const separatedSince = (partyRelationshipId, at) => separationsOf(partyRelationshipId).some(row => ms(row.appliedDate) >= at)
+// a separation of the employment that still waits for its approval: it decides what becomes of the account
+const separationAsked = partyRelationshipId =>
+    rows(CHANGE, {partyRelationshipId, changeKindEnumId: "EckSeparation", statusId: "EchRequested"}).length > 0
+// When the fixed term ends (milliseconds), null for an employment that has none
+function termEndOf(relationship) {
+    const at = ms(relationship?.thruDate)
+    if (at == null) return null
+    const employment = one(EMPLOYMENT, {partyRelationshipId: relationship.partyRelationshipId})
+    return ms(employment?.termEndDate) === at ? at : null
+}
+// What keeps an account from being closed by the daily job, which acts for nobody in particular: a privileged group, a sealed
+// permission or an administrators' group, as heldBeyond answers for a user who has none of them. Null for an ordinary account.
+const heldFromAll = userId => ec.artifactExecution.runAsSystem(() => frameworkIdentity().heldBeyond(userId))
+function scheduleTermEnds(partyRelationshipIds = []) {
+    const only = new Set(partyRelationshipIds)
+    const failedList = []
+    const result = {scheduled: 0, failedList}
+    const each = (partyRelationshipId, action) => {
+        if (only.size && !only.has(partyRelationshipId)) return
+        ec.message.pushErrors()
+        try {
+            ec.transaction.runRequireNew(null, "Error setting the end of employment " + partyRelationshipId, () => recordWrite(action))
+            if (ec.message.hasError()) throw new Error(ec.message.getErrorsString())
+        } catch (error) {
+            ec.logger.error("The end of employment " + partyRelationshipId + " was not set: " + error.message)
+            failedList.push({partyRelationshipId, message: String(error.message)})
+        } finally {
+            ec.message.clearErrors()
+            ec.message.popErrors()
+        }
+    }
+    const now = nowMs()
+    const lookBack = now - TERM_LOOK_BACK_DAYS * DAY
+    const set = Array.from(
+        find(OPERATION)
+            .condition("kindEnumId", "in", ["UlkOrgRemoval", "UlkHandOver"])
+            .condition("statusId", "in", ["UlopScheduled", "UlopAttention", "UlopCompleted"])
+            .condition("sourceReference", "like", termSource("%"))
+            .condition("effectiveDate", ">", iso(lookBack))
+            .list()
+    )
+    for (const operation of set) {
+        const partyRelationshipId = separatedEmployment(operation)
+        const moved = termEndOf(one(RELATIONSHIP, {partyRelationshipId})) !== ms(operation.effectiveDate)
+        const done = isHandOver(operation) ? operation.statusId === "UlopCompleted" : termDone(operation)
+        if (done ? moved && closedByTerm(operation) : moved || separated(partyRelationshipId))
+            each(partyRelationshipId, () =>
+                withdrawTermEnd(operation, moved ? "The term's end moved" : "A separation ends the employment")
+            )
+    }
+    let days
+    try {
+        days = noticeDays()
+    } catch (error) {
+        ec.logger.error("The fixed terms that end soon were not read: " + error.message)
+        failedList.push({message: String(error.message)})
+        return result
+    }
+    // of the older ones those of a year, so that the log names what somebody may still decide
+    const ending = Array.from(
+        find(RELATIONSHIP)
+            .condition("relationshipTypeEnumId", "PrtEmployee")
+            .condition("thruDate", ">", iso(now - 365 * DAY))
+            .condition("thruDate", "<=", iso(now + days * DAY))
+            .list()
+    )
+    const older = []
+    for (const row of ending)
+        each(row.partyRelationshipId, () => {
+            const closings = termClosings(row)
+            if (closings.length && ms(row.thruDate) <= lookBack) older.push(row.partyRelationshipId)
+            else
+                for (const fields of closings) {
+                    scheduleTermEnd(row, fields)
+                    result.scheduled++
+                }
+        })
+    if (older.length)
+        ec.logger.warn(
+            "Fixed terms that ended more than " +
+                TERM_LOOK_BACK_DAYS +
+                " days ago with the person's account open, for an identity operator to look at: employments " +
+                older.join(", ")
+        )
+    return result
+}
+// The operations that close the person's accounts with the term, as fields, one for each that is open; none when the employment is
+// no fixed term, has them already or has nothing to close. One that this term closed before its end moved, and that is closed still on
+// its new end, has one too when things of the person waited then: they are listed again. Not before that day, as an operation made
+// ahead for a closed account has nothing to do, and one restored in the meantime would then stay open at the end.
+function termClosings(employment) {
+    const {partyRelationshipId, fromPartyId: partyId, toPartyId: organizationPartyId} = employment
+    const at = termEndOf(employment)
+    if (at == null || at <= (ms(employment.fromDate) ?? -Infinity) || separated(partyRelationshipId)) return []
+    const operation = {
+        partyId,
+        kindEnumId: "UlkOrgRemoval",
+        organizationPartyId,
+        effectiveDate: iso(at),
+        reason: "Fixed term ended",
+        sourceReference: termSource(partyRelationshipId),
+        statusId: at > nowMs() ? "UlopScheduled" : "UlopAttention"
+    }
+    const set = termOperations(operation).map(row => row.userId)
+    const accounts = rows(ACCOUNT, {partyId})
+        .filter(account => !set.includes(account.userId))
+        .filter(account =>
+            closedAt(account, null) ? at <= nowMs() && waitedBefore(operation, account.userId) : !closedAt(account, at)
+        )
+        .sort((a, b) => a.userId.localeCompare(b.userId))
+    if (!accounts.length || staysOpen(operation)) return []
+    return accounts.map(account => ({...operation, userId: account.userId, accountRevision: stamp(account)}))
+}
+const waitedBefore = ({sourceReference, kindEnumId}, userId) =>
+    rows(OPERATION, {sourceReference, kindEnumId, userId, statusId: "UlopWithdrawn"}).some(
+        ({userLifecycleOperationId}) =>
+            rows(STEP, {userLifecycleOperationId, stepKind: "transfer", reasonCode: "WITHDRAWN"}).length > 0
+    )
+// The operations of the term that stand, for the same end
+const termOperations = ({sourceReference, kindEnumId, effectiveDate}) =>
+    rows(OPERATION, {sourceReference, kindEnumId}).filter(
+        row => row.statusId !== "UlopWithdrawn" && ms(row.effectiveDate) === ms(effectiveDate)
+    )
+// HR is told of the employment once, the operators of each account
+function scheduleTermEnd(employment, fields) {
+    const at = ms(fields.effectiveDate)
+    const late = at <= nowMs()
+    const told = termOperations(fields).length > 0
+    const operation = newOperation(fields)
+    const closed = closedAt(one(ACCOUNT, {userId: fields.userId}), null)
+    const [statusId, reason] = closed
+        ? ["UlstSkipped", "The account is closed already"]
+        : late
+          ? [
+                "UlstWaiting",
+                "The term had ended when it was first seen, and nobody was told before: waiting for an identity operator"
+            ]
+          : ["UlstScheduled", "On " + timeText(at) + ", unless the person is hired on or works for another organization then"]
+    // a membership given from the end on is not the term's
+    const named = currentMemberships(fields.userId, at)
+        .filter(row => ms(row.fromDate) < at)
+        .map(periodOf)
+    ;["endDate", "revokeAccess", "disableAccount", "endMemberships"].forEach((stepKind, index) =>
+        makeStep(operation.userLifecycleOperationId, index + 1, {
+            stepKind,
+            title: stepTitles[stepKind],
+            statusId,
+            attemptCount: 0,
+            reasonCode: statusId === "UlstWaiting" ? "OPERATOR_REQUIRED" : null,
+            reason,
+            ...(stepKind === "endMemberships" && {membershipEndsJson: JSON.stringify(named)})
+        })
+    )
+    // nothing to say of an account that is closed: of what the person owns the operators are told when it is looked up
+    if (closed) {
+        refreshStatus(operation.userLifecycleOperationId)
+        return
+    }
+    const day = lib.dateText(employment.thruDate)
+    const noticeText = late
+        ? "Fixed term ended " + day + ", and the account is open until an identity operator closes it"
+        : heldFromAll(fields.userId)
+          ? "Fixed term ends " + day + ", and the account then waits for someone who may close it, unless they are hired on"
+          : atHome(fields.partyId)
+            ? "Fixed term ends " + day + ", and the account then stays open without what this work gave it, unless they are hired on"
+            : "Fixed term ends " + day + ", and the account closes unless they are hired on"
+    tellOperators(operation, fields.organizationPartyId, {kind: late ? "accessEnd" : "termEnd", actionText: noticeText}, late)
+    if (!told) tellHrEditors(operation, employment.partyRelationshipId, noticeText)
+    ec.logger.info(
+        "Lifecycle operation " + operation.userLifecycleOperationId + " of " + userName(fields.userId) + ": " + noticeText
+    )
+}
+// Whether the account closed with the term and is closed still
+function closedByTerm({userLifecycleOperationId, userId}) {
+    const account = one(ACCOUNT, {userId})
+    return (
+        !!account &&
+        closedAt(account, null) &&
+        rows(STEP, {userLifecycleOperationId, stepKind: "disableAccount", statusId: "UlstDone"}).length > 0
+    )
+}
+// Whether the term's end has nothing left to do for the account. What the person owned may wait for a new owner still.
+const termDone = operation =>
+    operation.statusId === "UlopCompleted" ||
+    ((ms(operation.effectiveDate) ?? 0) <= nowMs() &&
+        !rows(STEP, {userLifecycleOperationId: operation.userLifecycleOperationId, providerKey: "identity"}).some(
+            step => isOpen(step) || step.statusId === "UlstScheduled"
+        ))
+// The steps not done are skipped. The operators where the person works again are told of an account that closed with the term; HR
+// and the employer's operators of one that stays open after an employment which ends in another way, by an End in Admin. What waited
+// here for a new owner stays with a person who works on, waits in a separation that stands, which is looked at again for it, or is
+// listed at the term's new end (termClosings, handOverOfTerm). Of a hand-over there is no account to tell of.
+function withdrawTermEnd(operation, why) {
+    const {userLifecycleOperationId, userId} = operation
+    const works = closedByTerm(operation) ? worksFor(operation) : []
+    // one that is done stands, unless the employer has the person back
+    if (!isHandOver(operation) && termDone(operation) && !works.includes(operation.organizationPartyId)) return
+    for (const step of rows(STEP, {userLifecycleOperationId}).filter(step => step.statusId !== "UlstDone"))
+        keepOnStep(step, {statusId: "UlstSkipped", reasonCode: "WITHDRAWN", reason: why})
+    const value = ec.entity.makeValue(OPERATION)
+    value.setFields({userLifecycleOperationId, statusId: "UlopWithdrawn"}, true, null, null)
+    value.update()
+    operatorNoticesRead(operation)
+    for (const operationId of standingSeparations(operation)) readOnCommit(operationId)
+    if (isHandOver(operation)) return
+    for (const organizationPartyId of works)
+        tellOperators(operation, organizationPartyId, {
+            kind: "accountClosed",
+            actionText: "An account that is closed, of a person who works again",
+            accountUserId: userId
+        })
+    const partyRelationshipId = separatedEmployment(operation)
+    const employment = one(RELATIONSHIP, {partyRelationshipId})
+    const account = one(ACCOUNT, {userId})
+    if (employment?.thruDate == null || termEndOf(employment) != null || separated(partyRelationshipId)) return
+    if (!account || closedAt(account, null) || worksFor({...operation, effectiveDate: employment.thruDate}).length) return
+    const noticeText =
+        "Employment ends " +
+        lib.dateText(employment.thruDate) +
+        " without a separation, and the account stays open until an identity operator closes it"
+    tellOperators(operation, operation.organizationPartyId, {kind: "termEnd", actionText: noticeText})
+    // once for the employment, with the last of the person's open accounts
+    const more = termOperations(operation).some(other => !closedAt(one(ACCOUNT, {userId: other.userId}) || {disabled: "Y"}, null))
+    if (!more) tellHrEditors(operation, partyRelationshipId, noticeText)
+}
+// The employer's HR editors told of a fixed term that ends, never the person: those among its staff, else those who administer it
+// from another organization, as a parent's. A failure is logged and the operation stays.
+function tellHrEditors(operation, partyRelationshipId, noticeText) {
+    try {
+        const {holdersOf} = ec.resource.script("component://mr-mantle/service/mantle/approval/Approvals.js")
+        const at = nowMs()
+        const partyIds = holdersOf("PEOPLE_HR_EDIT", operation.organizationPartyId, at).filter(id => id !== operation.partyId)
+        const userIds = partyIds.length
+            ? Array.from(find(ACCOUNT).condition("partyId", "in", partyIds).list())
+                  .filter(account => usable(account, at))
+                  .map(account => account.userId)
+            : []
+        if (!userIds.length) userIds.push(...holdersFor("PEOPLE_HR_EDIT", operation.organizationPartyId, [operation.userId]))
+        if (!userIds.length) {
+            ec.logger.warn("No HR editor to tell of the end of employment " + partyRelationshipId + ": " + noticeText)
+            return
+        }
+        ec.makeNotificationMessage()
+            .topic("PeopleTermEnding")
+            .message({
+                partyId: operation.partyId,
+                partyRelationshipId,
+                personName: lib.partyName(operation.partyId, {stored: true}),
+                organizationName: partyName(operation.organizationPartyId),
+                noticeText
+            })
+            .userIds(userIds)
+            .send()
+    } catch (error) {
+        ec.logger.error("The HR editors were not told of the end of employment " + partyRelationshipId + ": " + error.message)
+    }
+}
+
+// ===== the accounts of separations and fixed terms whose date has come =====
 // The steps an access end set for its date (revokeAccess and disableAccount, UlstScheduled) run once it has come, by People's
 // daily job (PeopleServices.apply#DueAssignments), each operation in its own transaction, a failing one logged and the others
-// done. Who may decided it when the account's end date was set (the endDate step), and sign-in has stopped by that date already:
-// an account whose end date no one set yet, and one restored or given an end date of its own since, wait for an identity
+// done. Of a separation, who may decided it when the account's end date was set (the endDate step), and sign-in has stopped by
+// that date already. Of a fixed term nobody decided and sign-in goes on until this runs: an account the job may not close
+// (heldFromAll) waits for someone who may act on it, and a term with a separation that waits for its approval waits for that. An
+// account whose end date no one set yet, and one restored or given an end date of its own since, wait for an identity
 // operator. A person who works for an internal organization then keeps the account, and the end date the separation set is
 // taken back; the operators where they work are told which groups they lost, and of an account that is closed for another reason,
 // which stays as it is. When they worked for another one as the separation was recorded, the end date and the memberships are set
-// for the date too, and done here when they no longer do. The operators are told once of a step that waits for them or failed,
-// which one of them runs again: the next day takes up only an operation that broke as a whole, which is in the log and in
-// failedList. With employments (partyRelationshipIds) given, only the separations of those.
+// for the date too, and done here when they no longer do. The operators are told once of a step that waits for them or failed.
+// The next day tries a failed step again, as one of them may before, MOST_TRIES times in all, and takes up an operation that broke as a whole, which is
+// in the log and in failedList. With employments (partyRelationshipIds) given, only the separations of those.
+const retriedKinds = closingKinds.concat("endMemberships")
+// how often the daily job tries a step before it waits for an identity operator, who is told once
+const MOST_TRIES = 14
+// a step of the date that failed for itself or for the administration path, not one that is another operator's to run
+const failedOnDate = (operation, step) =>
+    step.statusId === "UlstFailed" &&
+    ["STEP_FAILED", "ADMINISTRATION_PATH"].includes(step.reasonCode) &&
+    retriedKinds.includes(step.stepKind) &&
+    (isTermEnd(operation) || (isSeparation(operation) && ms(operation.effectiveDate) > ms(operation.requestedDate)))
 function closeDueAccounts(partyRelationshipIds = []) {
     const only = new Set(partyRelationshipIds)
     const scheduled = [
-        ...Array.from(find(STEP).condition("statusId", "UlstScheduled").list()),
+        ...Array.from(find(STEP).condition("statusId", "UlstScheduled").list()).filter(step => step.stepKind !== "pause"),
+        ...Array.from(find(STEP).condition("statusId", "UlstFailed").condition("stepKind", "in", retriedKinds).list()).filter(step =>
+            failedOnDate(one(OPERATION, {userLifecycleOperationId: step.userLifecycleOperationId}), step)
+        ),
         // one with nothing left for the date, whose status is brought up to it
         ...rows(OPERATION, {kindEnumId: "UlkOrgRemoval", statusId: "UlopScheduled"})
     ]
@@ -1642,17 +2264,132 @@ function closeDueAccounts(partyRelationshipIds = []) {
             ec.message.popErrors()
         }
     }
+    readDueResources(only, failedList)
+    runDuePauses(only, failedList)
     return {closed, failedList}
 }
-// the employment that ended with the separation an access end is of
+// The participants' pauses set for a date that has come, each run as the operator who asked for the operation, so that the owner's
+// own permission applies; for one who cannot sign in now it waits for an identity operator. One that fails is tried again each day,
+// MOST_TRIES times in all, and then waits for them; they are told once when it fails and once when it waits. A person whose account
+// is open again, or who works for an internal organization again, keeps their schedules running. A disable whose date has come is
+// brought up to it here, with or without a pause. Each operation is done on its own, as in closeDueAccounts. The pauses of a leaver
+// (readLeaverResources) run once their access is ended, as an operator who ended it (pausesAs).
+const duePause = (operation, step) =>
+    step.statusId === "UlstScheduled" ||
+    (step.statusId === "UlstFailed" && step.reasonCode === "STEP_FAILED" && ms(operation.effectiveDate) > ms(operation.requestedDate))
+function runDuePauses(only, failedList) {
+    const due = [
+        ...rows(STEP, {stepKind: "pause", statusId: "UlstScheduled"}),
+        ...rows(STEP, {stepKind: "pause", statusId: "UlstFailed"}),
+        ...rows(OPERATION, {kindEnumId: "UlkDisable", statusId: "UlopScheduled"})
+    ]
+    for (const operationId of new Set(due.map(row => row.userLifecycleOperationId))) {
+        ec.message.pushErrors()
+        try {
+            ec.transaction.runRequireNew(null, "Error running the pauses of lifecycle operation " + operationId, () =>
+                runPausesOf(operationId, only)
+            )
+            if (ec.message.hasError()) throw new Error(ec.message.getErrorsString())
+        } catch (error) {
+            ec.logger.error("The pauses of lifecycle operation " + operationId + " were not done: " + error.message)
+            failedList.push({operationId, message: String(error.message)})
+        } finally {
+            ec.message.clearErrors()
+            ec.message.popErrors()
+        }
+    }
+}
+function runPausesOf(operationId, only) {
+    const operation = one(OPERATION, {userLifecycleOperationId: operationId})
+    if (!operation || (ms(operation.effectiveDate) ?? 0) > nowMs()) return
+    if (only.size && !rows(RELATIONSHIP, {fromPartyId: operation.partyId}).some(row => only.has(row.partyRelationshipId))) return
+    const account = one(ACCOUNT, {userId: operation.userId})
+    const stays =
+        operation.isGlobal === "Y"
+            ? account && !closedAt(account, null) && "The account is open"
+            : staysOpen(operation) || (atHome(operation.partyId) ? keptOpen.reason : null)
+    // every pause runs before the first of these rows is written: each has a transaction of its own
+    const outcomes = rows(STEP, {userLifecycleOperationId: operationId, stepKind: "pause"})
+        .filter(step => duePause(operation, step))
+        .map(step => ({
+            step,
+            outcome: stays ? {statusId: "UlstSkipped", reasonCode: null, reason: stays} : duePauseOutcome(operation, step)
+        }))
+        .filter(({outcome}) => outcome)
+    recordWrite(() => {
+        for (const {step, outcome} of outcomes)
+            keepOnStep(step, {
+                reasonCode: null,
+                ...outcome,
+                attemptCount: Number(step.attemptCount || 0) + (stays ? 0 : 1),
+                lastAttemptDate: ec.user.nowTimestamp,
+                completedDate: outcome.statusId === "UlstDone" ? ec.user.nowTimestamp : null
+            })
+        refreshStatus(operationId)
+        const news = ({step, outcome}) =>
+            outcome.statusId !== step.statusId && ["UlstFailed", "UlstWaiting"].includes(outcome.statusId)
+        if (outcomes.some(news)) notifyOperators(operationId, "accessEnd", true)
+    })
+}
+// null: not yet
+function duePauseOutcome(operation, step) {
+    const waiting = reason => ({statusId: "UlstWaiting", reasonCode: "OPERATOR_REQUIRED", reason: reason.slice(0, 1000)})
+    const userIds = pausesAs(operation, step)
+    if (!userIds) return null
+    // of a leaver the owner's log says with it for what the user it names runs it
+    const source = fromPeople(operation) ? " (lifecycle operation " + operation.userLifecycleOperationId + ")" : ""
+    const reasonText = text(operation.reason).slice(0, 200) + source || null
+    let outcome = null
+    for (const userId of userIds) {
+        outcome = lib.inLogin(
+            userId,
+            () => runPause(operation, step, reasonText),
+            () => null
+        )
+        if (outcome) break
+    }
+    if (!outcome)
+        outcome = waiting(
+            fromPeople(operation)
+                ? "No operator who may pause these can sign in now"
+                : "The operator who asked cannot sign in now"
+        )
+    const tries = Number(step.attemptCount || 0) + 1
+    return outcome.statusId === "UlstFailed" && tries >= MOST_TRIES
+        ? waiting("Failed " + tries + " times, and is not tried again by itself: " + outcome.reason)
+        : outcome
+}
+// As whom a pause of the date runs, in turn: of a disable the operator who asked. Of a leaver one who holds the owner's permission: who
+// asked, or ended the access, then those the system asks what the leaver owns (resourceAskers); null while the access is not ended.
+function pausesAs(operation, step) {
+    if (!fromPeople(operation)) return [operation.requestedByUserId]
+    const account = rows(STEP, {userLifecycleOperationId: operation.userLifecycleOperationId, providerKey: "identity"}).filter(
+        row => endsAccess.includes(row.stepKind)
+    )
+    if (account.some(isOpen)) return null
+    const enders = account.filter(row => row.statusId === "UlstDone").map(row => row.lastAttemptByUserId)
+    const userIds = [operation.requestedByUserId, ...enders, ...resourceAskers(operation)].filter(Boolean)
+    return access.heldBy(Array.from(new Set(userIds)), step.requiredPermission ? [step.requiredPermission] : [])
+}
+// the employment that ended with the separation an access end is of, or whose fixed term did
 function separatedEmployment(operation) {
-    const employmentChangeId = text(operation.sourceReference).replace(peopleSource(""), "")
-    return one(CHANGE, {employmentChangeId})?.partyRelationshipId
+    if (ofTerm(operation)) return text(operation.sourceReference).replace(termSource(""), "")
+    return isSeparation(operation) ? changeOf(operation)?.partyRelationshipId : null
 }
 function closeDueAccount(operation) {
     const operationId = operation.userLifecycleOperationId
+    // the term as it is now, whatever the job saw of it before
+    if (isTermEnd(operation)) {
+        const employment = one(RELATIONSHIP, {partyRelationshipId: separatedEmployment(operation)})
+        if (termEndOf(employment) !== ms(operation.effectiveDate)) {
+            withdrawTermEnd(operation, "The term's end moved")
+            return false
+        }
+    }
     const steps = rows(STEP, {userLifecycleOperationId: operationId}).sort((a, b) => a.stepSeqId.localeCompare(b.stepSeqId))
-    const due = steps.filter(step => step.statusId === "UlstScheduled")
+    const due = steps.filter(
+        step => (step.statusId === "UlstScheduled" && step.stepKind !== "pause") || failedOnDate(operation, step)
+    )
     const endDate = steps.find(step => step.stepKind === "endDate")
     const dated = endDate?.statusId === "UlstDone"
     // recorded while the person worked elsewhere too: the memberships, and the end date of one that closes, are due as well
@@ -1673,8 +2410,14 @@ function closeDueAccount(operation) {
         value.update()
     }
     const stays = staysOpen(operation)
+    if (!stays && isTermEnd(operation) && separationAsked(separatedEmployment(operation))) {
+        for (const step of due) keepOnStep(step, {reason: "Waits for the separation that is asked for"})
+        return false
+    }
     const worksAgain = {statusId: "UlstSkipped", reasonCode: "WORKS_AGAIN", reason: stays}
     if (stays && dated && giveBackEndDate(operation, endDate, stays)) settle(endDate, worksAgain, false)
+    const home = !stays && atHome(operation.partyId)
+    if (home && dated && giveBackEndDate(operation, endDate, keptOpen.reason)) settle(endDate, keptOpen, false)
     const works = worksFor(operation)
     const lost = stays ? groupsLost(operation, steps) : ""
     const tell = (kind, actionText) => {
@@ -1701,8 +2444,15 @@ function closeDueAccount(operation) {
     else if (!decided) answer = waiting()
     else if (dated && !closedNow && endsAt != null && endsAt === nextSeparation(operation, "endDate")?.at)
         answer = {statusId: "UlstSkipped", reason: "Closes " + timeText(endsAt) + " with the next separation"}
-    else if (dated && !closedNow)
+    else if (dated && !closedNow && !home)
         answer = waiting("The account was restored, or its end date moved, since: run this step to close it, or leave it open")
+    const held = !answer && isTermEnd(operation) ? heldFromAll(operation.userId) : null
+    if (held)
+        answer = {
+            statusId: "UlstFailed",
+            reasonCode: "IDENTITY_PRIVILEGED",
+            reason: held + ": the account stays open until someone who may act on it runs this step again"
+        }
     const runs = {
         revokeAccess: () => {
             const out = frameworkIdentity().endClosedAccess(operation.userId, operation.reason || "Separated", signInKinds)
@@ -1715,11 +2465,13 @@ function closeDueAccount(operation) {
             identitySteps.endMemberships(operation, operation.reason || "Separated", [], JSON.parse(step.membershipEndsJson || "null"))
     }
     let closed = false
+    let changed = false
     for (const step of due) {
-        let outcome = answer
+        const open = home && account && !closedNow && closingKinds.includes(step.stepKind)
+        let outcome = open ? keptOpen : answer
         if (!outcome)
             try {
-                const path = deferred ? pathRefusal(operation, step.stepKind) : null
+                const path = deferred || step.statusId === "UlstFailed" ? pathRefusal(operation, step.stepKind) : null
                 outcome = path
                     ? {statusId: "UlstFailed", reasonCode: path.reasonCode, reason: path.reason}
                     : {statusId: "UlstDone", reason: runs[step.stepKind](step) || null}
@@ -1731,17 +2483,24 @@ function closeDueAccount(operation) {
                 outcome =
                     step.stepKind === "endMemberships"
                         ? waiting()
-                        : {statusId: "UlstFailed", reasonCode: "STEP_FAILED", reason: String(error.message).slice(0, 1000)}
+                        : {statusId: "UlstFailed", reasonCode: "STEP_FAILED", reason: reasonOf(error)}
             }
-        settle(step, outcome, !answer)
+        const tries = Number(step.attemptCount || 0) + 1
+        if (!answer && outcome.statusId === "UlstFailed" && tries >= MOST_TRIES)
+            outcome = waiting(("Failed " + tries + " times, and is not tried again by itself: " + outcome.reason).slice(0, 1000))
+        changed = changed || outcome.statusId !== step.statusId
+        settle(step, outcome, !answer && !open)
     }
     // what still waited for an operator, or failed, waits no more for a person who works on
     if (stays)
         for (const step of steps)
             if (["UlstWaiting", "UlstFailed"].includes(step.statusId) && closingKinds.concat("endMemberships").includes(step.stepKind))
                 settle(step, worksAgain, false)
+    if (home && !closedNow)
+        for (const step of steps)
+            if (isOpen(step) && closingKinds.includes(step.stepKind)) settle(step, keptOpen, false)
     refreshStatus(operationId)
-    if (due.length) notifyOperators(operationId, "accessEnd", true)
+    if (changed) notifyOperators(operationId, "accessEnd", true)
     return closed
 }
 // The names of the groups the separation ended for the person and that they are in no more, "" for none.
@@ -1757,6 +2516,570 @@ function groupsLost(operation, steps) {
         .sort()
         .join(", ")
 }
+// the person's employments, at the organization or at all, locked in one order
+const lockedEmployments = (partyId, organizationPartyId = null) =>
+    Array.from(
+        find(RELATIONSHIP, {
+            relationshipTypeEnumId: "PrtEmployee",
+            fromPartyId: partyId,
+            ...(organizationPartyId && {toPartyId: organizationPartyId})
+        })
+            .orderBy("partyRelationshipId")
+            .forUpdate(true)
+            .list()
+    )
+// An account that came to the person after an end of their employment was set, by a separation or a fixed term: one made as an
+// invitation was accepted (of the employments there), or either person's of a merge (of all of them). The end holds for each open
+// account that has none of it yet, as if it had been there. A separation had no account to act on then (NO_ACCOUNT), so its
+// access end is recorded now, by the system as the daily job closes an account: HR decided the date, and an account the system may
+// not close waits for an operator. A term is told and set when it ends within the notice days; the job sees a later one. The
+// employments are read under a lock, which a separation and its withdrawal take too: one withdrawn meanwhile records nothing.
+function endsToCome(partyId, organizationPartyId = null) {
+    recordWrite(() => {
+        const now = nowMs()
+        const ending = lockedEmployments(partyId, organizationPartyId).filter(row => ms(row.thruDate) > now)
+        for (const employment of ending) {
+            const {partyRelationshipId} = employment
+            const change = separationsOf(partyRelationshipId).find(row => ms(row.effectiveDate) === ms(employment.thruDate))
+            if (change) {
+                const set = rows(OPERATION, {
+                    sourceReference: peopleSource(change.employmentChangeId),
+                    kindEnumId: "UlkOrgRemoval"
+                }).map(row => row.userId)
+                const accounts = openAccounts(partyId).filter(account => !set.includes(account.userId))
+                endEachAccess(change, accounts, accessEndKey(change), account => ({
+                    runNow: true,
+                    held: heldFromAll(account.userId),
+                    reason: text(change.reason),
+                    requestedByUserId: change.requestedByUserId
+                }))
+            } else if (ms(employment.thruDate) <= now + noticeDays() * DAY) {
+                for (const fields of termClosings(employment)) scheduleTermEnd(employment, fields)
+            }
+        }
+    })
+}
+// ===== what a leaver owns (the owner's decision, 2026-12-26) =====
+// What a person who leaves by a separation owns that others rely on waits in its access end for a new owner, thing by thing, as after a
+// disable: the same owners and the same lookups. The system looks it up (read#LeaverResources), as the HR editor who records a
+// separation reads no other application's records: right after the separation, again on its date for what the person got since, and when
+// another separation of the person is recorded or withdrawn, as it changes what stays with them. The end of a fixed term is looked at
+// on its date alone, since the person is often hired on. Mantle knows no owner: the app names its service in
+// mantle@leaver-resources-service, which asks each owner in the login of an identity operator of the employer who may hand its things
+// on (resourceAskers), so that a step names nothing that such an operator does not read. An operation then has:
+// - one waiting step for each thing. A thing that waits in another operation of the person's gets none, and a disable started later
+//   takes over what waits here (startLifecycle);
+// - a pause for each owner of what runs for the person, once the access is ended (runPausesOf);
+// - a failed step when an owner could not be asked, run again by an operator or the next day (MOST_TRIES times from the date on).
+// A thing leaves the list only when it is handed on, stays with the person for a reason its step gives, or waits in another operation.
+// A person who works on for another internal organization, or is to start there, keeps what is not the employer's own (organizationPartyId of
+// the lookup), and one whom the employer has back keeps everything: the steps for it are skipped. What was handed on stays so when the
+// separation is withdrawn.
+// A hand-over (UlkHandOver) is an operation of one organization's own things alone: no step of the account, and no pause. It is made
+// only when some of them wait nowhere else, and its operators are told then, once:
+// - of a fixed term that ended while the person works on for another internal organization, which closes nothing (handOverOfTerm);
+// - of a third organization whose things a leaver has who then works for none (handOverTo): its operators, who alone may hand them on,
+//   read that the person leaves and what of theirs waits, and nothing of the employer or of what waits there. It waits while the person works
+//   nowhere, and no longer than that.
+const isOpen = step => ["UlstWaiting", "UlstFailed"].includes(step.statusId)
+const stepNumber = step => Number(step.stepSeqId) || 0
+const resourceKey = step => step.providerKey + " " + step.resourceId
+const endsAccess = closingKinds.concat("endMemberships", "revokeSessions")
+const takenOver = {statusId: "UlstSkipped", reasonCode: "TAKEN_OVER"}
+const nothingToHandOn = {
+    statusId: "UlstSkipped",
+    reasonCode: "NOT_THEIRS",
+    reason: "Nothing to hand on any more: it is gone, is somebody else's already, or is used by nobody else"
+}
+const waitsIn = step => "Waits in operation " + step.userLifecycleOperationId
+// The operations of the person that stand and give nothing: a separation's or term's, a removal and a disable, newest first
+function personOperations({userId, partyId}) {
+    const userIds = [userId, ...(partyId ? rows(ACCOUNT, {partyId}).map(account => account.userId) : [])].filter(Boolean)
+    if (!userIds.length) return []
+    return Array.from(
+        find(OPERATION)
+            .condition("userId", "in", Array.from(new Set(userIds)))
+            .condition("kindEnumId", "in", ["UlkOrgRemoval", "UlkDisable", "UlkHandOver"])
+            .orderBy("-requestedDate")
+            .list()
+    ).filter(row => row.statusId !== "UlopWithdrawn")
+}
+// The things that wait in the person's other operations: the step of each
+function openResourceSteps(operation) {
+    const found = new Map()
+    for (const {userLifecycleOperationId} of personOperations(operation))
+        if (userLifecycleOperationId !== operation.userLifecycleOperationId)
+            for (const step of rows(STEP, {userLifecycleOperationId, stepKind: "transfer"}).filter(isOpen))
+                found.set(resourceKey(step), step)
+    return found
+}
+// how long after its date a separation's things are still looked up
+const readsFrom = () => nowMs() - TERM_LOOK_BACK_DAYS * DAY
+const standingSeparations = operation =>
+    personOperations(operation)
+        .filter(row => isSeparation(row) && ms(row.effectiveDate) > readsFrom())
+        .map(row => row.userLifecycleOperationId)
+// Looked up once the change is committed, as nobody and in a transaction of its own: a failure there undoes no separation
+const readOnCommit = (operationId, atRecording = false) =>
+    ec.artifactExecution.runAsSystem(() =>
+        ec.service
+            .special()
+            .name("mantle.party.IdentityServices.read#LeaverResources")
+            .parameters({operationId, atRecording})
+            .runOnCommit()
+    )
+const handOverOnCommit = (operationId, organizationPartyId) =>
+    ec.artifactExecution.runAsSystem(() =>
+        ec.service
+            .special()
+            .name("mantle.party.IdentityServices.read#LeaverResources")
+            .parameters({operationId, organizationPartyId})
+            .runOnCommit()
+    )
+// In whose login the owners are asked, in turn: the employer's identity operators, first the one who recorded the separation, then the
+// members of ADMIN; never the leaver
+function resourceAskers(operation) {
+    const except = [operation.userId, ...rows(ACCOUNT, {partyId: operation.partyId}).map(account => account.userId)]
+    const operators = identityOperators(operation.organizationPartyId, except).sort()
+    const administrators = usableMembers(["ADMIN"], except, nowMs())
+        .map(account => account.userId)
+        .sort()
+    const first = operators.filter(userId => userId === operation.requestedByUserId)
+    return Array.from(new Set([...first, ...operators, ...administrators]))
+}
+const notAsked = {participantSteps: [], unanswered: [], answered: new Map(), otherOrganizationIds: []}
+function askOwners(operation) {
+    const service = text(ec.factory.getConfValue("mantle@leaver-resources-service"))
+    if (!service) return notAsked
+    const out =
+        ec.service
+            .sync()
+            .name(service)
+            .parameters({userId: operation.userId, askUserIds: resourceAskers(operation)})
+            .call() || {}
+    if (ec.message.hasError()) throw new Error(ec.message.getErrorsString())
+    return {
+        participantSteps: Array.from(out.participantSteps || []),
+        unanswered: Array.from(out.unansweredList || []),
+        otherOrganizationIds: Array.from(out.otherOrganizationIdList || []).map(text),
+        answered: new Map(
+            Array.from(out.answeredList || []).map(row => [
+                row.participantKey,
+                new Set(Array.from(row.resourceIdList || []).map(text))
+            ])
+        )
+    }
+}
+// What the person owns, for the operation: the things that wait for a new owner in it (wanted) and why the others that it may have
+// listed do not (kept), each by its key; the pauses; and the third organizations that some of it belongs to (thirdIds).
+function lookUp(operation) {
+    const org = operation.organizationPartyId
+    const date = ms(operation.effectiveDate) ?? 0
+    const works = worksFor(operation)
+    const alone = isHandOver(operation)
+    const ofThird = alone && !ofTerm(operation)
+    // the operators of a third organization read nothing of where the person works
+    const worksText = ofThird
+        ? "The person works on: it stays with them"
+        : "Works for " + works.map(partyName).join(", ") + ": it stays with them"
+    const back = works.includes(org) || (ofThird && works.length > 0)
+    const {participantSteps, unanswered, answered, otherOrganizationIds} = back ? notAsked : askOwners(operation)
+    const units = ec.resource.script("component://mr-mantle/service/mantle/humanres/UnitEmployers.js")
+    const employerOf = partyId => (partyId ? units.employerOf(partyId, Math.max(date, nowMs())) || partyId : null)
+    const isInternal = partyId =>
+        !!one("mantle.party.PartyRole", {partyId, roleTypeId: "OrgInternal"}) && !isHousehold(partyId)
+    const home = atHome(operation.partyId)
+    // why a thing does not wait for a new owner, null for one that does
+    function staysText(owner) {
+        if (owner === org) return null
+        if (alone) return "No longer of " + partyName(org)
+        if (works.length) return worksText
+        if (isHousehold(owner) || (home && !owner)) return "Not of " + partyName(org) + ": it stays with them"
+        return owner && isInternal(owner) ? "Of another organization, whose own operator hands it on" : null
+    }
+    const wanted = new Map()
+    const kept = new Map()
+    const pauses = []
+    const owners = new Set(otherOrganizationIds.map(employerOf))
+    for (const given of participantSteps) {
+        const action = text(given.action)
+        const fields = participantFields(given)
+        if (participantProblem(operation.userLifecycleOperationId || "of a hand-over", action, fields)) continue
+        if (action === "pause") {
+            if (!alone) pauses.push(fields)
+            continue
+        }
+        const owner = employerOf(given.organizationPartyId)
+        const stays = staysText(owner)
+        if (stays) kept.set(resourceKey(fields), stays)
+        else wanted.set(resourceKey(fields), fields)
+        owners.add(owner)
+    }
+    const thirdIds = alone || works.length ? [] : Array.from(owners).filter(id => id && id !== org && isInternal(id))
+    return {works, back, worksText, wanted, kept, pauses, unanswered, answered, thirdIds}
+}
+// Whether a thing whose hand-over failed is still theirs to hand on, as its owner answers the system: what its user no longer shares,
+// deleted or gave away in the meantime is not, and its step is done with. True when nobody could ask.
+function isTheirs(operation, step) {
+    ec.message.pushErrors()
+    try {
+        let answered = null
+        ec.artifactExecution.runAsSystem(() => {
+            answered = askOwners(operation).answered.get(step.providerKey)
+        })
+        return !answered || answered.has(step.resourceId)
+    } catch (error) {
+        ec.logger.warn("Whether " + step.resourceId + " is still of " + operation.userId + " was not looked up: " + error.message)
+        return true
+    } finally {
+        ec.message.clearErrors()
+        ec.message.popErrors()
+    }
+}
+
+// ===== What waits in an operator's disable =====
+const isDisable = operation => operation.kindEnumId === "UlkDisable"
+// A person who has another account that is open and has no end works on with it: what is the person's (ofPerson, as calendars, tasks
+// and deals are) stays with them when one account is disabled. What an account owns, as a drive, does not.
+const worksOnWithAnother = ({userId, partyId}) =>
+    !!partyId &&
+    rows(ACCOUNT, {partyId}).some(account => account.userId !== userId && !account.terminateDate && !closedAt(account, null))
+const reopened = {statusId: "UlstSkipped", reasonCode: "RESTORED", reason: "The account is open again: it stays with them"}
+// What waits in the disables of an account that is opened again stays with its user. A separation of the person that stands is looked
+// at again, as what waited here waits there from now on.
+function keepForReopened(operation) {
+    let count = 0
+    for (const {userLifecycleOperationId} of rows(OPERATION, {userId: operation.userId, kindEnumId: "UlkDisable"})) {
+        const waiting = rows(STEP, {userLifecycleOperationId, stepKind: "transfer"}).filter(isOpen)
+        for (const step of waiting) keepOnStep(step, reopened)
+        if (waiting.length) refreshStatus(userLifecycleOperationId)
+        count += waiting.length
+    }
+    if (count) for (const operationId of standingSeparations(operation)) readOnCommit(operationId)
+}
+// The steps of a disable brought up to what the user has now, from its date on: what is not theirs to hand on any more is done with,
+// and one asked for ahead gets on its date what they got since. The operator reviewed what one done at once hands on, so nothing is
+// added to it.
+function bringDisableUpTo(operation) {
+    const {userLifecycleOperationId, userId, effectiveDate, requestedDate, resourcesReadDate} = operation
+    const date = ms(effectiveDate) ?? 0
+    if (date > nowMs()) return 0
+    const account = one(ACCOUNT, {userId})
+    if (!closedAt(account, null)) {
+        // one that ends later, as another disable has it, is looked at then
+        if (account.terminateDate) return 0
+        keepForReopened(operation)
+        keepOnOperation(userLifecycleOperationId, {resourcesReadDate: ec.user.nowTimestamp})
+        return 0
+    }
+    const looksForMore = date > ms(requestedDate) && (ms(resourcesReadDate) ?? 0) < date
+    const has = new Set(rows(STEP, {userLifecycleOperationId, stepKind: "transfer"}).map(resourceKey))
+    const {participantSteps, answered} = askOwners(operation)
+    const worksOn = worksOnWithAnother(operation)
+    const wanted = new Map()
+    const kept = new Map()
+    for (const given of participantSteps.filter(given => text(given.action) === "transfer")) {
+        const fields = participantFields(given)
+        const key = resourceKey(fields)
+        if (participantProblem(userLifecycleOperationId, "transfer", fields)) continue
+        if (worksOn && given.ofPerson) kept.set(key, "They have another account: it stays with them")
+        else if (looksForMore || has.has(key)) wanted.set(key, fields)
+    }
+    const found = {works: [], back: false, wanted, kept, pauses: [], unanswered: [], answered, thirdIds: []}
+    return bringUpTo(operation, found)
+}
+// read#LeaverResources: the operation's steps brought up to what the person owns now. With an organization, the hand-over of its own
+// things of the operation's leaver; with an employment, the hand-over of its fixed term's end.
+function readLeaverResources(p) {
+    if (ec.user.userId || !ec.artifactExecution.authzDisabled())
+        denied("SYSTEM_ONLY", "What a leaver owns is looked up by the system")
+    if (text(p.partyRelationshipId)) return {addedCount: handOverOfTerm(text(p.partyRelationshipId))}
+    const operation = one(OPERATION, {userLifecycleOperationId: text(p.operationId)})
+    if (operation && isDisable(operation)) return {addedCount: bringDisableUpTo(operation)}
+    if (!operation || !fromPeople(operation) || operation.statusId === "UlopWithdrawn") return {addedCount: 0}
+    if (text(p.organizationPartyId)) return {addedCount: handOverTo(operation, text(p.organizationPartyId))}
+    if (isTermEnd(operation) && (ms(operation.effectiveDate) ?? 0) > nowMs()) return {addedCount: 0}
+    return {addedCount: bringUpTo(operation, lookUp(operation), p.atRecording)}
+}
+const handOver = {kindEnumId: "UlkHandOver", statusId: "UlopAttention"}
+// An operation of the organization's own things alone, when some of them wait nowhere yet: how many, and the owners that did not answer
+function startHandOver(operation) {
+    const found = lookUp(operation)
+    // one at a time for a person, as two of their operations may be looked at at once
+    lockedEmployments(operation.partyId)
+    const elsewhere = openResourceSteps(operation)
+    const waits = Array.from(found.wanted.keys()).some(key => !elsewhere.has(key))
+    const accountRevision = stamp(one(ACCOUNT, {userId: operation.userId}))
+    const addedCount = waits ? bringUpTo(newOperation({...operation, accountRevision}), found) : 0
+    return {addedCount, unanswered: found.unanswered}
+}
+// The hand-over of a fixed term that ended with no separation while the person works on for another internal organization. The day of
+// the look is kept on the employment, so that one with nothing to hand on is not looked at each day; what could not be asked is
+// asked again the next.
+function handOverOfTerm(partyRelationshipId) {
+    const employment = one(RELATIONSHIP, {partyRelationshipId})
+    const at = termEndOf(employment)
+    if (at == null || at > nowMs() || separated(partyRelationshipId)) return 0
+    const {fromPartyId: partyId, toPartyId: organizationPartyId} = employment
+    const sourceReference = termSource(partyRelationshipId)
+    const fields = {
+        ...handOver,
+        partyId,
+        organizationPartyId,
+        effectiveDate: iso(at),
+        reason: "Fixed term ended",
+        sourceReference
+    }
+    const works = worksFor(fields)
+    if (!works.length || works.includes(organizationPartyId)) return 0
+    const set = rows(OPERATION, {sourceReference})
+        .filter(row => row.statusId !== "UlopWithdrawn" && ms(row.effectiveDate) === at)
+        .map(row => row.userId)
+    const userIds = rows(ACCOUNT, {partyId})
+        .map(account => account.userId)
+        .filter(userId => !set.includes(userId))
+        .sort()
+    const looks = userIds.map(userId => startHandOver({...fields, userId}))
+    if (!looks.some(look => look.unanswered.length)) {
+        const value = ec.entity.makeValue(EMPLOYMENT)
+        value.setFields({partyRelationshipId, resourcesReadDate: ec.user.nowTimestamp}, true, null, null)
+        value.update()
+    }
+    return looks.reduce((count, look) => count + look.addedCount, 0)
+}
+// The hand-over of a third organization's things that this account of a leaver has, from the day they are found on: it names neither
+// the employer nor the separation it comes from. One that waits already is looked at on its own (readDueResources), and with none made
+// the leaver's own operation has the organization asked again the next day (bringUpTo).
+function handOverTo({userId, partyId}, organizationPartyId) {
+    const waits = personOperations({userId, partyId}).some(
+        row =>
+            isHandOver(row) &&
+            !ofTerm(row) &&
+            row.userId === userId &&
+            row.organizationPartyId === organizationPartyId &&
+            rows(STEP, {userLifecycleOperationId: row.userLifecycleOperationId}).some(isOpen)
+    )
+    if (waits) return 0
+    const effectiveDate = iso(nowMs())
+    const reason = "The person leaves"
+    const made = startHandOver({...handOver, userId, partyId, organizationPartyId, effectiveDate, reason})
+    if (!made.addedCount && made.unanswered.length)
+        ec.logger.warn(
+            "What " + userId + " has of " + organizationPartyId + " could not all be looked up: asked again the next day"
+        )
+    return made.addedCount
+}
+// The steps of the operation for what was found: how many things wait that did not before
+function bringUpTo(operation, found, atRecording = false) {
+    const {works, back, worksText, wanted, kept, pauses, unanswered, answered, thirdIds} = found
+    const operationId = operation.userLifecycleOperationId
+    const org = operation.organizationPartyId
+    const date = ms(operation.effectiveDate) ?? 0
+    const dateCome = date <= nowMs()
+    // the owners have answered: the steps, with the operation held, as another read of it or its withdrawal may be at them
+    const held = find(OPERATION, {userLifecycleOperationId: operationId}).forUpdate(true).one()
+    if (!held || held.statusId === "UlopWithdrawn") return 0
+    const steps = rows(STEP, {userLifecycleOperationId: operationId})
+    let seq = Math.max(0, ...steps.map(stepNumber))
+    const elsewhere = openResourceSteps(operation)
+    // only an owner that answered says that a thing is theirs no more, not one that is no longer registered or could not be asked
+    const notTheirs = step => answered.has(step.providerKey) && !answered.get(step.providerKey).has(step.resourceId)
+    const resources = steps.filter(step => step.stepKind === "transfer")
+    for (const step of resources.filter(isOpen)) {
+        const key = resourceKey(step)
+        const other = elsewhere.get(key)
+        const now = wanted.get(key)
+        const skip = (reasonCode, reason) => keepOnStep(step, {statusId: "UlstSkipped", reasonCode, reason})
+        if (back) skip("WORKS_AGAIN", worksText)
+        else if (other) skip(takenOver.reasonCode, waitsIn(other))
+        else if (now) keepOnStep(step, {resourceName: now.resourceName})
+        else if (kept.has(key)) skip("STAYS", kept.get(key))
+        else if (notTheirs(step)) keepOnStep(step, nothingToHandOn)
+    }
+    let addedCount = 0
+    for (const [key, fields] of wanted) {
+        const mine = resources.filter(step => resourceKey(step) === key)
+        const other = elsewhere.get(key)
+        // a disable of a person who works on may list others' things too: the employer's own operation keeps which of its own wait
+        // there, for its HR (kindsWaiting)
+        if (other && works.length && !mine.length)
+            makeStep(operationId, ++seq, {...fields, ...takenOver, attemptCount: 0, reason: waitsIn(other)})
+        if (other || mine.some(isOpen)) continue
+        // one that stayed with them before waits again in the same step
+        const skipped = mine.find(step => step.statusId === "UlstSkipped")
+        if (skipped) keepOnStep(skipped, {...fields, ...waitingForOwner})
+        else makeStep(operationId, ++seq, {...fields, ...waitingForOwner})
+        addedCount++
+    }
+    // a pause that ran in another operation holds while the account is closed: one opened since may have schedules again
+    const closed = one(ACCOUNT, {userId: operation.userId})?.disabled === "Y"
+    const pausing = personOperations(operation)
+        .flatMap(row => rows(STEP, {userLifecycleOperationId: row.userLifecycleOperationId, stepKind: "pause"}))
+        .filter(step =>
+            step.statusId === "UlstDone"
+                ? closed || step.userLifecycleOperationId === operationId
+                : step.statusId !== "UlstSkipped"
+        )
+        .map(step => step.providerKey)
+    // the schedules of a person who works on run on; for a later date it is asked again on it
+    if (!works.length || !dateCome)
+        for (const fields of pauses.filter(fields => !pausing.includes(fields.providerKey)))
+            makeStep(operationId, ++seq, {
+                ...fields,
+                statusId: "UlstScheduled",
+                attemptCount: 0,
+                reason: (dateCome ? "Once" : "On " + timeText(date) + ", once") + " the access is ended"
+            })
+    const lookup = steps.find(step => step.stepKind === "lookup")
+    // the tries before the date do not count on it
+    const failing = lookup?.statusId === "UlstFailed" && (!dateCome || ms(lookup.lastAttemptDate) >= date)
+    const tries = unanswered.length ? (failing ? Number(lookup.attemptCount || 0) : 0) + 1 : 0
+    settleLookup(operationId, seq + 1, lookup, unanswered, tries)
+    // a third organization's operators are told once the person has left, by an operation of their own, looked up after this one. While
+    // it owns something of the leaver no day of the look is kept here, so that the daily job has it asked again: a look that fails, or
+    // that a stop of the server loses, tells nobody
+    const asked = dateCome && date > readsFrom() ? thirdIds : []
+    keepOnOperation(operationId, {resourcesReadDate: asked.length ? null : ec.user.nowTimestamp})
+    refreshStatus(operationId)
+    // those of a disable run with the daily job's own (runDuePauses)
+    if (dateCome && !isDisable(operation)) runPausesOf(operationId, new Set())
+    const tell = actionText => tellOperators(operation, org, {kind: "handOver", actionText}, !operation.waitsForUserIds)
+    // told once with the access that waits, and again of what is found later
+    if (addedCount && !(atRecording && operation.waitsForUserIds)) tell("Things of a leaver to hand on")
+    // and of what could not be looked up when it first fails once the date has come, and when the daily job tries it no more
+    if (dateCome && [1, MOST_TRIES].includes(tries)) tell("What a leaver owns could not be looked up")
+    for (const organizationPartyId of asked) handOverOnCommit(operationId, organizationPartyId)
+    return addedCount
+}
+// the step of what could not be looked up, which is there only when something could not
+function settleLookup(operationId, seq, step, unanswered, attemptCount) {
+    const titles = unanswered.map(row => row.title || row.participantKey)
+    if (!titles.length) {
+        if (step && step.statusId !== "UlstDone")
+            keepOnStep(step, {statusId: "UlstDone", reasonCode: null, reason: "Looked up", completedDate: ec.user.nowTimestamp})
+        return
+    }
+    const fields = {
+        statusId: "UlstFailed",
+        reasonCode: "NOT_LOOKED_UP",
+        reason: ("Could not be looked up: " + titles.join(", ")).slice(0, 1000),
+        attemptCount,
+        lastAttemptDate: ec.user.nowTimestamp,
+        completedDate: null
+    }
+    if (step) keepOnStep(step, fields)
+    else makeStep(operationId, seq, {stepKind: "lookup", providerKey: "resources", title: stepTitles.lookup, ...fields})
+}
+// whether where the person works changed since the time: a relationship written, or one whose end came
+const worksChangedSince = (partyId, at) =>
+    rows(RELATIONSHIP, {fromPartyId: partyId}).some(
+        row =>
+            membershipRelationships.includes(row.relationshipTypeEnumId) &&
+            (ms(row.lastUpdatedStamp) > at || (ms(row.thruDate) > at && ms(row.thruDate) <= nowMs()))
+    )
+// The daily job's part: the separations and terms whose date has come and whose things were not looked at since, or since where the
+// person works changed, as by a rehire that comes to nothing: what stayed with them waits then; a separation never looked up; what
+// failed to be; and what waits, which the person or the owner's own staff may have handed on, or which stays with a person who works on.
+// The disables that an operator asked for ahead, once their date has come, and those in which something waits. Then the fixed terms that ended while the person works on, for a hand-over. Each on its own.
+function readDueResources(only, failedList) {
+    const now = nowMs()
+    const due = new Set()
+    for (const operation of Array.from(
+        find(OPERATION)
+            .condition("kindEnumId", "in", ["UlkOrgRemoval", "UlkHandOver"])
+            .condition("statusId", "in", ["UlopScheduled", "UlopAttention", "UlopCompleted"])
+            .condition("effectiveDate", ">", iso(readsFrom()))
+            .list()
+    ).filter(fromPeople)) {
+        const at = ms(operation.effectiveDate)
+        const readAt = ms(operation.resourcesReadDate)
+        const again = readAt == null || readAt < at || worksChangedSince(operation.partyId, readAt)
+        if (at <= now ? again : isSeparation(operation) && readAt == null) due.add(operation.userLifecycleOperationId)
+    }
+    for (const operation of Array.from(
+        find(OPERATION, {kindEnumId: "UlkDisable"})
+            .condition("effectiveDate", ">", iso(readsFrom()))
+            .condition("effectiveDate", "<=", iso(now))
+            .list()
+    )) {
+        const at = ms(operation.effectiveDate)
+        if (at > ms(operation.requestedDate) && (ms(operation.resourcesReadDate) ?? 0) < at)
+            due.add(operation.userLifecycleOperationId)
+    }
+    for (const step of rows(STEP, {stepKind: "lookup", statusId: "UlstFailed"}))
+        if (Number(step.attemptCount || 0) < MOST_TRIES) due.add(step.userLifecycleOperationId)
+    const waiting = Array.from(
+        find(STEP).condition("stepKind", "transfer").condition("statusId", "in", ["UlstWaiting", "UlstFailed"]).list()
+    )
+    for (const operationId of new Set(waiting.map(step => step.userLifecycleOperationId))) {
+        const operation = one(OPERATION, {userLifecycleOperationId: operationId})
+        if (!operation || operation.statusId === "UlopWithdrawn") continue
+        const at = ms(operation.effectiveDate) ?? ms(operation.requestedDate) ?? 0
+        if (isDisable(operation)) {
+            if (at > readsFrom() && at <= now) due.add(operationId)
+        } else if (fromPeople(operation) && (at > readsFrom() || worksFor(operation).length)) due.add(operationId)
+    }
+    // of a third organization's hand-over, which is of no employment, any of the person's
+    const asked = operationId => {
+        const operation = one(OPERATION, {userLifecycleOperationId: operationId})
+        const partyRelationshipId = separatedEmployment(operation)
+        return partyRelationshipId
+            ? only.has(partyRelationshipId)
+            : rows(RELATIONSHIP, {fromPartyId: operation.partyId}).some(row => only.has(row.partyRelationshipId))
+    }
+    for (const operationId of due)
+        if (!only.size || asked(operationId)) readOne({operationId}, "lifecycle operation " + operationId, failedList)
+    for (const partyRelationshipId of endedTermsToRead(only))
+        readOne({partyRelationshipId}, "employment " + partyRelationshipId, failedList)
+}
+function readOne(parameters, what, failedList) {
+    ec.message.pushErrors()
+    try {
+        ec.artifactExecution.runAsSystem(() => ownCall("mantle.party.IdentityServices.read#LeaverResources", parameters))
+    } catch (error) {
+        ec.logger.error("What the leaver of " + what + " owns was not looked up: " + error.message)
+        failedList.push({...parameters, message: String(error.message)})
+    } finally {
+        ec.message.clearErrors()
+        ec.message.popErrors()
+    }
+}
+// The fixed terms that ended within a separation's look-back, with no separation made or asked for, not looked at since or since where
+// the person works changed. Of older ones nothing is made or told.
+function endedTermsToRead(only) {
+    const ended = find(RELATIONSHIP)
+        .condition("relationshipTypeEnumId", "PrtEmployee")
+        .condition("thruDate", ">", iso(readsFrom()))
+        .condition("thruDate", "<=", iso(nowMs()))
+        .list()
+    return Array.from(ended)
+        .filter(row => !only.size || only.has(row.partyRelationshipId))
+        .filter(row => {
+            const {partyRelationshipId, fromPartyId} = row
+            const at = termEndOf(row)
+            if (at == null || separated(partyRelationshipId) || separationAsked(partyRelationshipId)) return false
+            const readAt = ms(one(EMPLOYMENT, {partyRelationshipId})?.resourcesReadDate)
+            return readAt == null || readAt < at || worksChangedSince(fromPartyId, readAt)
+        })
+        .map(row => row.partyRelationshipId)
+}
+// The party of an account whose work the caller hands on though identity() no longer finds it, as the person works for no internal
+// organization now; null for anyone else. It takes a removal or disable of an organization the caller administers, not withdrawn:
+// - to read what waits, one whose date is no longer past than a separation's things are looked up (readsFrom);
+// - to move (moving: {actionService, resourceId}), one with an open step for just that, so the right ends when the step is done.
+function leaverPartyId(userId, moving = null) {
+    const account = text(userId) ? one(ACCOUNT, {userId: text(userId)}) : null
+    if (!account?.partyId || identityLib.partyOrganizations(account.partyId, true).length) return null
+    const mine = identityLib.scope().organizationIds
+    const opens = ({userLifecycleOperationId, effectiveDate, requestedDate}) =>
+        moving
+            ? rows(STEP, {userLifecycleOperationId, stepKind: "transfer", ...moving}).some(isOpen)
+            : (ms(effectiveDate) ?? ms(requestedDate) ?? 0) > readsFrom()
+    const found = personOperations({userId: account.userId}).some(
+        row => !isHandOver(row) && mine.includes(row.organizationPartyId) && opens(row)
+    )
+    return found ? account.partyId : null
+}
 // The person's next separation that stands, from this one's date on, whose step of the kind is done: its date and the step.
 function nextSeparation(operation, stepKind) {
     const at = ms(operation.effectiveDate)
@@ -1769,6 +3092,11 @@ function nextSeparation(operation, stepKind) {
             step: rows(STEP, {userLifecycleOperationId: other.userLifecycleOperationId, stepKind, statusId: "UlstDone"})[0]
         }))
         .find(other => other.step)
+}
+function keepOnOperation(userLifecycleOperationId, fields) {
+    const value = ec.entity.makeValue(OPERATION)
+    value.setFields({userLifecycleOperationId, ...fields}, true, null, null)
+    value.update()
 }
 function keepOnStep(step, fields) {
     const {userLifecycleOperationId, stepSeqId} = step
@@ -1807,6 +3135,8 @@ function withdrawAccessEnd(employmentChangeId, reasonText) {
     const found = rows(OPERATION, {sourceReference: peopleSource(employmentChangeId), kindEnumId: "UlkOrgRemoval"})
     const now = nowMs()
     let withdrawn = 0
+    // the person's other separations, looked at again: what stays with them is another matter now
+    const others = found.length ? standingSeparations(found[0]) : []
     for (const operation of found) {
         const at = ms(operation.effectiveDate) ?? now
         if (operation.statusId === "UlopWithdrawn" || at <= now) continue
@@ -1907,9 +3237,13 @@ function withdrawAccessEnd(employmentChangeId, reasonText) {
             const value = ec.entity.makeValue(OPERATION)
             value.setFields({userLifecycleOperationId: operation.userLifecycleOperationId, statusId: "UlopWithdrawn"}, true, null, null)
             value.update()
+            operatorNoticesRead(operation)
         })
         withdrawn++
     }
+    if (withdrawn)
+        for (const operationId of others.filter(id => !found.some(row => row.userLifecycleOperationId === id)))
+            readOnCommit(operationId)
     return {withdrawn}
 }
 
@@ -1920,16 +3254,32 @@ const operations = {
     findLifecycleOperations,
     retryLifecycleStep,
     requestProvisioning,
-    requestAccessEnd
+    requestAccessEnd,
+    readLeaverResources
 }
 ;({
     // for People's find#EmploymentChanges, after its own check (Employment.js)
     accessEndWaits,
+    resourcesWaiting,
+    termResourcesWaiting,
+    // for an owner whose lookup and transfer ask identity() (the app's assignments)
+    leaverPartyId,
+    // for the app's review and steps of a disable
+    worksOnWithAnother,
+    // for the invitations of the people hired (Invitations.js), endsToCome for merge#Parties as well
+    hireOf,
+    separatedSince,
+    invitationEnded,
+    lockedEmployments,
+    endsToCome,
+    // for People's hire, which confirms the one its invitation goes to (Employment.js)
+    workAddress,
     execute: (op, parameters) => {
         if (!Object.hasOwn(operations, op)) throw new Error("Unknown lifecycle operation " + op)
         return operations[op](parameters)
     },
     // for People's withdraw#EmploymentChange, after its own check, and its daily job (Employment.js)
     withdrawAccessEnd,
-    closeDueAccounts
+    closeDueAccounts,
+    scheduleTermEnds
 })

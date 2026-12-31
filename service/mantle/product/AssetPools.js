@@ -7,11 +7,7 @@ const P = "mantle.product.",
 const lib = ec.resource.script("component://mr-mantle/service/mantle/ledger/EntityLib.js")
 const {find, one, rows, map, ms, denied, access} = lib
 const policy = ec.resource.script("component://mr-mantle/service/mantle/facility/WarehousePolicy.js")
-const call = (name, parameters = {}) => {
-    const out = ec.service.sync().name(name).parameters(parameters).disableAuthz().call() || {}
-    if (ec.message.hasError()) throw new Error(ec.message.getErrorsString())
-    return out
-}
+const {uncheckedCall: call} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const listLimit = 100,
     previewLimit = 200
 const roles = ["Vendor", "Customer"]
@@ -36,6 +32,13 @@ function pool(assetPoolId, manage = false) {
     if (manage) requireManage()
     return found
 }
+// The pool stock of an owner is put in: one the user may read, of that owner. Answers its id.
+function poolFor(assetPoolId, ownerPartyId) {
+    const found = pool(assetPoolId)
+    if (found.ownerPartyId !== "_NA_" && found.ownerPartyId !== ownerPartyId)
+        denied("POOL_UNAVAILABLE", "Asset pool " + (found.pseudoId || assetPoolId) + " is not of the stock's owner")
+    return found.assetPoolId
+}
 function requireManage() {
     if (!access.has("STOCK_POLICY_MANAGE")) denied("POLICY_MANAGE_REQUIRED", "Warehouse manager authority is required")
 }
@@ -54,11 +57,10 @@ function findPools(p) {
     if (p.ownerPartyId) query = query.condition("ownerPartyId", p.ownerPartyId)
     const term = String(p.term || "").trim()
     if (term) {
-        const cf = ec.entity.conditionFactory,
-            like = "%" + term.replace(/[\\%_]/g, c => "\\" + c) + "%"
+        const cf = ec.entity.conditionFactory
         query = query.condition(
             cf.makeCondition(
-                ["assetPoolId", "pseudoId", "description"].map(field => cf.makeCondition(field, "like", like).ignoreCase()),
+                ["assetPoolId", "pseudoId", "description"].map(field => cf.makeCondition(field, "contains", term).ignoreCase()),
                 "or"
             )
         )
@@ -165,7 +167,10 @@ function storeMember(p, kind) {
         key = {assetPoolId: found.assetPoolId}
     const values = {}
     if (kind === "party") {
-        if (!p.partyId || !one("mantle.party.Party", {partyId: p.partyId})) denied("POLICY_INVALID", "Choose a party")
+        // a new member is a party the user reads; a membership there is changes and ends whoever it is of
+        const member = p.partyId && find(entity, {assetPoolId: found.assetPoolId, partyId: p.partyId}).limit(1).one()
+        if (!member && !ec.resource.script("component://mr-mantle/service/mantle/party/PartyNotes.js").reads(p.partyId))
+            denied("POLICY_INVALID", "Choose a party")
         if (!blank(p.roleTypeId) && !roles.includes(p.roleTypeId))
             denied("POLICY_INVALID", "A pool party is a vendor, a customer or either")
         key.partyId = p.partyId
@@ -273,4 +278,4 @@ function execute(op, p) {
     if (!operations[op]) throw new Error("Unknown asset pool operation " + op)
     return operations[op](p)
 }
-;({execute})
+;({execute, poolFor})

@@ -62,9 +62,14 @@ const clockSlackMs = 5 * 60 * 1000
 const facilityDepth = 12
 const chainLimit = 50
 
-const {blank, textOrNull: text, statusText, enumText} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {
+    blank,
+    textOrNull: text,
+    statusText,
+    enumText,
+    nowMillis: nowMs
+} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const factory = () => ec.entity.conditionFactory
-const nowMs = () => ms(ec.user.nowTimestamp)
 const dateText = value => (value == null || value === "" ? "" : lib.dateText(value))
 const ids = list => Array.from(new Set(list.filter(Boolean)))
 
@@ -143,7 +148,10 @@ function productionAuthority(p, resource) {
         denied("SOURCE_INVALID", "A stop's outage starts with the stop and is ended by restoring the equipment")
     if (!blank(p.unavailabilityReasonEnumId) && p.unavailabilityReasonEnumId !== "RurEquipmentFault")
         denied("SOURCE_INVALID", "A stop's outage is an equipment fault")
-    if (!productionPermissions.some(lib.access.has) || !facilityScope.owns(facilityScope.scope(), stop.organizationPartyId))
+    if (
+        !productionPermissions.some(lib.access.has) ||
+        !facilityScope.owns(facilityScope.scope("MANUFACTURING"), stop.organizationPartyId)
+    )
         denied("PERMISSION_DENIED", "Downtime " + stop.productionDowntimeId + " is not one you may report")
     const home = resource.asset.facilityId ? maintenanceAccess.facilityOrganization(resource.asset.facilityId) : null
     return {organizationPartyId: home || resource.asset.ownerPartyId || null, work: null}
@@ -474,7 +482,7 @@ function blockAuthority(resource) {
             : null
     if (center && schedulingPermissions.some(lib.access.has)) {
         const organizationPartyId = maintenanceAccess.facilityOrganization(resource.facilityId)
-        if (organizationPartyId && facilityScope.owns(facilityScope.scope(), organizationPartyId))
+        if (organizationPartyId && facilityScope.owns(facilityScope.scope("MANUFACTURING"), organizationPartyId))
             return {organizationPartyId, userScope, maintenance: false}
     }
     if (caps.policyEdit || caps.supervise) denied("RECORD_UNAVAILABLE", resource.name + " is not available")

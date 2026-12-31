@@ -28,10 +28,7 @@ const maxDayPeriods = 62
 const nextAvailableDays = 60
 const {hourMs, dayMs, blank, rounded} = time
 const decimal = value => toDecimal(value == null || value === "" ? 0 : value)
-const like = (field, term) =>
-    ec.entity.conditionFactory
-        .makeCondition(field, "like", "%" + String(term).replace(/[\\%_]/g, character => "\\" + character) + "%")
-        .ignoreCase()
+const has = (field, term) => ec.entity.conditionFactory.makeCondition(field, "contains", term).ignoreCase()
 const hoursText = value => String(rounded(value))
 const utilizationFormula =
     "Utilization is booked hours over available hours (calendar-adjusted hours less downtime); it is not OEE."
@@ -91,7 +88,7 @@ function centerFind(userScope, p) {
     }
     if (!blank(p.text)) {
         const factory = ec.entity.conditionFactory
-        query = query.condition(factory.makeCondition([like("facilityId", p.text), like("facilityName", p.text)], "or"))
+        query = query.condition(factory.makeCondition([has("facilityId", p.text), has("facilityName", p.text)], "or"))
     }
     return query.orderBy("facilityName").orderBy("facilityId")
 }
@@ -105,8 +102,9 @@ function rateText(ctx, facilityId, date) {
         .join("; ")
 }
 
-// The center's booked operations over the range: each with its hours, interval (null without dates) and work time.
-function bookedOperations(ctx, center, range, calendar) {
+// The center's booked operations over the range: each with its hours, interval (null without dates) and work time. One of
+// another organization than the user's counts, and a finding of it does not name it.
+function bookedOperations(ctx, userScope, center, range, calendar) {
     const findings = []
     const booked = []
     // an operation that runs past the range is prorated over all its work hours, so its calendar is read over its dates
@@ -124,9 +122,12 @@ function bookedOperations(ctx, center, range, calendar) {
             hours = time.operationHours(ctx, operation, run)
         } catch (error) {
             ec.logger.error("Work center load of operation " + operation.workEffortId + ": " + error.message)
+            const own = facilityScope.owns(userScope, run.organizationPartyId)
             findings.push({
-                workEffortId: operation.workEffortId,
-                message: "No hours for " + operation.workEffortId + ": " + error.message
+                workEffortId: own ? operation.workEffortId : null,
+                message: own
+                    ? "No hours for " + operation.workEffortId + ": " + error.message
+                    : "No hours for an operation of another organization"
             })
             continue
         }
@@ -205,7 +206,7 @@ function centerLoad(ctx, userScope, facility, range, periods) {
     const plant = plantId ? one(FACILITY, {facilityId: plantId}) : null
     const {calendar, offline} = time.freeOf(ctx, center, range.fromMs, range.thruMs)
     const offlineIntervals = time.offlineIntervals(offline)
-    const {booked, findings} = bookedOperations(ctx, center, range, calendar)
+    const {booked, findings} = bookedOperations(ctx, userScope, center, range, calendar)
     const factor = (center.parallelSlots * center.efficiency) / 100
     const periodList = periods.map(([from, thru], index) => {
         const period = [[from, thru]]

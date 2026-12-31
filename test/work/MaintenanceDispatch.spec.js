@@ -211,6 +211,7 @@ spec({
         // the qualified technician's own account, a technician (assigned view) and, for the away one, no Maintenance permission
         state.tech = user("TECH", ["MAINTENANCE_ASSIGNED_VIEW", "MAINTENANCE_EXECUTE"], orgA, state.qualified)
         state.member = user("MEMBER", [], orgA, state.away)
+        state.lapsed = user("LAPSED", ["MAINTENANCE_ASSIGNED_VIEW", "MAINTENANCE_EXECUTE"], orgA, state.expired)
         // the compressor's service in the window, its skill at level 3 proved by the certificate; a pump job; B's work
         const made = as(state.planner, S + "create#MaintenanceWorkOrder", {
             assetId: prefix + "_COMP",
@@ -275,18 +276,25 @@ feature("the planner's picker ranks a technician on leave below the free ones an
     }
 })
 
-feature("assigning the expired technician warns; under the block policy it is refused and Start rechecks the assignees", {
+feature("the expired technician is assigned or takes the work with a warning; under the block policy refused, as is Start", {
     when() {
+        const take = () => as(state.lapsed, S + "take#MaintenanceWorkOrder", {workEffortId: state.compressor})
+        const free = () =>
+            as(state.planner, S + "schedule#MaintenanceWorkOrder", {workEffortId: state.compressor, assigneePartyIds: []})
+        const taken = take()
+        free()
         const warned = as(state.planner, S + "schedule#MaintenanceWorkOrder", {
             workEffortId: state.compressor,
             assigneePartyIds: [state.expired]
         })
-        const policy = as(state.supervisor, T + "store#MaintenancePolicy", {organizationPartyId: orgA, qualificationBlocks: "Y"})
+        as(state.supervisor, T + "store#MaintenancePolicy", {organizationPartyId: orgA, qualificationBlocks: "Y"})
         const read = as(state.supervisor, T + "get#MaintenancePolicy", {organizationPartyId: orgA}).policy
         const startBlocked = as(state.supervisor, S + "transition#MaintenanceWorkOrder", {
             workEffortId: state.compressor,
             action: "start"
         })
+        free()
+        const takeBlocked = take()
         const replaced = as(state.planner, S + "schedule#MaintenanceWorkOrder", {
             workEffortId: state.compressor,
             assigneePartyIds: [state.qualified]
@@ -312,9 +320,11 @@ feature("assigning the expired technician warns; under the block policy it is re
             assigneePartyIds: [state.expired]
         })
         as(state.supervisor, T + "store#MaintenancePolicy", {organizationPartyId: orgA, qualificationBlocks: "N"})
-        return {warned, policy, read, startBlocked, replaced, blocked, assignees: assigneeIds, started, unchecked}
+        return {taken, takeBlocked, warned, read, startBlocked, replaced, blocked, assignees: assigneeIds, started, unchecked}
     },
-    then({warned, read, startBlocked, replaced, blocked, assignees, started, unchecked}) {
+    then({taken, takeBlocked, warned, read, startBlocked, replaced, blocked, assignees, started, unchecked}) {
+        taken.qualificationWarnings.map(row => [row.partyId, row.state]) == [[state.expired, "expired"]]
+        takeBlocked == "QUALIFICATION_BLOCKED"
         warned.qualificationWarnings.length == 1
         warned.qualificationWarnings[0].partyId == state.expired && warned.qualificationWarnings[0].state == "expired"
         read.qualificationBlocks == true
@@ -367,7 +377,25 @@ feature("team membership grants no permission; the team is read with its members
             teamPartyId: team,
             facilityId: prefix + "_OTHER_SITE"
         })
+        // the project its repairs are charged to is one of the team's organization
+        for (const [workEffortId, ownerPartyId] of [[prefix + "_PRJ", orgA], [prefix + "_OTHER_PRJ", orgB]])
+            call("create#mantle.work.effort.WorkEffort", {
+                workEffortId, workEffortTypeEnumId: "WetProject", workEffortName: "Pump hall rebuild", ownerPartyId, statusId: "WeInProgress"
+            })
+        const otherProject = as(state.supervisor, T + "store#MaintenanceTeamDefaults", {
+            teamPartyId: team, projectWorkEffortId: prefix + "_OTHER_PRJ"
+        })
+        const unseen = as(state.supervisor, T + "store#MaintenanceTeamDefaults", {
+            teamPartyId: team, projectWorkEffortId: prefix + "_PRJ"
+        })
+        call("create#mantle.work.effort.WorkEffortParty", {
+            workEffortId: prefix + "_PRJ", partyId: prefix + "_P_SUPERVISOR", roleTypeId: "Manager", fromDate: 1000
+        })
+        const ownProject = as(state.supervisor, T + "store#MaintenanceTeamDefaults", {
+            teamPartyId: team, projectWorkEffortId: prefix + "_PRJ"
+        })
         const after = as(state.planner, T + "find#MaintenanceTeams", {teamPartyId: team}).teamList[0]
+        const bySupervisor = as(state.supervisor, T + "find#MaintenanceTeams", {teamPartyId: team}).teamList[0]
         const ranked = as(state.planner, S + "find#MaintenanceCandidates", {workEffortId: state.pump}).candidateList
         return {
             memberReads,
@@ -382,6 +410,10 @@ feature("team membership grants no permission; the team is read with its members
             future,
             written,
             otherFacility,
+            otherProject,
+            unseen,
+            ownProject,
+            bySupervisor,
             after,
             ranked
         }
@@ -391,8 +423,13 @@ feature("team membership grants no permission; the team is read with its members
         r.memberTeams == "PERMISSION_DENIED"
         r.staleTeam == "RECORD_CHANGED"
         Number(r.written.thruDate) == r.future
-        r.after.maintenanceTeamDefaultsId == r.stored.maintenanceTeamDefaultsId
-        r.techReads == "NOT_ASSIGNED"
+        r.after.maintenanceTeamDefaultsId == r.ownProject.maintenanceTeamDefaultsId
+        // a project is chosen and named by who sees it; to another it is its id
+        r.otherProject == "PROJECT_INVALID" && r.unseen == "PROJECT_INVALID"
+        r.bySupervisor.defaults.projectName == "Pump hall rebuild"
+        r.after.defaults.projectName == prefix + "_PRJ"
+        // the technician, who holds Execute, reads the team's work nobody has: it is theirs to take, not theirs
+        r.techReads.canTake == true && r.techReads.assigned == false
         const found = r.teams.teamList.find(row => row.teamPartyId == team)
         found.memberCount == 3 && found.leadName.includes("Away")
         found.members.length == 3

@@ -138,6 +138,8 @@ function storeLocation(p) {
         text(p.locationSeqId) || [p.areaId, p.aisleId, p.sectionId, p.levelId, p.positionId].map(v => text(v) || "").join("")
     if (!locationSeqId) denied("LOCATION_REQUIRED", "Give the location an id, or its area, aisle, section, level or position")
     const existing = find(locationEntity, {facilityId: facility.facilityId, locationSeqId}).forUpdate(true).one()
+    // a change of one location names one that is there (update#FacilityLocation)
+    if (!existing && p.isChange) denied("LOCATION_UNAVAILABLE", "Location " + locationSeqId + " is not available")
     if (existing && p.isNew)
         denied("LOCATION_EXISTS", "Location " + locationSeqId + " already exists in " + facilityLabel(facility))
     if (existing && closed(existing)) denied("LOCATION_CLOSED", "Location " + locationSeqId + " is closed; reopen it first")
@@ -166,7 +168,7 @@ function storeLocation(p) {
     const fields = ["locationTypeEnumId", "description", "areaId", "aisleId", "sectionId", "levelId", "positionId"]
     const values = {facilityId: facility.facilityId, locationSeqId}
     for (const name of fields.concat(["capacity", "capacityUomId", "sequenceNum", "storageTypeEnumId"]))
-        if (p[name] !== undefined) values[name] = blank(p[name]) ? null : p[name]
+        if (lib.given(p, name)) values[name] = blank(p[name]) ? null : p[name]
     if (existing) call("update#" + locationEntity, values)
     else call("mantle.facility.FacilityServices.create#FacilityLocation", values)
     return {facilityId: facility.facilityId, locationSeqId, created: !existing}
@@ -403,7 +405,7 @@ function execute(op, parameters) {
     return operations[op](parameters)
 }
 // A person's change of a facility's contact information (the party ContactServices' create# for a facility, the facility
-// ContactServices; mr-moqui plans/Big-Reviews1.md 2.1): FACILITY_EDIT and a facility of the user's, as the saves take them;
+// ContactServices; mr-moqui plans/archive/Big-Reviews1.md 2.1): FACILITY_EDIT and a facility of the user's, as the saves take them;
 // a system administrator changes any facility's, one with no owner too (as requirePartyEdit any party's).
 function requireFacilityEdit(facilityId) {
     if (lib.access.systemAdmin()) return find(facilityEntity, {facilityId: text(facilityId) || "_NA_"}).one()

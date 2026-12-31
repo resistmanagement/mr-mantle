@@ -71,6 +71,25 @@ function partsOf(list) {
     return parts
 }
 
+// A wave of picklists (create#ShipmentLoadsForOrders with an operation key): the operation begun, or its first answer
+function beginWave(p) {
+    const posting = ec.resource.script("component://mr-mantle/service/mantle/shipment/StockPosting.js")
+    return posting.begin(p, "ShipmentLoadWave", "SHIPMENT_LOAD_EDIT", [
+        "facilityId",
+        "workEffortName",
+        "ordersPerPicklist",
+        "orderParts",
+        "groups",
+        "excludeOnPicklist",
+        "excludeNotPickLoc",
+        "onlyPartlyShipped",
+        "assigneePartyId"
+    ])
+}
+// What refuses a wave at once
+function checkWave(p) {
+    if (!beginWave(p).previous) loadFacility(facilityScope.scope(), p.facilityId)
+}
 // The groups of a preview a screen posts back (a List, or its JSON text), or null for none; each group's parts are
 // checked again by create#ShipmentLoadGroup.
 function groupsOf(groups) {
@@ -135,11 +154,11 @@ function evaluate(part, facilityId, options, lock = false) {
             )
                 return exclude("ON_PICKLIST", "Order " + partKey(part) + " is already on picklist or shipment " + shipment.shipmentId)
         }
-        const factor = number(call("mantle.order.OrderServices.get#OrderItemStockFactor", {orderItem: item}).stockFactor) || 1
+        const needs = number(ec.resource.script("component://mr-mantle/service/mantle/order/LineUnits.js").of(item).needs)
         const issued = rows("mantle.product.issuance.AssetIssuance", {orderId: item.orderId, orderItemSeqId: item.orderItemSeqId})
             .reduce((sum, row) => sum + number(row.quantity), 0)
         issuedTotal += issued
-        needed += Math.max(0, number(item.quantity) * factor - issued)
+        needed += Math.max(0, needs - issued)
         for (const reservation of rows("mantle.product.issuance.AssetReservation", {
             orderId: item.orderId,
             orderItemSeqId: item.orderItemSeqId
@@ -481,6 +500,8 @@ function storeAssignment(p) {
     text,
     truthy,
     partsOf,
+    beginWave,
+    checkWave,
     groupsOf,
     optionsOf,
     loadFacility,

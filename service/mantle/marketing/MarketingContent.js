@@ -46,8 +46,7 @@ const openCampaignStatuses = ["MKTG_CAMP_PLANNED", "MKTG_CAMP_APPROVED", "MKTG_C
 const kinds = {CckBlogPost: "Blog post", CckSitePage: "Landing page", CckWikiPage: "Wiki page", CckFile: "File"}
 const limits = {useText: 255, metaDescription: 160, posts: 10, categoryPosts: 1000, sends: 50}
 
-const {text, blank, statusText} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
-const nowMs = () => ms(ec.user.nowTimestamp)
+const {text, blank, statusText, nowMillis: nowMs} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const userText = userId => (userId ? one("moqui.security.UserAccount", {userId})?.userFullName || userId : "")
 // Text for HTML and for the locked renderer: markup escaped, and $ and # too, so a post's words never read as an expression.
 const esc = value =>
@@ -456,7 +455,7 @@ function storeContent(p) {
     call("update#" + CONTENT, {
         campaignContentId: row.campaignContentId,
         useText: p.useText != null ? useText || null : row.useText,
-        intendedDate: p.intendedDate !== undefined ? (blank(p.intendedDate) ? null : p.intendedDate) : row.intendedDate
+        intendedDate: lib.given(p, "intendedDate") ? (blank(p.intendedDate) ? null : p.intendedDate) : row.intendedDate
     })
     return {campaignContentId: row.campaignContentId, created: false}
 }
@@ -805,8 +804,8 @@ function recordPosts(campaignSendId, campaignSendPreparationId, assembled) {
 
 // ===== a landing page's optional review (impl-marketing §4 Nov 14, P15) =====
 // The page kind of Marketing's approvals (MarketingApprovals.js targetKinds.page): a landing page of a Marketing mount, its
-// organization the mount's, its revision the count of its text's saved versions (WikiPageHistory), so a save after a request makes
-// the request stale; its author whoever saved the current version. A review publishes nothing: publish#SitePage stays the content
+// organization the mount's, its revision the count of its text's saved versions (WikiPageHistory), so a save after a request
+// ends the request (MarketingApprovals.js textSaved); its author whoever saved the current version. A review publishes nothing: publish#SitePage stays the content
 // grant's act with or without one.
 const HISTORY = "moqui.resource.wiki.WikiPageHistory"
 const pageHistory = row =>

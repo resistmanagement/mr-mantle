@@ -22,6 +22,7 @@ const carts = () => ec.resource.script("component://mr-mantle/service/mantle/ord
 const settings = () => ec.resource.script("component://mr-mantle/service/mantle/product/StoreCheckout.js")
 const publicApps = () => ec.resource.script("component://mr-mantle/service/mantle/public/PublicApps.js")
 const cardEntries = () => ec.resource.script("component://mr-mantle/service/mantle/account/CardEntries.js")
+const recentSignIn = () => ec.resource.script("component://mr-mantle/service/mantle/public/RecentSignIn.js")
 const {find, one, rows, call, ms} = lib
 const ownership = ec.resource.script("component://mr-mantle/service/mantle/product/StoreOwnership.js")
 const C = "mantle.order.StoreCheckout"
@@ -50,6 +51,7 @@ const statusTexts = {
 }
 
 // ===== values =====
+const {openStatuses: openCaseStatuses} = ec.resource.script("component://mr-mantle/service/mantle/request/CaseStatuses.js")
 const {text, dec, yes, enumText} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 function refuse(kind, code, message, field) {
     const error = new Error(code + (field ? "[" + field + "]" : "") + ": " + message)
@@ -296,7 +298,7 @@ function actionsOf(shop, order, via) {
         orderId: order.orderId,
         requestTypeEnumId: "RqtOrderChange",
         orderChangeKindEnumId: "OckCancel"
-    }).some(row => ["ReqSubmitted", "ReqReviewed", "ReqWaitingCustomer", "ReqInProgress"].includes(row.statusId))
+    }).some(row => openCaseStatuses.includes(row.statusId))
     const q = "?orderId=" + encodeURIComponent(order.orderId)
     return {
         requestReturnUrl: supportUrl("/RequestReturn" + q),
@@ -765,7 +767,7 @@ function getPaymentMethods(p) {
     const partyId = requireSelf()
     return {methods: methodList(partyId), canAdd: !!setupGateway(shop)}
 }
-// begin#PaymentMethodSetup (AddMethod): the store's gateway's hosted setup for the verified account: the provider's page
+// begin#PaymentMethodSetup (AddMethod), after a recent sign-in: the store's gateway's hosted setup for the verified account: the provider's page
 // (a redirect, or a form the frontend's relay posts) returning to the Shop mount's PaymentMethods/return; the setup's
 // reference comes back with it.
 function beginPaymentMethodSetup(p) {
@@ -774,6 +776,8 @@ function beginPaymentMethodSetup(p) {
     const partyId = requireSelf()
     const gateway = setupGateway(shop)
     if (!gateway) refuse("Unavailable", "PROVIDER_UNAVAILABLE", "This store cannot keep cards now")
+    // adding a card and ending one each ask a sign-in in the last five minutes (ASVS 7.5.3); the provider's return does not
+    recentSignIn().required()
     const reference = ec.user.randomString(20).replace(/[^A-Za-z0-9]/g, "x")
     const returnUrl = publicApps().pageUrl(shop.siteId, "shop", "/PaymentMethods/return?setup=" + encodeURIComponent(reference))
     let out
@@ -817,7 +821,7 @@ function finishPaymentMethodSetup(p) {
     const methods = methodList(partyId)
     return {methods, added: Math.max(0, methods.length - before)}
 }
-// end#PaymentMethod (EndMethod): an own method ended (Mantle's delete#PaymentMethod); the recurring orders it charges are
+// end#PaymentMethod (EndMethod), after a recent sign-in: an own method ended (Mantle's delete#PaymentMethod); the recurring orders it charges are
 // named, and with any the end needs confirming (confirm), so none silently loses its method.
 function endPaymentMethod(p) {
     shopOf(p)
@@ -826,6 +830,7 @@ function endPaymentMethod(p) {
         ? one("mantle.account.method.PaymentMethod", {paymentMethodId: text(p.paymentMethodId)})
         : null
     if (!method || method.ownerPartyId !== partyId || method.thruDate) notAvailable()
+    recentSignIn().required()
     const contracts = contractsOf(method.paymentMethodId)
     if (contracts.length && !yes(p.confirm))
         return {ended: false, needsConfirmation: true, contracts, methods: methodList(partyId)}

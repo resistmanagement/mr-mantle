@@ -26,6 +26,7 @@
 const lib = ec.resource.script("component://mr-mantle/service/mantle/ledger/EntityLib.js")
 const marketingAccess = ec.resource.script("component://mr-mantle/service/mantle/marketing/MarketingAccess.js")
 const places = () => ec.resource.script("component://mr-mantle/service/mantle/work/EventRegistrationPlaces.js")
+const setup = () => ec.resource.script("component://mr-mantle/service/mantle/work/EventRegistrations.js")
 const {find, one, rows, call, denied, ms} = lib
 
 const OFFER = "mantle.work.registration.EventRegistrationOffer"
@@ -58,8 +59,12 @@ const reasonTexts = {
 }
 const OVERRIDABLE = ["PENDING", "UNCONFIRMED"]
 
-const {blank, textOrNull: text, yes} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
-const nowMs = () => Number(ms(ec.user.nowTimestamp))
+const {
+    blank,
+    textOrNull: text,
+    yes,
+    nowMillis: nowMs
+} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const L = words => ec.l10n.localize(words)
 const revisionOf = row => String(ms(row.lastUpdatedStamp) ?? "")
 const zoneText = (value, zone) =>
@@ -78,7 +83,9 @@ function currentDevice() {
 // The organizations a display account serves: those of its party.
 function displayOrganizations() {
     const partyId = ec.user.userAccount?.partyId
-    return partyId ? Array.from(call("mantle.party.PartyServices.get#PartyInternalOrgIds", {partyId}).userOrgIds || []) : []
+    if (!partyId) return []
+    const {userOrgIds} = call("mantle.party.PartyServices.get#PartyInternalOrgIds", {partyId})
+    return ec.resource.script("component://mr-mantle/service/mantle/party/Households.js").inMode(userOrgIds)
 }
 const unavailable = id => denied("RECORD_UNAVAILABLE", "Registration offer " + (id || "") + " is not available")
 // The caller at an offer's door: {offer, staff: true, userScope} for an events manager of its organization, {offer, device} for its
@@ -160,10 +167,10 @@ function attendanceView(door, attendance, zone) {
         })
     return view
 }
-// Whether the occurrence's door is open now: the event not cancelled, within the window. A reason code or null.
+// Whether the occurrence's door is open now: the event, and this date of it, not cancelled, within the window. A reason code or null.
 function doorReason(offer) {
     const workEffort = one(WORK_EFFORT, {workEffortId: offer.workEffortId})
-    if (!workEffort || workEffort.statusId === "WeCancelled") return "EVENT_CANCELLED"
+    if (!workEffort || setup().isCalledOff(workEffort, offer)) return "EVENT_CANCELLED"
     const start = Number(ms(offer.occurrenceStart) ?? 0)
     const end = Number(ms(offer.occurrenceEnd) ?? start)
     const now = nowMs()
@@ -256,7 +263,6 @@ function deskOf(door) {
 // confirms a hidden name.
 function candidatesOf(door, term) {
     const words = String(term).slice(0, limits.term)
-    const like = "%" + words.replace(/[\\%_]/g, character => "\\" + character) + "%"
     const factory = ec.entity.conditionFactory
     const visible = factory.makeCondition(
         [
@@ -267,12 +273,7 @@ function candidatesOf(door, term) {
     )
     const people = Array.from(
         find("mantle.party.PartyDetail")
-            .condition(
-                factory.makeCondition(
-                    ["firstName", "lastName"].map(field => factory.makeCondition(field, "like", like).ignoreCase()),
-                    "or"
-                )
-            )
+            .condition(lib.nameCondition(["firstName", "lastName"], words))
             .condition(visible)
             .selectField("partyId")
             .limit(500)
@@ -280,7 +281,7 @@ function candidatesOf(door, term) {
     ).map(row => row.partyId)
     const byAddress = Array.from(
         find("mantle.party.contact.PartyContactMechInfo")
-            .condition(factory.makeCondition("infoString", "like", like).ignoreCase())
+            .condition(factory.makeCondition("infoString", "contains", words).ignoreCase())
             .condition("contactMechTypeEnumId", "CmtEmailAddress")
             .selectField("partyId")
             .limit(200)
@@ -289,7 +290,7 @@ function candidatesOf(door, term) {
     const partyIds = [...new Set([...people, ...byAddress])]
     const conditions = [
         factory.makeCondition("eventRegistrationId", "equals", words),
-        factory.makeCondition("attendeeName", "like", like).ignoreCase()
+        factory.makeCondition("attendeeName", "contains", words).ignoreCase()
     ]
     if (partyIds.length) conditions.push(factory.makeCondition("attendeePartyId", "in", partyIds))
     return Array.from(

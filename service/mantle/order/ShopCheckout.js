@@ -51,6 +51,7 @@ const lib = ec.resource.script("component://mr-mantle/service/mantle/ledger/Enti
 const carts = () => ec.resource.script("component://mr-mantle/service/mantle/order/ShopCart.js")
 const catalog = () => ec.resource.script("component://mr-mantle/service/mantle/product/ShopCatalog.js")
 const settings = () => ec.resource.script("component://mr-mantle/service/mantle/product/StoreCheckout.js")
+const names = () => ec.resource.script("component://mr-mantle/service/mantle/party/PartyNames.js")
 const attempts = () => ec.resource.script("component://mr-mantle/service/mantle/account/PaymentAttempts.js")
 const externalAccess = () => ec.resource.script("component://mr-mantle/service/mantle/party/ExternalAccess.js")
 const publicApps = () => ec.resource.script("component://mr-mantle/service/mantle/public/PublicApps.js")
@@ -76,8 +77,10 @@ const limits = {
     placementTries: 5,
     orderLinkDays: 366,
     reconcileBatch: 200,
-    // guest orders with nothing due an address takes on a site in an hour (SEC-PSS-06)
-    freeGuestOrders: 5
+    // guest orders with nothing due an address takes on a site in an hour (SEC-PSS-06), and a requester makes in ten
+    // minutes, many enough for the people of an office behind one address
+    freeGuestOrders: 5,
+    freeRequesterOrders: 20
 }
 const openStatuses = ["ScoEditing", "ScoReady", "ScoReviewRequired", "ScoPaymentPending", "ScoPlacementPending"]
 const editableStatuses = ["ScoEditing", "ScoReady", "ScoReviewRequired"]
@@ -106,8 +109,7 @@ const changeTexts = {
 }
 
 // ===== values =====
-const {text, dec, enumText} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
-const nowMs = () => ms(ec.user.nowTimestamp)
+const {text, dec, enumText, nowMillis: nowMs} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const yes = value => value === true || value === "true" || value === "Y" || value === "on"
 const no = value => value === false || value === "false" || value === "N"
 function refuse(kind, code, message, field) {
@@ -679,7 +681,8 @@ function beginCheckout(p) {
         accountCheckout: account ? "Y" : "N",
         policyJson: JSON.stringify(policy),
         contactEmail: account?.emailAddress || null,
-        contactName: person ? [person.firstName, person.lastName].filter(Boolean).join(" ") || null : null,
+        // a person made for the account has one name that is nobody's (ensureParty of Forum.js): they type their own
+        contactName: (!names().isUnnamed(person) && names().displayName(person)) || null,
         expireDate: new Date(nowMs() + limits.checkoutDays * 86400000),
         createdDate: ec.user.nowTimestamp
     })
@@ -708,7 +711,8 @@ function resumeCheckout(p) {
 // ===== operations: contact and addresses =====
 const emailPattern = /^[^@\s<>"]{1,64}@[^@\s<>"]{1,190}\.[A-Za-z]{2,63}$/
 // set#CheckoutContact: the buyer's email, name and phone (the store's phone policy). A guest's go on the cart's guest
-// party (its name and a primary email address, kept on the order part); an account's email is the account's. Nothing
+// party (its name and a primary email address, kept on the order part); an account's email is the account's, and the name
+// is its person's only where that one was made for the account and has nobody's name (PartyNames.js, isUnnamed). Nothing
 // says whether an account uses the email.
 function setCheckoutContact(p) {
     const reached = requireCartWrite(reach(p))
@@ -736,14 +740,16 @@ function setCheckoutContact(p) {
         contactPhone: phoneMode === "hidden" ? null : phone || null
     }
     lockForWrite(reached)
-    if (!account) {
-        const partyId = checkout.customerPartyId
+    const partyId = account ? ec.user.userAccount?.partyId : checkout.customerPartyId
+    if (!account || (partyId && names().isUnnamed(one("mantle.party.Person", {partyId})))) {
         const [firstName, ...rest] = name.split(/\s+/)
         call("update#mantle.party.Person", {
             partyId,
             firstName: firstName.slice(0, 60),
             lastName: rest.join(" ").slice(0, 60) || null
         })
+    }
+    if (!account) {
         if (email !== checkout.contactEmail) {
             const created = call("mantle.party.ContactServices.create#EmailAddress", {
                 emailAddress: email,
@@ -1132,9 +1138,12 @@ function visitorKeyHashOf(visitorKey, checkout, part) {
 // freeze: under the order's and the checkout's locks, every price, line, quote, tax, promotion limit and the terms checked
 // again; a change is recorded (the cart repriced, the quote applied, the checkout reviewRequired) and answered, else the
 // snapshot is bound to the frozen revision and committed with the payment and its attempt (nothing due: no payment).
-// Counts a guest order with nothing due against its address on its site (record#Attempt, in a transaction of its own, so a
-// refused freeze still counts); past the limit it is refused as a rate limit.
+// Counts a guest order with nothing due against its requester, and then against its address on its site (record#Attempt, in a
+// transaction of its own, so a refused freeze still counts); past either limit it is refused as a rate limit. Where a registered
+// client names no visitor's address its visitors would share one count, so only the address typed is counted.
 function freeGuestLimit(checkout) {
+    if (!ec.user.context.passRequesterShared)
+        externalAccess().throttle("shop-free-orders", limits.freeRequesterOrders, "Wait a few minutes before placing another order")
     const key = "shop-free-order:" + checkout.siteId + ":" + text(checkout.contactEmail).toLowerCase()
     const allowed = ec.service
         .sync()
@@ -1320,6 +1329,7 @@ function authorizeStep(p) {
     const checkout = checkoutRow(p.checkoutId)
     if (!checkout?.paymentId || checkout.statusId !== "ScoPaymentPending") return {}
     const paymentId = checkout.paymentId
+    ec.resource.script("component://mr-mantle/service/mantle/account/GatewaySends.js").organizationsFirst(paymentId, "authorize")
     find(P, {paymentId}).forUpdate(true).one()
     const auth = attempts().asAttempt(paymentId, () =>
         call("mantle.account.PaymentServices.authorize#SinglePayment", {

@@ -2,17 +2,18 @@
 // ending a sanction asks a rank above its member's, as setting one does (ForumModeration.js endSanction); a category's own
 // staff read a member's scope, not the member's site-wide state (getMember); a join request is asked once, by a member in
 // good standing (Forum.js joinCategory); an owner's membership is changed only after a recent sign-in (setMembership,
-// require#RecentAuth); the author or staff hide a post's earlier versions from readers as they edit or later, and show
-// them again (updatePost, setPostHistory); drafts and previews are held to the post's limits, a member's draft count and
-// an expiry (storeDraft, previewPost, cleanup#Drafts); a member asks one export at a time, a staff member makes a bounded
-// number of report files a day, a site runs one operation of a kind at a time, and the dispatcher takes each site's oldest
-// run in turn (ForumOperations.js); a site's owners invite a bounded number of addresses a day (ForumLists.js
-// inviteListMembers); a site sends only as a sender of its own host name or one the operator names for it, checked again
-// at send time (storeMailSettings, ForumCore.js mailSettings); a list's archive is named only in the site's own import
-// directory, with one answer for a missing file and a wrong checksum, read once for its size and time and a bounded number
-// of times a day (importMbox); a topic links and shows only what is the site's (linkDiscussion, getTopicLinks); and a
-// member's HTML keeps an image only of the site's attachment downloads under its forum mount, in mail none (ForumCore.js
-// memberHtml); and a post keeps a random id while its internal rows take sequenced ones (ForumCore.js seqId).
+// require#RecentAuth), and a member is granted reading so too (ForumIntegration.js setAccessGrant); the author or staff hide
+// a post's earlier versions from readers as they edit or later, and show them again (updatePost, setPostHistory); drafts and
+// previews are held to the post's limits, a member's draft count and an expiry (storeDraft, previewPost, cleanup#Drafts); a
+// member asks one export at a time, a staff member makes a bounded number of report files a day, a site runs one operation
+// of a kind at a time, and the dispatcher takes each site's oldest run in turn (ForumOperations.js); a site's owners invite
+// a bounded number of addresses a day (ForumLists.js inviteListMembers); a site sends only as a sender of its own host name
+// or one the operator names for it, checked again at send time (storeMailSettings, ForumCore.js mailSettings); a list's
+// archive is named only in the site's own import directory, with one answer for a missing file and a wrong checksum, read
+// once for its size and time and a bounded number of times a day (importMbox); an account without a person joins with one of
+// its own (ensureParty); a topic links and shows only what is the site's (linkDiscussion, getTopicLinks); and a member's
+// HTML keeps an image only of the site's attachment downloads under its forum mount, in mail none (ForumCore.js memberHtml);
+// and a post keeps a random id while its internal rows take sequenced ones (ForumCore.js seqId).
 // Spec-local site, categories and accounts, through the PASS authority as a page's call arrives. Regression suite:
 // these are rules. Run: ./moq test mr-mantle --spec ForumStaffRules
 const lib = ec.resource.script("component://mr-mantle/test/smithy/SmithySpecLib.js")
@@ -202,6 +203,34 @@ feature("SEC-PFS-96: an owner's membership is changed only after a recent sign-i
     }
 })
 
+feature("SEC-PFS-221: staff grant a member reading after a recent sign-in, and end a grant with none asked", {
+    when() {
+        const grant = call =>
+            call("FSR_MOD", "setAccessGrant", {
+                handle: "fsrann",
+                targetType: "category",
+                contactListId: ids.approval,
+                reason: "Sponsor",
+                operationId: operationId()
+            })
+        const grants = () => count("mantle.public.PublicAccessGrant", {siteId: SITE, partyId: "FSR_ANN"})
+        const stale = grant(internalOp)
+        const none = grants()
+        const recent = grant(op)
+        const one = grants()
+        const ended = internalOp("FSR_MOD", "endAccessGrant", {grantId: recent.grantId, expectedRevision: 1, reason: "Over"})
+        return {stale, none, recent, one, ended}
+    },
+    then({stale, none, recent, one, ended}) {
+        stale.kind == "AuthenticationRequired"
+        stale.reason == "reauthRequired"
+        none == 0
+        recent.revision == 1
+        one == 1
+        ended.revision == 2
+    }
+})
+
 feature("SEC-PFS-95: a member who left the site is not made active, pending or suspended by staff; only joining brings them back", {
     when() {
         lib.account(SITE, "FSR_LEFT", {member: true, handle: "fsrleft"})
@@ -266,6 +295,32 @@ feature("a member who left joins again with a membership in effect; one who left
         gone.stateSetByPartyId == "FSR_HELD"
         rejoined.state == "active"
         joined == true
+    }
+})
+feature("an account that has no person yet, as the Register page makes it, joins with one of its own; without a verified address it gets neither", {
+    when() {
+        const registration = lib.row("mantle.public.PublicSite", {siteId: SITE}).registrationModeEnumId
+        lib.set("mantle.public.PublicSite", {siteId: SITE}, {registrationModeEnumId: "PrmOpen"})
+        const join = (userId, more) => {
+            lib.account(SITE, userId, more)
+            lib.set("moqui.security.UserAccount", {userId}, {partyId: null})
+            const out = op(userId, "joinSite"),
+                {partyId} = lib.row("moqui.security.UserAccount", {userId}),
+                person = partyId && lib.row("mantle.party.Person", {partyId})
+            return {...out, partyId, name: person && [person.firstName, person.lastName]}
+        }
+        const joined = join("FSR_NEW"),
+            open = join("FSR_NEWOPEN", {unconfirmed: true})
+        lib.set("mantle.public.PublicSite", {siteId: SITE}, {registrationModeEnumId: registration})
+        return {joined, member: lib.row("mantle.public.PublicSiteParty", {siteId: SITE, partyId: joined.partyId})?.statusId, open}
+    },
+    then({joined, member, open}) {
+        joined.state == "active"
+        // one name that is nobody's: none that a parcel, the village or a search for duplicates takes for theirs
+        assert.deepEqual(joined.name, ["Community member", null])
+        member == "PspActive"
+        open.kind == "Unauthorized"
+        open.partyId == null
     }
 })
 feature("SEC-PFS-98: GET tags counts at most 50 topics of a tag, and says when there are more", {
@@ -913,5 +968,56 @@ feature("a review is claimed and decided by the site's staff, and a member who i
         claimed == null
         decided == null
         state != "FriClaimed"
+    }
+})
+
+feature("a moderator releases their own post that the mail gateway marked, and nothing of it while a report on it waits", {
+    when() {
+        const held = title => {
+            lib.settled(SITE, "FSR_LMOD")
+            const {rootCommEventId} = op("FSR_LMOD", "publishPost", {
+                contactListId: ids.general,
+                title,
+                body: "<p>By mail</p>",
+                operationId: operationId()
+            })
+            lib.set("mantle.forum.ForumPostState", {communicationEventId: rootCommEventId}, {statusId: "FpsPending"})
+            const item = family =>
+                lib.make("mantle.forum.ForumReviewItem", {
+                    siteId: SITE,
+                    contactListId: ids.general,
+                    ...core().targetOf("post", rootCommEventId),
+                    targetRevision: lib.row("mantle.forum.ForumPostState", {communicationEventId: rootCommEventId}).revision,
+                    reasonEnumId: core().idOf("reviewReason", family),
+                    statusId: "FriPending",
+                    revision: 1,
+                    createdDate: ec.user.nowTimestamp
+                }).forumReviewItemId
+            return {rootCommEventId, item}
+        }
+        const decide = (username, reviewId) =>
+            kind(op(username, "decideReview", {reviewId, decision: "approved", reason: "Mine, by mail",
+                expectedRevision: Number(lib.row("mantle.forum.ForumReviewItem", {forumReviewItemId: reviewId}).revision)}))
+        const marked = held("FSR marked by mail")
+        const released = decide("FSR_LMOD", marked.item("mail-verdict"))
+        const reported = held("FSR marked and reported")
+        const verdict = reported.item("mail-verdict")
+        const flag = reported.item("flag")
+        return {
+            released,
+            state: lib.row("mantle.forum.ForumPostState", {communicationEventId: marked.rootCommEventId}).statusId,
+            ownVerdict: decide("FSR_LMOD", verdict),
+            refusal: op("FSR_LMOD", "claimReview", {reviewId: verdict, expectedRevision: 1}).message,
+            ownFlag: decide("FSR_LMOD", flag),
+            theirs: decide("FSR_MOD", flag)
+        }
+    },
+    then({released, state, ownVerdict, refusal, ownFlag, theirs}) {
+        refusal.includes("another moderator")
+        released == null
+        state == "FpsApproved"
+        ownVerdict == "Conflict"
+        ownFlag == "Conflict"
+        theirs == null
     }
 })

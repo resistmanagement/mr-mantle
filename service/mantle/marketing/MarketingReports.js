@@ -70,13 +70,12 @@ const releasedStatuses = [
     "CsCancelled"
 ]
 const engagementKinds = ["MteClick", "MteVisit"]
-const {text, blank, enumText, statusText} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {text, blank, enumText, statusText, unique} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const slices = (list, size = 500) => {
     const parts = []
     for (let at = 0; at < list.length; at += size) parts.push(list.slice(at, at + size))
     return parts
 }
-const unique = list => Array.from(new Set(list.filter(value => value != null && value !== "")))
 const organizationName = partyId => (partyId ? one("mantle.party.Organization", {partyId})?.organizationName || partyId : "")
 const num = value => (value == null || value === "" ? 0 : Number(value.toNumber ? value.toNumber() : value))
 const percentOf = (part, whole) => (whole ? Math.round((part / whole) * 1000) / 10 : null)
@@ -1272,7 +1271,7 @@ function keepWatermark(watermarkKey, itemCount, failed, prefix) {
 // - an audience import's staged rows past its expiry (its file purged by purge#AudienceImports): the name and masked address of each
 //   row cleared, its outcome kept;
 // - an unconfirmed public subscription request past its expiry by the grace days: removed with its tokens; a confirmed or decided one
-//   is kept;
+//   is kept, and so is one that staff filed, with its evidence, while its person waits;
 // - tracking events older than the organization's statisticsRetentionDays (none without the setting), and the visitor-key digest
 //   a checkout kept with an order of the organization placed before then (follow-up 4 review);
 // - personalized link tokens past their expiry.
@@ -1334,7 +1333,7 @@ function runMarketingRetention(p) {
     )
     // unconfirmed public requests past their expiry and the grace
     const requests = Array.from(
-        find(REQUEST, {statusId: "SrsPending"})
+        find(REQUEST, {statusId: "SrsPending", requestKindEnumId: "SrkPublic"})
             .condition("expireDate", "less", new Date(now - retention.graceDays * DAY))
             .condition("verifiedDate", "is-null", null)
             .limit(max)

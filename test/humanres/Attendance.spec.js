@@ -221,15 +221,17 @@ feature("a correction asked by the person and approved by their manager is the d
             thruTime: "16:00",
             reason: "Another"
         })
-        const own = run(state.uBob, A + "decide#Correction", {attendanceCorrectionId: asked.attendanceCorrectionId})
+        // what a decision of the correction names
+        const {recordRevision} = run(state.uMgr, A + "get#Day", {attendanceDayId: day.attendanceDayId})
+        const own = run(state.uBob, A + "decide#Correction", {attendanceCorrectionId: asked.attendanceCorrectionId, recordRevision})
         const outsider = run(state.hrB, A + "get#Day", {attendanceDayId: day.attendanceDayId})
-        const outsiderDecides = run(state.hrB, A + "decide#Correction", {attendanceCorrectionId: asked.attendanceCorrectionId})
+        const outsiderDecides = run(state.hrB, A + "decide#Correction", {attendanceCorrectionId: asked.attendanceCorrectionId, recordRevision})
         const toDecide = run(state.uMgr, A + "find#Attendance", {toDecide: true}).days
         const refusedNoReason = run(state.uMgr, A + "decide#Correction", {
-            attendanceCorrectionId: asked.attendanceCorrectionId,
+            attendanceCorrectionId: asked.attendanceCorrectionId, recordRevision,
             decision: "refuse"
         })
-        const approved = run(state.uMgr, A + "decide#Correction", {attendanceCorrectionId: asked.attendanceCorrectionId})
+        const approved = run(state.uMgr, A + "decide#Correction", {attendanceCorrectionId: asked.attendanceCorrectionId, recordRevision})
         const read = run(state.uBob, A + "get#Day", {attendanceDayId: day.attendanceDayId})
         return {day, noReason, asked, retried, second, own, outsider, outsiderDecides, toDecide, refusedNoReason, approved, read}
     },
@@ -411,5 +413,23 @@ feature("a workbook's sheet is previewed as its CSV would be, each row named by 
         preview.error == "" && preview.rowCount == 2 && preview.readyCount == 1 && preview.errorCount == 1
         problems.map(row => row.reasonCode).join(",") == "WORKER_UNKNOWN"
         problems[0].lineNumber == 4
+    }
+})
+
+feature("a file that names a person by the id they had before they were merged records the time of who they are now", {
+    when() {
+        const before = person("ANA_BEFORE")
+        call("update#mantle.party.Party", {partyId: before, mergedToPartyId: state.ana, disabled: "Y"})
+        const preview = importOf(file([before + ",2026-03-12 08:00,in,M1,door"]))
+        const rows = ec.entity
+            .find("mantle.humanres.attendance.AttendanceImportRow")
+            .condition({attendanceImportId: preview.attendanceImportId})
+            .disableAuthz()
+            .list()
+        return {preview, partyIds: Array.from(rows, row => row.partyId)}
+    },
+    then({preview, partyIds}) {
+        preview.error == "" && preview.readyCount == 1
+        partyIds == [state.ana]
     }
 })

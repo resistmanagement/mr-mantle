@@ -17,6 +17,7 @@
 // warehouse trips (mr-boss WH-TRIP) give a Delivery its driver and status: today it has neither, and no permission names it.
 const lib = ec.resource.script("component://mr-mantle/service/mantle/ledger/EntityLib.js")
 const maintenanceAccess = ec.resource.script("component://mr-mantle/service/mantle/work/MaintenanceAccess.js")
+const {noReplyAt} = ec.resource.script("component://mr-mantle/service/mantle/other/WebAddress.js")
 const {one, denied, ms} = lib
 
 const WORK = "mantle.work.effort.WorkEffort"
@@ -33,11 +34,10 @@ const MINUTE = 60000
 const LINK_PART = /^[A-Za-z0-9_-]{8,64}$/
 const ENDED_SECRET = "ended"
 
-const {blank, textOrNull: text} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {blank, textOrNull: text, find} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const L = words => ec.l10n.localize(words)
 const encode = value =>
     String(value == null ? "" : value).replace(/[&<>"']/g, ch => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[ch])
-const find = entity => ec.entity.find(entity).disableAuthz()
 
 /** A service called as the caller (withAuthz) or as the system; its errors thrown with its reason code. */
 function call(name, parameters, withAuthz) {
@@ -211,8 +211,7 @@ function sendLink(p) {
     const organizationName = partyName(record.organizationPartyId)
     // the organization's address, else no-reply at this server's own host (the web root's: the conf's, or a configured
     // site's; never a parameter)
-    const host = /^https?:\/\/([^/:]+)/.exec(root)?.[1]
-    const fromAddress = emailOf(record.organizationPartyId) || (host ? "no-reply@" + host : null)
+    const fromAddress = emailOf(record.organizationPartyId) || noReplyAt(root)
     if (!fromAddress) return {mailSent: false, mailReason: "NO_SENDER"}
     const sharer = partyName(ec.user.userAccount?.partyId) || ec.user.username
     const zone = zoneFor(record.customerPartyId, record.organizationPartyId)

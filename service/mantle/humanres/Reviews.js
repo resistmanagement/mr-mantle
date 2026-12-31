@@ -89,8 +89,7 @@ const peopleCap = 2000
 const listCap = 2000
 
 const ms = lib.ms
-const nowMs = () => ms(ec.user.nowTimestamp)
-const {text, yes: flag} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {text, yes: flag, nowMillis: nowMs} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const given = value => value != null
 const unique = people.unique
 const stampOf = row => String(ms(row?.lastUpdatedStamp) ?? 0)
@@ -573,7 +572,8 @@ function participantsOf(cycle) {
 // failure of one person is named and the rest go on. preview answers the people and their reviewers and changes nothing. Refused: no
 // development editor's reach (PERMISSION_DENIED), a cycle not in it (RECORD_UNAVAILABLE), a closed one (CYCLE_CLOSED), an ended
 // template (TEMPLATE_INVALID), a revision other than the one read (REVISION_CHANGED).
-function startCycle(p) {
+// What refuses the start at once
+function checkCycleStart(p) {
     const userScope = reviewScope()
     requireDevelopEdit(userScope, null)
     const cycle = cycleOf(p.reviewCycleId)
@@ -585,6 +585,10 @@ function startCycle(p) {
         denied("REVISION_CHANGED", "This cycle changed since you read it; open it again (revision " + stampOf(cycle) + ")")
     const template = templateOf(cycle.reviewTemplateId)
     if (!template || !isCurrent(template)) denied("TEMPLATE_INVALID", "The cycle's template has ended")
+    return {cycle, template}
+}
+function startCycle(p) {
+    const {cycle, template} = checkCycleStart(p)
     const reviewed = new Set(
         Array.from(find(REVIEW).condition("reviewCycleId", cycle.reviewCycleId).selectField("partyId").list()).map(
             row => row.partyId
@@ -877,9 +881,7 @@ function findReviews(p) {
 function answersOfStep(step) {
     if (!step.formResponseId) return []
     const response = one("moqui.screen.form.FormResponse", {formResponseId: step.formResponseId})
-    const responseMap = {}
-    for (const answer of rows("moqui.screen.form.FormResponseAnswer", {formResponseId: step.formResponseId}))
-        responseMap[answer.fieldName] = answer.valueText
+    const responseMap = forms().answerMapOf(step.formResponseId)
     return response ? forms().answersOf(step.formId, response.responseDate, responseMap) : []
 }
 function stepLine(step, review, access, template, names, ratings, userScope) {
@@ -2033,6 +2035,7 @@ const operations = {
     storeReviewTemplate,
     storeCycle,
     startCycle,
+    checkCycleStart,
     findReviews,
     getReview,
     storeAssessment,

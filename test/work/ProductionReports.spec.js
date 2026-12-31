@@ -540,11 +540,19 @@ feature("each report answers its scope, as-of time and units with the run's figu
         dashboard.error == ""
         dashboard.kpis.map(row => row.kpiId) == ["completed", "onTime", "oee", "utilization", "scrapRate"]
         dashboard.kpis.find(row => row.kpiId == "oee").valueText == "28.6%"
+        dashboard.kpis.every(row => row.complete == dashboard.complete && Number(row.asOf) == Number(dashboard.asOf))
         dashboard.kpis.find(row => row.kpiId == "oee").reportName == "OperationPerformanceReport"
         dashboard.kpis.find(row => row.kpiId == "oee").parameters.facilityId == plant
         // the report opens with the period as the days of its date-period field
         dashboard.kpis.find(row => row.kpiId == "oee").parameters.eventDate_from != null
         dashboard.kpis.find(row => row.kpiId == "completed").parameters.completedDate_thru != null
+        // the hours booked are Capacity's, for the plant and the days under the names of its filters
+        dashboard.kpis.find(row => row.kpiId == "utilization").reportName == "Capacity"
+        Object.keys(dashboard.kpis.find(row => row.kpiId == "utilization").parameters).sort() ==
+            ["loadDate_from", "loadDate_thru", "plantId"]
+        dashboard.kpis.find(row => row.kpiId == "utilization").parameters.plantId == plant
+        dashboard.kpis.find(row => row.kpiId == "utilization").parameters.loadDate_from ==
+            dashboard.kpis.find(row => row.kpiId == "oee").parameters.eventDate_from
         dashboard.withheldText.includes("WIP value")
         financeDashboard.kpis.some(row => row.kpiId == "wipValue")
     }
@@ -660,5 +668,28 @@ feature("the WIP value of a plant whose open work order has no cost yet says so"
         created.error == ""
         released.error == ""
         wip.valueText == "1 open, nothing costed yet"
+    }
+})
+
+feature("the reports show an administrator of Manufacturing each organization's runs, and one of Warehouse those of their own", {
+    when() {
+        const areas = ec.resource.script("component://mr-mantle/test/AreaGrants.js")
+        user("PRR_MFG_ADMIN", ["PRODUCTION_VIEW"], [other])
+        areas.grantArea("PRR_MFG_ADMIN_G", "MANUFACTURING")
+        user("PRR_WH_ADMIN", ["PRODUCTION_VIEW"], [other])
+        areas.grantArea("PRR_WH_ADMIN_G", "WAREHOUSE")
+        const status = username =>
+            ec.resource
+                .script("component://mr-mantle/test/ServiceGrants.js")
+                .held(username, REPORT + "get#ProductionStatusReport", {productId: "PRR_FIN", statusId: "all"}, [
+                    "MANTLE_ACTIVE_ORG"
+                ])
+        return {manufacturing: status("prr_mfg_admin"), warehouse: status("prr_wh_admin")}
+    },
+    then({manufacturing, warehouse}) {
+        manufacturing.error == ""
+        manufacturing.statusRows.some(row => row.workEffortId == state.a.workEffortId) == true
+        warehouse.error == ""
+        warehouse.statusRows.some(row => row.workEffortId == state.a.workEffortId) == false
     }
 })

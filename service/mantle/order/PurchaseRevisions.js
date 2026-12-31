@@ -22,7 +22,6 @@ const lib = ec.resource.script("component://mr-mantle/service/mantle/ledger/Enti
 const orders = ec.resource.script("component://mr-mantle/service/mantle/order/PurchaseOrders.js")
 const policy = ec.resource.script("component://mr-mantle/service/mantle/order/PurchasePolicy.js")
 const remainders = ec.resource.script("component://mr-mantle/service/mantle/order/PurchaseRemainders.js")
-const receiving = () => ec.resource.script("component://mr-mantle/service/mantle/shipment/Receiving.js")
 const approvals = () => ec.resource.script("component://mr-mantle/service/mantle/order/PurchaseApprovals.js")
 const documents = () => ec.resource.script("component://mr-mantle/service/mantle/order/PurchaseOrderDocuments.js")
 // P13 review: a line released from a purchase agreement (PurchaseAgreements.js)
@@ -74,10 +73,8 @@ const fieldLabels = {
 }
 const dateFields = ["requiredByDate", "estimatedDeliveryDate", "otherPartyOrderDate", "promisedDate"]
 const decimalFields = ["quantity", "selectedAmount", "unitAmount", "promisedQuantity", "quantityCancelled"]
-const {blank, textOrNull: text} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {blank, textOrNull: text, dec, quantityText} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const zero = () => toDecimal(0)
-const dec = value => toDecimal(value ?? 0)
-const quantityText = value => (value == null ? "" : ec.l10n.format(toDecimal(value), "#,##0.###"))
 const partyName = partyId => lib.partyNames([partyId])[partyId] || partyId || ""
 const revisionOf = order => Number(order.orderRevision ?? 1)
 
@@ -143,6 +140,15 @@ function releaseRevisionHold(hold, comment) {
         ec.resource.script("component://mr-mantle/service/mantle/order/OrderHolds.js").returnFromHold(hold)
         return {statusId: one(ORDER, {orderId: hold.orderId}).statusId, stillHeld}
     })
+}
+// The status the approval of a revision leaves the order in, once its hold is released (releaseRevisionHold): on hold while another
+// hold is open, else the one it had before. Only a return to Placed is approved by approve#Order then, which needs its permission
+// too (PurchaseOrders.js decide), so an app asks this before it offers the last approval.
+function statusAfterApproval(hold) {
+    const orderFacts = ec.resource.script("component://mr-mantle/service/mantle/order/OrderFacts.js")
+    const facts = orderFacts.factsOf(hold.orderId)
+    if (orderFacts.openHolds(facts).some(row => row.orderHoldReasonId !== hold.orderHoldReasonId)) return "OrderHold"
+    return orderFacts.standingStatus(facts, null, hold)
 }
 // What release#OrderHold returns the order to (OrderHolds.js statusFor) once the hold given is released (F-P9-2; X4): with the approval
 // gate on, an applied revision not approved at its revision goes back to Placed for its approval, not to Approved or Sent past the
@@ -602,16 +608,6 @@ function preview(p) {
 // apply#PurchaseRevision: the reviewed changes, in one transaction with their effects (the module's comment above).
 function apply(p) {
     orders.requirePermission("PURCHASE_ORDER_EDIT")
-    // the open receipts first, as the receive guard locks them (receipt, then order), so a receive in progress finishes first
-    const unlocked = orders.purchaseOrder(p.orderId)
-    const receiptIds = [
-        ...new Set(
-            rows(PART, {orderId: unlocked.orderId})
-                .map(part => receiving().openReceipt(unlocked.orderId, part.orderPartSeqId, null))
-                .filter(Boolean)
-        )
-    ].sort()
-    for (const shipmentId of receiptIds) find("mantle.shipment.Shipment", {shipmentId}).forUpdate(true).one()
     const po = orders.purchaseOrder(p.orderId, true)
     const request = {
         orderId: po.orderId,
@@ -654,7 +650,8 @@ function apply(p) {
                 (bySeq[row.orderItemSeqId] = bySeq[row.orderItemSeqId] || {})[row.field] = row.newValue
             for (const [orderItemSeqId, values] of Object.entries(bySeq)) {
                 const changes = Object.assign({orderId: po.orderId, orderItemSeqId}, values)
-                if (Object.hasOwn(values, "unitAmount")) changes.isModifiedPrice = "Y"
+                // the reason given for the price before is not the new one's; the revision has its own
+                if (Object.hasOwn(values, "unitAmount")) Object.assign(changes, {isModifiedPrice: "Y", priceOverrideReason: null})
                 if (Object.hasOwn(values, "productId")) changes.productPriceId = null
                 call("update#" + ITEM, changes)
             }
@@ -677,8 +674,7 @@ function apply(p) {
 
     // the open receipts to the new remainders (Warehouse's contract, in this transaction)
     let adjustedSources = []
-    // a receipt opened since the receipts were locked is on a line's facts too (read under the order's lock)
-    if (quantityChanged && (receiptIds.length || Object.values(reviewed.facts).some(fact => fact.onReceipt))) {
+    if (quantityChanged && Object.values(reviewed.facts).some(fact => fact.onReceipt)) {
         const adjusted = call("mantle.shipment.WarehouseTaskServices.adjust#ExpectedReceipt", {
             operationKey: "rev-" + po.orderId + "-" + revision,
             orderId: po.orderId,
@@ -939,11 +935,9 @@ function remindOne(orderId, p, occurrence, emailTemplateId) {
         denied("ALREADY_ACKNOWLEDGED", "Purchase order " + po.orderId + " revision " + revision + " is acknowledged")
     const recipients = blank(p.toAddresses)
         ? documents().recipientsOf(po.supplierPartyId)
-        : String(p.toAddresses)
-              .split(/[,;\n]+/)
-              .map(address => address.trim().toLowerCase())
-              .filter(Boolean)
+        : documents().givenAddresses(p.toAddresses)
     if (!recipients.length) denied("RECIPIENT_REQUIRED", partyName(po.supplierPartyId) + " has no order or primary email address")
+    if (!blank(p.toAddresses)) documents().requireSupplierAddresses(po.supplierPartyId, recipients)
     const fromName = partyName(po.organizationPartyId)
     const fromAddress = documents().senderOf(po.organizationPartyId, emailTemplateId)
     const sentText = lib.dateText(
@@ -1106,6 +1100,7 @@ const operations = {start, cancel, preview, apply, acknowledge, remind: p => (p.
     revisionState,
     awaitingApproval,
     releaseRevisionHold,
+    statusAfterApproval,
     releaseReturn,
     revisionList,
     revisionChanges,

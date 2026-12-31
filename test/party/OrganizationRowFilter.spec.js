@@ -182,7 +182,9 @@ feature("nothing for a user of no organization, everything for a system administ
     then({none, admin, otherUser, expression}) {
         none.bool.none.length == 1
         none.field == null
-        admin.match_all != null
+        // every business's: the filter leaves out the households there are (another spec's), and with none is no filter
+        admin.match_all != null || (admin.field.negate && admin.field.values.every(partyId => ec.resource
+            .script("component://mr-mantle/service/mantle/party/Households.js").isHousehold(partyId)))
         otherUser.includes("signed-in user only")
         expression.includes("is not a field name")
     }
@@ -317,6 +319,13 @@ feature("a finance administrator of one organization changes only its own chart 
             fromChild: attempt("mantle.ledger.AccountServices.store#Account", rename("ORF_ACCT_OWN", "ORF_C")),
             assignOthers: attempt("mantle.ledger.AccountServices.store#Assignment", {organizationPartyId: "ORF_A", glAccountId: "ORF_ACCT_B",
                 changeReason: "Spec assign"}),
+            // the same rule when the assignment is made as a posting default; an account of its own goes on
+            assignOthersDefault: attempt("mantle.ledger.SetupServices.store#PostingDefault", {organizationPartyId: "ORF_A",
+                mappingKind: "assignment", mapping: {glAccountId: "ORF_ACCT_B"}, changeReason: "Spec assign"}),
+            assignOwnDefault: attempt("mantle.ledger.SetupServices.store#PostingDefault", {organizationPartyId: "ORF_A",
+                mappingKind: "assignment", mapping: {glAccountId: "ORF_ACCT_OWN", costCenterRequired: "N"}, changeReason: "Spec assign",
+                lastUpdatedStamp: ec.entity.find("mantle.ledger.account.GlAccountOrganization")
+                    .condition({glAccountId: "ORF_ACCT_OWN", organizationPartyId: "ORF_A"}).one().lastUpdatedStamp}),
             classify: attempt("mantle.ledger.AccountServices.store#Classification", {organizationPartyId: "ORF_A", glAccountId: "ORF_ACCT_SHARED",
                 glAccountGroupId: "ORF_NO_GROUP", changeReason: "Spec group"}),
             currency: attempt("mantle.ledger.CurrencyServices.store#Currency", {organizationPartyId: "ORF_A", uomId: "USD",
@@ -348,6 +357,8 @@ feature("a finance administrator of one organization changes only its own chart 
         out.own == ""
         out.fromChild.includes("ACCOUNT_SHARED")
         out.assignOthers.includes("ACCOUNT_UNAVAILABLE")
+        out.assignOthersDefault.includes("ACCOUNT_UNAVAILABLE")
+        out.assignOwnDefault == ""
         out.assigned == 0
         out.classify.includes("ACCOUNT_SHARED")
         out.currency.includes("PERMISSION_DENIED")

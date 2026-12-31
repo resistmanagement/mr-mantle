@@ -155,14 +155,14 @@ along with this software (see the LICENSE.md file). If not, see
                     <if condition="combinedQuantity.isZero()"><continue/></if>
 
                     <set field="product" from="orderItem['mantle.product.Product']"/>
-                    <if condition="!product?.taxable || product?.taxable == 'Y'">
+                    <if condition="!product?.taxable || product?.taxable === 'Y'">
                         <!-- the line's total as get#OrderItemTotal rounds it, to the order currency's digits -->
                         <set field="itemTotal" from="ec.l10n.roundCurrency(combinedQuantity.multiply(orderItem.unitAmount ?? 0), currencyUomId || null)"/>
 
                         <set field="discountTotal" from="toDecimal(0)"/>
                         <iterate list="orderItemList" entry="discountItem">
-                            <if condition="discountItem.itemTypeEnumId == 'ItemDiscount' &amp;&amp;
-                                    discountItem.parentItemSeqId == orderItem.orderItemSeqId &amp;&amp;
+                            <if condition="discountItem.itemTypeEnumId === 'ItemDiscount' &amp;&amp;
+                                    discountItem.parentItemSeqId === orderItem.orderItemSeqId &amp;&amp;
                                     discountItem.unitAmount != null &amp;&amp; !toDecimal(discountItem.unitAmount).isZero()">
                                 <set field="discountTotal" from="discountTotal.add(toDecimal(discountItem.quantity ?? 1).multiply(discountItem.unitAmount))"/>
                             </if>
@@ -183,7 +183,7 @@ along with this software (see the LICENSE.md file). If not, see
                 <!-- add tax child OrderItems to db -->
                 <iterate list="taxResults" entry="taxResult">
                     <if condition="taxResult.taxAmount == null || toDecimal(taxResult.taxAmount).isZero()"><continue/></if>
-                    <set field="orderItem" from="orderItemList.find((it) =&gt; it.orderItemSeqId == taxResult.itemId)"/>
+                    <set field="orderItem" from="orderItemList.find((it) =&gt; it.orderItemSeqId === taxResult.itemId)"/>
                     <if condition="orderItem == null">
                         <log level="warn" message="In calculate#OrderSalesTax got back entry with invalid orderItemSeqId ${taxResult.itemId} for order ${orderId}, skipping"/>
                         <continue/>
@@ -315,7 +315,8 @@ along with this software (see the LICENSE.md file). If not, see
             partyTaxId clears the number, and one given as it is shown, masked, keeps it). A new number has the authority's
             format (taxIdFormatPattern, a regular expression the whole number matches: TAX_ID_FORMAT). Refuses a user without finance administration in the organization, a missing
             name, a format that is no regular expression, an unknown geo or authority party, an account not assigned to the organization, a shared change
-            without system administration (AUTHORITY_SHARED) and a missing change reason.</description>
+            without system administration (AUTHORITY_SHARED) and a missing change reason; and a registration change that keeps a number
+            that could not be decrypted, since the new row needs it (TAX_ID_UNREADABLE): every other change goes on.</description>
         <in-parameters>
             <parameter name="organizationPartyId"/>
             <parameter name="taxAuthorityId"/>
@@ -428,6 +429,7 @@ along with this software (see the LICENSE.md file). If not, see
                         (registration.partyTaxId || null) !== registrationFields.partyTaxId"/>
                 <if condition="registrationChanged">
                     <!-- changes by effective date: the row in effect ends now and the new one starts -->
+                    <script>taxIds.carried(registrationFields.partyTaxId)</script>
                     <set field="changedAt" from="ec.user.nowTimestamp"/>
                     <script>policy.audit(['thruDate'], changeReason)</script>
                     <if condition="registration">
@@ -516,7 +518,7 @@ along with this software (see the LICENSE.md file). If not, see
                 <entity-find-one entity-name="mantle.other.tax.TaxAuthorityRate" value-field="replaced" for-update="true"
                         disable-authz="true"/>
                 <if condition="replaced == null || (replaced.organizationPartyId &amp;&amp;
-                        replaced.organizationPartyId != organizationPartyId)">
+                        replaced.organizationPartyId !== organizationPartyId)">
                     <return error="true" message="RATE_UNAVAILABLE: Tax rate is not available"/></if>
                 <!-- a rate for any organization is shared: only a system administrator replaces or ends it -->
                 <if condition="!replaced.organizationPartyId &amp;&amp; !policy.capabilities().systemAdmin">
@@ -719,7 +721,7 @@ along with this software (see the LICENSE.md file). If not, see
         </out-parameters>
         <actions>
             <!-- if no formMap at least get payer and recipient basic info -->
-            <if condition="(formMap == null || Object.keys(formMap).length === 0) &amp;&amp; formId == 'UsaIrs1099Misc'">
+            <if condition="(formMap == null || Object.keys(formMap).length === 0) &amp;&amp; formId === 'UsaIrs1099Misc'">
                 <entity-find-one entity-name="mantle.party.time.TimePeriod" value-field="timePeriod"/>
                 <service-call name="mantle.other.TaxServices.get#UsaIrs1099MiscFormData" out-map="context"
                         in-map="{recipientPartyId:partyId, payerPartyId:timePeriod.partyId}"/>
@@ -735,7 +737,8 @@ along with this software (see the LICENSE.md file). If not, see
         <in-parameters><parameter name="taxStatementId" required="true"/></in-parameters>
         <actions>
             <entity-find-one entity-name="mantle.other.tax.TaxStatement" value-field="taxStatement"/>
-            <if condition="taxStatement == null"><return message="Tax Statement ${taxStatementId} not found"/></if>
+            <!-- an employee's wage statement is for who reads pay: a missing one to anybody else -->
+            <if condition="taxStatement == null || ec.resource.script('component://mr-mantle/service/mantle/other/TaxStatements.js').keptWage(taxStatement)"><return message="Tax Statement ${taxStatementId} not found"/></if>
             <if condition="taxStatement.exportedDate">
                 <return error="true"
                         message="STATEMENT_EXPORTED: An exported statement is kept; create a new one to correct it"/></if>

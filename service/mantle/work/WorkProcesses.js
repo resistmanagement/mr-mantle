@@ -89,8 +89,7 @@ const DAY = 24 * 60 * 60 * 1000
 const maxDepth = 20
 
 const ms = lib.ms
-const nowMs = () => ms(ec.user.nowTimestamp)
-const {text, yes: truthy} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {text, yes: truthy, nowMillis: nowMs} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const stamp = millis => (millis == null ? null : new Date(millis))
 const openAt = lib.active
 const processPolicyOf = (workEffortId, at = nowMs()) => {
@@ -163,7 +162,7 @@ function storeStep(p) {
                 p.dueOffsetDays != null && p.dueOffsetDays !== "" ? Number(p.dueOffsetDays) : (before?.dueOffsetDays ?? null)
         }
         for (const field of stepFields)
-            next[field] = p[field] !== undefined ? (p[field] === "" ? null : p[field]) : (before?.[field] ?? null)
+            next[field] = lib.given(p, field) ? (p[field] === "" ? null : p[field]) : (before?.[field] ?? null)
         const same =
             before &&
             before.isRequired === next.isRequired &&

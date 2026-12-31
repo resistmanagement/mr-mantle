@@ -405,6 +405,10 @@ along with this software (see the LICENSE.md file). If not, see
     <field name="deletedDate" type="date-time"/>
     <field name="deletedByPartyId" type="id"/>
     <field name="deleteReason" type="text-long"/>
+    <field name="removedByCode" type="id"><description>Who removed the post (deleted or rejected it): staff (the site's or the
+      category's), scope (an Owner of the group or repository the category is bound to) or author. What staff removed stays
+      staff's through a later removal by another, and only staff restore it (ForumCore.js removedBy). Empty for a post that is
+      not removed, that reports hid, or that an import brought deleted.</description></field>
     <field name="textRemovedDate" type="date-time"><description>When retention replaced the text of this deleted or rejected post and its revisions with a tombstone.</description></field>
     <field name="wiki" type="text-indicator"/>
     <field name="reactionCount" type="number-integer"/>
@@ -571,6 +575,9 @@ along with this software (see the LICENSE.md file). If not, see
     <index name="FORUM_ATTACH_DRAFT">
       <index-field name="forumDraftId"/>
     </index>
+    <index name="FORUM_ATTACH_OWNER">
+      <index-field name="ownerPartyId"/>
+    </index>
     <relationship type="one" title="ForumAttachmentScan" related="moqui.basic.StatusItem">
       <key-map field-name="statusId"/>
     </relationship>
@@ -578,6 +585,13 @@ along with this software (see the LICENSE.md file). If not, see
         <key-map field-name="ownerPartyId" related="partyId"/></relationship>
     <relationship type="one-nofk" related="mantle.forum.ForumDraft"/>
   </entity>
+  <view-entity entity-name="ForumAttachmentOwnerTotal" package="mantle.forum">
+    <description>The files a member has in posts, or waiting for one, and their bytes (forum/Forum.js stageAttachment).</description>
+    <member-entity entity-alias="ATT" entity-name="mantle.forum.ForumAttachment"/>
+    <alias name="ownerPartyId" entity-alias="ATT"/>
+    <alias name="fileCount" entity-alias="ATT" field="forumAttachmentId" function="count"/>
+    <alias name="byteTotal" entity-alias="ATT" field="byteSize" function="sum"/>
+  </view-entity>
 
   <!-- hemp: mr-mantle:data-statement/Moderation#dv88m -->
   <entity entity-name="ForumReviewItem" package="mantle.forum">
@@ -680,7 +694,7 @@ along with this software (see the LICENSE.md file). If not, see
   </entity>
 
   <!-- hemp: mr-mantle:data-statement/Moderation#d8khn -->
-  <entity entity-name="ForumMemberState" package="mantle.forum">
+  <entity entity-name="ForumMemberState" package="mantle.forum" watch="false">
     <field name="siteId" type="id" is-pk="true"/>
     <field name="partyId" type="id" is-pk="true"/>
     <field name="trustLevelEnumId" type="id"/>

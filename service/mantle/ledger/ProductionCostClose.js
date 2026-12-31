@@ -76,8 +76,7 @@ const policyFields = [
 ]
 
 const zero = () => toDecimal(0)
-const dec = value => toDecimal(value ?? 0)
-const {blank} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {blank, dec} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const text = value => (value == null ? null : dec(value).compare(0) === 0 ? "0" : String(dec(value).toNumber()))
 const negate = value => zero().subtract(dec(value))
 const ms = entityLib.ms
@@ -98,7 +97,7 @@ function requireAny(permissions) {
 function organizationIds() {
     const {ids} = entityLib.access.scope("ACCOUNTING")
     if (ids) return ids
-    return Array.from(find("mantle.party.PartyRole", {roleTypeId: "OrgInternal"}).selectField("partyId").list(), row => row.partyId)
+    return ec.resource.script("component://mr-mantle/service/mantle/party/Households.js").businessIds()
 }
 function organizationOf(p) {
     const ids = organizationIds()
@@ -382,7 +381,8 @@ function overheadOf(run, absorbed, allEvents, policy, currency, warnings) {
         const hours = hoursOf(line.event)
         if (hours == null || hours.isZero()) continue
         const operation = line.operationWorkEffortId ? one(RUN_WORK, {workEffortId: line.operationWorkEffortId}) : null
-        const facilityId = operation?.facilityId || run.facilityId
+        // the operation's own work center, as its facilityId is the plant; the plant for one without
+        const facilityId = operation?.workCenterFacilityId || run.facilityId
         const rate = facilityId ? centerRate(facilityId, line.event.eventDate || ec.user.nowTimestamp) : null
         const rateAmount = rate ? dec(rate.rateAmount) : policy.overheadRate != null ? dec(policy.overheadRate) : null
         if (rateAmount == null) {
@@ -406,8 +406,15 @@ function overheadOf(run, absorbed, allEvents, policy, currency, warnings) {
                 "Overhead " + text(hours) + " h at " + text(rateAmount) + (rate ? " (work center rate)" : " (policy rate)")
         })
     }
-    for (const id of missing)
-        warnings.push({code: "OVERHEAD_RATE_MISSING", message: "No overhead rate in " + currency + " for work center " + id})
+    for (const facilityId of missing)
+        warnings.push({
+            code: "OVERHEAD_RATE_MISSING",
+            message:
+                "No overhead rate in " +
+                currency +
+                " for work center " +
+                (one("mantle.facility.Facility", {facilityId})?.facilityName || facilityId)
+        })
     return out
 }
 // The sales price of a product in a currency (relative sales value): its list price for customers, in effect now.

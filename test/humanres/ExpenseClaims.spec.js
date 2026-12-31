@@ -764,6 +764,68 @@ feature("a receipt replaced in place is read from its new file", {
     }
 })
 
+// Big-Reviews1 joins: a photo of a receipt goes to the model bound to documents (extract; here the fake protocol, no real
+// call), as a supplier's bill does, and to no other: with none bound the claimant is told so. Nothing is saved
+feature("a photo of a receipt is read by the documents model alone", {
+    requires: ["llm"],
+    when() {
+        const MODEL = "receipt-read-spec"
+        const remove = () => {
+            ec.entity.find("moqui.llm.LlmFeatureBinding").condition({featureId: "extract", modelId: MODEL}).disableAuthz().deleteAll()
+            ec.entity.find("moqui.llm.LlmModelCapability").condition("modelId", MODEL).disableAuthz().deleteAll()
+            ec.entity.find("moqui.llm.LlmModel").condition("modelId", MODEL).disableAuthz().deleteAll()
+            ec.entity.find("moqui.llm.LlmEndpoint").condition("llmEndpointId", MODEL).disableAuthz().deleteAll()
+        }
+        remove()
+        const png = atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+        const made = newClaim(state.uAna, state.ana)
+        const added = line(state.uAna, made.invoiceId, "30", {receiptFile: uploadedFile("taxi.png", png, "image/png", true)})
+        const key = {invoiceId: made.invoiceId, invoiceItemSeqId: added.invoiceItemSeqId}
+        // in the caller's transaction, as the claim's Read receipt transition calls it
+        const readBy = user => {
+            login(user)
+            ec.artifactExecution.disableAuthz()
+            try {
+                return ec.transaction.runRequireNew(null, "Read receipt", () => call(E + "read#Receipt", key))
+            } catch (error) {
+                return {error: String(error.message)}
+            } finally {
+                ec.message.clearErrors()
+                login("john.doe")
+                ec.artifactExecution.disableAuthz()
+            }
+        }
+        const unbound = readBy(state.uAna)
+        for (const [entity, fields] of [
+            ["moqui.llm.LlmEndpoint", {llmEndpointId: MODEL, protocol: "fake", isLocal: "Y"}],
+            ["moqui.llm.LlmModel", {modelId: MODEL, llmEndpointId: MODEL, providerModel: "fake"}],
+            ["moqui.llm.LlmModelCapability", {modelId: MODEL, capability: "vision", verdict: "yes", source: "admin"}],
+            ["moqui.llm.LlmFeatureBinding", {featureId: "extract", modelId: MODEL, reasoningLevel: "none"}]
+        ]) {
+            const row = ec.entity.makeValue(entity)
+            row.setFields(fields, true, null, null)
+            row.create()
+        }
+        try {
+            const read = readBy(state.uAna)
+            const kept = ec.entity.find("mantle.humanres.expense.ExpenseClaimItem").condition(key).disableAuthz().one()
+            return {added, unbound, read, kept, notTheirs: readBy(state.uBob)}
+        } finally {
+            remove()
+        }
+    },
+    then({added, unbound, read, kept, notTheirs}) {
+        added.error == ""
+        unbound.available == false && unbound.message.includes("no model is set up to read documents")
+        // the fake model answers "text" for each field: a merchant and a description, but no day, amount or currency
+        read.available == true
+        read.proposal.merchantName == "text" && read.proposal.description == "text"
+        read.proposal.itemDate == "" && read.proposal.amount == "" && read.proposal.currencyUomId == ""
+        kept.merchantName == null
+        code(notTheirs) == "RECORD_UNAVAILABLE"
+    }
+})
+
 // SEC-BOS-119: who entered a claim's amounts for the employee (Bob's manager, given HR's expense permission here) does not
 // decide it; a claim Bob made himself the same manager decides
 feature("the HR officer who made an employee's claim and its lines does not decide it; a claim the employee made, they do", {
@@ -812,8 +874,10 @@ feature("the HR officer who made an employee's claim and its lines does not deci
 feature("submission preserves its own receipt across replacement and purge while others cannot download it", {
     when() {
         const {invoiceId} = newClaim(state.uAna,state.ana)
-        const item = line(state.uAna, invoiceId, "35",{receiptFile:uploadedFile("original.txt","first receipt")})
-        const key = {invoiceId,invoiceItemSeqId:item.invoiceItemSeqId}
+        // v5.0.0-5.2.2: a receipt that is not what its name says (FileKinds.js)
+        const disguised = line(state.uAna, invoiceId, "35", {receiptFile: uploadedFile("receipt.pdf", "<html></html>")})
+        const item = line(state.uAna, invoiceId, "35", {receiptFile: uploadedFile("original.txt", "first receipt")})
+        const key = {invoiceId, invoiceItemSeqId: item.invoiceItemSeqId}
         const row = ec.entity.find("mantle.humanres.expense.ExpenseClaimItem").condition(key).disableAuthz().one()
         const recordContentId = row.receiptContentId
         const source = ec.entity.find("mantle.record.RecordContent").condition({recordContentId}).disableAuthz().one()
@@ -824,17 +888,24 @@ feature("submission preserves its own receipt across replacement and purge while
         ec.resource.getLocationReference(source.contentLocation).putText("different bytes")
         const review = run(state.uMgr,E+"get#ClaimReceipt",readKey)
         ec.resource.getLocationReference(source.contentLocation).delete()
-        const denied = run(state.uBob,E+"get#ClaimReceipt",readKey)
-        const bundle = run(state.uAna,E+"get#ClaimEvidence",{invoiceId})
-        const withdrawn = run(state.uAna,E+"decide#Claim",{invoiceId,decision:"withdraw"})
-        const replaced = line(state.uAna,invoiceId,"35",{invoiceItemSeqId:key.invoiceItemSeqId,
-            receiptFile:uploadedFile("second.txt","second receipt")})
-        const second = run(state.uAna,E+"submit#Claim",{invoiceId})
-        const original = run(state.uAna,E+"get#ClaimReceipt",readKey)
-        const retained = ec.entity.find("mantle.humanres.expense.ExpenseClaimReceiptEvidence").condition({invoiceId}).disableAuthz().list()
-        return {submitted,review,denied,bundle,firstHash,withdrawn,replaced,second,original,retained}
+        const denied = run(state.uBob, E + "get#ClaimReceipt", readKey)
+        const bundle = run(state.uAna, E + "get#ClaimEvidence", {invoiceId})
+        const withdrawn = run(state.uAna, E + "decide#Claim", {invoiceId, decision: "withdraw"})
+        const replaced = line(state.uAna, invoiceId, "35", {
+            invoiceItemSeqId: key.invoiceItemSeqId,
+            receiptFile: uploadedFile("second.txt", "second receipt")
+        })
+        const second = run(state.uAna, E + "submit#Claim", {invoiceId})
+        const original = run(state.uAna, E + "get#ClaimReceipt", readKey)
+        const retained = ec.entity
+            .find("mantle.humanres.expense.ExpenseClaimReceiptEvidence")
+            .condition({invoiceId})
+            .disableAuthz()
+            .list()
+        return {disguised, submitted, review, denied, bundle, firstHash, withdrawn, replaced, second, original, retained}
     },
-    then({submitted,review,denied,bundle,firstHash,withdrawn,replaced,second,original,retained}) {
+    then({disguised, submitted, review, denied, bundle, firstHash, withdrawn, replaced, second, original, retained}) {
+        code(disguised) == "FILE_KIND_MISMATCH"
         submitted.error == "" && review.error == ""
         ec.resource.digestBytes(review.contentBytes) == firstHash
         code(denied) == "RECORD_UNAVAILABLE"
@@ -878,5 +949,24 @@ feature("missing and replaced drafts require review and one reviewed file can su
         retained[0].invoiceItemSeqId != retained[1].invoiceItemSeqId
         retained[0].contentUseId != retained[1].contentUseId
         retained[0].contentHash == retained[1].contentHash
+    }
+})
+
+// Big-Reviews1 3.6: what the approver is asked to approve, to the digits of the claim's currency
+feature("a claim's approval request states its total with its currency's decimals", {
+    when() {
+        const {kinds} = ec.resource.script("component://mr-mantle/service/mantle/humanres/PeopleApprovalKinds.js")
+        const asked = (amount, extra) => {
+            const {invoiceId} = newClaim(state.uAna, state.ana, extra)
+            line(state.uAna, invoiceId, amount)
+            const {amount: text, currencyUomId} = kinds.PakExpenseClaim.describe(invoiceId).message
+            return text + " " + currencyUomId
+        }
+        return {dinar: asked("12.345", {currencyUomId: "KWD"}), yen: asked("1200", {currencyUomId: "JPY"}), dollar: asked("40")}
+    },
+    then({dinar, yen, dollar}) {
+        dinar == "12.345 KWD"
+        yen == "1200 JPY"
+        dollar == "40.00 USD"
     }
 })

@@ -33,7 +33,8 @@ along with this software (see the LICENSE.md file). If not, see
             method date, BOM, routing and demand links audit-logged fields. A retry with the same operation key answers the
             first draft (existing true). Requires PRODUCTION_PLAN (PERMISSION_DENIED) and the method read the explosion
             checks; refuses an organization or facility outside the user's (RECORD_UNAVAILABLE), a facility of another owner
-            (FACILITY_OWNER), no product (PRODUCT_REQUIRED) or quantity (QUANTITY_INVALID), a requirement of another
+            (FACILITY_OWNER), no product (PRODUCT_REQUIRED), another organization's (RECORD_UNAVAILABLE), no quantity
+            (QUANTITY_INVALID), a requirement of another
             organization (REQUIREMENT_INVALID), a sales order (or its line) by which the organization does not sell the
             product, unless the requirement covers that line (DEMAND_INVALID), a product that cannot be produced
             (PRODUCT_NOT_USABLE), no released BOM at the date (METHOD_REQUIRED), several (METHOD_AMBIGUOUS) and an explosion
@@ -80,7 +81,7 @@ along with this software (see the LICENSE.md file). If not, see
                 <set field="existing" from="true"/>
                 <return/>
             </if>
-            <set field="userScope" from="posting.scope()"/>
+            <set field="userScope" from="posting.scope('MANUFACTURING')"/>
             <set field="created" from="production.create(userScope, context)"/>
             <set field="result" from="posting.complete(begun.op, created.organizationPartyId, 'mantle.work.effort.WorkEffort',
                     created.workEffortId, Object.assign({resultCode: 'CREATED'}, created))"/>
@@ -128,7 +129,7 @@ along with this software (see the LICENSE.md file). If not, see
                 <set field="result" from="begun.previous"/>
                 <return/>
             </if>
-            <set field="userScope" from="posting.scope()"/>
+            <set field="userScope" from="posting.scope('MANUFACTURING')"/>
             <set field="run" from="production.runOf(userScope, workEffortId, true)"/>
             <set field="result" from="posting.settled(begun.op)"/>
             <if condition="result"><return/></if>
@@ -157,7 +158,7 @@ along with this software (see the LICENSE.md file). If not, see
             <set field="posting" from="ec.resource.script('component://mr-mantle/service/mantle/shipment/StockPosting.js')"/>
             <script>posting.requirePermission(['PRODUCTION_VIEW', 'STOCK_ISSUE'])</script>
             <set field="answer" from="ec.resource.script('component://mr-mantle/service/mantle/work/Production.js')
-                    .read(posting.scope(), workEffortId)"/>
+                    .read(posting.stockScope('MANUFACTURING'), workEffortId)"/>
             <set field="run" from="answer.run"/>
             <set field="lines" from="answer.lines"/>
             <set field="operations" from="answer.operations"/>
@@ -209,7 +210,7 @@ along with this software (see the LICENSE.md file). If not, see
                 <return/>
             </if>
             <!-- 2-4. the run, its line (locked), the stock (locked) and every check, in the guard -->
-            <set field="userScope" from="posting.scope()"/>
+            <set field="userScope" from="posting.stockScope('MANUFACTURING')"/>
             <set field="plan" from="production.issuePlan(userScope, context)"/>
             <set field="result" from="posting.settled(begun.op)"/>
             <if condition="result"><return/></if>
@@ -274,7 +275,7 @@ along with this software (see the LICENSE.md file). If not, see
                 <return/>
             </if>
             <!-- 2-3. the issuance, the original asset (locked), then the destination (locked last) -->
-            <set field="userScope" from="posting.scope()"/>
+            <set field="userScope" from="posting.stockScope('MANUFACTURING')"/>
             <set field="plan" from="production.returnPlan(userScope, context)"/>
             <set field="result" from="posting.settled(begun.op)"/>
             <if condition="result"><return/></if>
@@ -388,7 +389,7 @@ along with this software (see the LICENSE.md file). If not, see
             </if>
             <!-- 2-4. the run, its output line (locked), the tracking, the cost and the receipt step's open destination
                 (locked last), all before anything posts -->
-            <set field="userScope" from="posting.scope()"/>
+            <set field="userScope" from="posting.stockScope('MANUFACTURING')"/>
             <set field="plan" from="production.outputPlan(userScope, context)"/>
             <set field="result" from="posting.settled(begun.op)"/>
             <if condition="result"><return/></if>
@@ -470,7 +471,7 @@ along with this software (see the LICENSE.md file). If not, see
             <!-- 2. the dispatch locked, so two receipts of one subcontract queue; then the plan and the operation again -->
             <entity-find-one entity-name="mantle.shipment.Shipment" value-field="lockedShipment" for-update="true"
                     disable-authz="true"><field-map field-name="shipmentId"/></entity-find-one>
-            <set field="userScope" from="posting.scope()"/>
+            <set field="userScope" from="posting.stockScope('MANUFACTURING')"/>
             <set field="plan" from="production.subcontractPlan(userScope, context)"/>
             <set field="result" from="posting.settled(begun.op)"/>
             <if condition="result"><return/></if>
@@ -718,6 +719,7 @@ along with this software (see the LICENSE.md file). If not, see
             product, planned and good quantity, what is left, due date, facility, status and readiness, as display text. Open
             runs by default (statusId all, or a comma list, for others); a plant takes the lines under it. The saved finds'
             filters: ready (released, no short line), late (open and past due), blocked (on hold or a line released short),
+            short (its material lines are not covered by free stock: the runs of get#ProductionShortages),
             mine (the user assigned on the run or an operation), productId (By product); also assigneePartyId, demandOrderId (a
             sales order's supplying runs), text (id or name, ignoring case) and the due range. Requires PRODUCTION_VIEW
             (PERMISSION_DENIED).</description>
@@ -733,6 +735,7 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="late"/>
             <parameter name="ready"/>
             <parameter name="blocked"/>
+            <parameter name="short"/>
             <parameter name="dueFrom" type="Timestamp"/>
             <parameter name="dueThru" type="Timestamp"><description>Exclusive</description></parameter>
             <parameter name="orderByField"/>
@@ -1025,11 +1028,12 @@ along with this software (see the LICENSE.md file). If not, see
     </service>
     <service verb="get" noun="ProductionOperations" allow-remote="false">
         <description>A run's operations (design-manufacturing Operations): a released run's operation children, a draft's the
-            routing operations it will release, each with its sequence, work center, predecessors (the routing's as of the
-            method date), planned and actual dates, status, the material lines it consumes and its readiness with the reason:
-            the run not released or on hold, a predecessor not done, a line released short, else ready. A run with no routing
-            has none (routed false). Requires PRODUCTION_VIEW or PRODUCTION_OPERATE; refuses a run outside the user's
-            organizations (RECORD_UNAVAILABLE).</description>
+            routing operations it will release, each with its sequence, work center (none where the routing's release names
+            none and nobody chose one; workCenterNotNeeded where that release says it needs none), predecessors (the
+            routing's as of the method date), planned and actual dates, status, the material lines it consumes and its
+            readiness with the reason: the run not released or on hold, a predecessor not done, a line released short, else
+            ready. A run with no routing has none (routed false). Requires PRODUCTION_VIEW or PRODUCTION_OPERATE; refuses a
+            run outside the user's organizations (RECORD_UNAVAILABLE).</description>
         <in-parameters><parameter name="workEffortId" required="true"/></in-parameters>
         <out-parameters>
             <parameter name="operationRows" type="List"/>
@@ -1167,7 +1171,7 @@ along with this software (see the LICENSE.md file). If not, see
                 <return/>
             </if>
             <set field="run" from="ec.resource.script('component://mr-mantle/service/mantle/work/Production.js')
-                    .runOf(posting.scope(), workEffortId, true)"/>
+                    .runOf(posting.scope('MANUFACTURING'), workEffortId, true)"/>
             <set field="result" from="posting.settled(begun.op)"/>
             <if condition="result"><return/></if>
             <set field="reviewed" from="ec.resource.script('component://mr-mantle/service/mantle/work/ProductionCosts.js')
@@ -1243,14 +1247,14 @@ along with this software (see the LICENSE.md file). If not, see
             </if>
             <!-- a change of a stop locks it, then a concurrent submit of the same operation that waited on the lock answers
                 the first one's result -->
-            <if condition="action != 'open' &amp;&amp; productionDowntimeId">
+            <if condition="action !== 'open' &amp;&amp; productionDowntimeId">
                 <entity-find-one entity-name="mantle.work.production.ProductionDowntime" value-field="lockedDowntime"
                         for-update="true"/>
                 <set field="result" from="posting.settled(begun.op)"/>
                 <if condition="result"><return/></if>
             </if>
             <set field="stored" from="ec.resource.script('component://mr-mantle/service/mantle/work/ProductionDowntime.js')
-                    .store(posting.scope(), context)"/>
+                    .store(posting.scope('MANUFACTURING'), context)"/>
             <set field="downtime" from="ec.entity.find('mantle.work.production.ProductionDowntime')
                     .condition('productionDowntimeId', stored.productionDowntimeId).disableAuthz().one()"/>
             <set field="result" from="posting.complete(begun.op, downtime.organizationPartyId,
@@ -1358,7 +1362,7 @@ along with this software (see the LICENSE.md file). If not, see
             <set field="result" from="posting.settled(begun.op)"/>
             <if condition="result"><return/></if>
             <set field="requested" from="ec.resource.script('component://mr-mantle/service/mantle/work/ProductionDowntime.js')
-                    .requestMaintenance(posting.scope(), context)"/>
+                    .requestMaintenance(posting.scope('MANUFACTURING'), context)"/>
             <!-- impl-maintenance P4 (Maintenance's owner contract): with the organization's MaintenancePolicy managing production
                 requests, the maintenance is adopted into a work order and its request linked (workEffortId); otherwise unchanged -->
             <set field="requested" from="ec.resource.script('component://mr-mantle/service/mantle/work/MaintenanceIntake.js')
@@ -1405,8 +1409,8 @@ along with this software (see the LICENSE.md file). If not, see
             the revision counted up. The run's own product is not changed here (OUTPUT_PRIMARY). A retry with the same
             operation key answers the first. Requires PRODUCTION_PLAN; refuses a run outside the user's organizations
             (RECORD_UNAVAILABLE), a changed revision (REVISION_REQUIRED, REVISION_CHANGED), a released run (RUN_NOT_DRAFT), a
-            line of another run or role (LINE_INVALID), another role (ROLE_INVALID), no product (PRODUCT_REQUIRED) or
-            quantity (QUANTITY_INVALID), a unit without a conversion (UNIT_CONVERSION) and an operation not in the run's
+            line of another run or role (LINE_INVALID), another role (ROLE_INVALID), no product (PRODUCT_REQUIRED), another
+            organization's product (RECORD_UNAVAILABLE), no quantity (QUANTITY_INVALID), a unit without a conversion (UNIT_CONVERSION) and an operation not in the run's
             routings (OPERATION_INVALID).</description>
         <in-parameters>
             <parameter name="operationKey" required="true"/>
@@ -1518,15 +1522,18 @@ along with this software (see the LICENSE.md file). If not, see
             hook posts it into WIP so the loss reaches production variance at the cost close, never a Warehouse adjustment;
             needs STOCK_ISSUE), or of output scrapped before it was stock (no asset); PltProcessLoss, a quantity only; and
             PltRework, units sent to rework (reworkWorkEffortId). A loss in output units writes its quantity event. The reason
-            is an active production reason of the run's owner in the loss's category, or a reason's text; above the reason's
-            approval threshold (a percent of the line's quantity) the loss waits for a supervisor (PlsPending, the
+            is an active production reason of the run's owner in the loss's category, or a reason's text, which is held to the
+            lowest approval threshold of the category's reasons. When it and the line's losses of the category recorded with no
+            approval are together above the reason's approval threshold (a percent of the line's quantity) the loss waits for a
+            supervisor (PlsPending, the
             ProductionLossApproval notice) with no effect until approve#ProductionException, unless a supervisor records it.
             Free stock outside a run is scrapped in Warehouse (scrap#Asset). A retry with the same operation key answers the
             first. Requires PRODUCTION_OPERATE; refuses a run outside the user's organizations (RECORD_UNAVAILABLE), one not
             open (RUN_NOT_OPEN), an unknown type (LOSS_TYPE_INVALID), no quantity (QUANTITY_INVALID), a line of another run or
             role (LINE_INVALID), more than was issued (QUANTITY_EXCEEDS_ISSUED), an asset not of the line or run
             (ASSET_INVALID), stock outside the user's facilities or short (posting.stock's refusals, QUANTITY_EXCEEDS_AVAILABLE),
-            another owner's (OWNER_MISMATCH), an inactive or other-category reason (REASON_INVALID), no reason
+            another owner's (OWNER_MISMATCH), a rework run outside the user's organizations (RECORD_UNAVAILABLE) or of another
+            organization than the run's (REWORK_RUN_INVALID), an inactive or other-category reason (REASON_INVALID), no reason
             (REASON_REQUIRED) and a closed fiscal period today (PERIOD_CLOSED).</description>
         <in-parameters>
             <parameter name="operationKey" required="true"/>
@@ -1541,7 +1548,8 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="reasonCode"/>
             <parameter name="reason"/>
             <parameter name="comments"/>
-            <parameter name="reworkWorkEffortId"/>
+            <parameter name="reworkWorkEffortId"><description>The production run that a PltRework's units go to</description>
+            </parameter>
         </in-parameters>
         <out-parameters>
             <parameter name="result" type="Map"><description>resultCode RECORDED or APPROVAL_REQUESTED, workEffortId,
@@ -2470,10 +2478,11 @@ along with this software (see the LICENSE.md file). If not, see
             §12.1, the amendment policy of impl-manufacturing §4): each method material line kept (issued, scrapped or on an
             executed operation: its facts and links stay), changed (quantity, product, operation or BOM line, less what
             substitutes took, never below what was issued), added or removed, and each operation kept (started or with facts),
-            changed, added or cancelled; the findings and a previewKey. allowed false with AMEND_NOT_RELEASED (a draft or
-            closed run), STRICT_RELEASE (the policy refuses amendments), METHOD_INVALID or NO_CHANGE. Requires
-            PRODUCTION_VIEW, PRODUCTION_PLAN or METHOD_APPROVE; refuses a run outside the user's organizations
-            (RECORD_UNAVAILABLE).</description>
+            changed, added or cancelled (one that needs no work center by this release, and not by the one before, loses the one
+            it had, with the finding CENTER_NOT_NEEDED); the findings and a previewKey. allowed false with
+            AMEND_NOT_RELEASED (a draft or closed run), STRICT_RELEASE (the policy refuses amendments), METHOD_INVALID or
+            NO_CHANGE. Requires PRODUCTION_VIEW, PRODUCTION_PLAN or METHOD_APPROVE; refuses a run outside the user's
+            organizations (RECORD_UNAVAILABLE).</description>
         <in-parameters>
             <parameter name="workEffortId" required="true"/>
             <parameter name="methodDate" type="Timestamp"/>

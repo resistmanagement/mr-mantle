@@ -20,6 +20,8 @@ const {
     active,
     member,
     isOperator,
+    staffOfSite,
+    holdsSmithyRole,
     sanctioned,
     heldOut,
     internalParty
@@ -295,9 +297,9 @@ function remember(key, work) {
    or ended by them). Who never joined, or left by themselves, is not: a role of theirs holds. */
 const suspendedOn = (siteId, partyId, membership = member(siteId, partyId)) =>
     !!partyId && (heldOut(membership) || sanctioned(siteId, partyId, null, "suspend"))
-/* The site as an actor reads it: open when it is published, or to its owner, an operator on a page and internal staff
-   (ForumCore.site's rule); joined for an active member who is not suspended; staff for its owner, moderators and
-   operators. A suspended party reads as a signed-out visitor does. */
+/* The site as an actor reads it: open when it is published, or to its owner, an operator on a page, its moderators and the staff
+   of its organization (ForumCore.site's rule, staffOfSite); joined for an active member who is not suspended; staff for its owner,
+   moderators and operators. A suspended party reads as a signed-out visitor does. */
 function siteAccess(siteId, a) {
     return remember("site|" + siteId + "|" + (a.partyId || "") + "|" + a.pages, () => {
         const site = one(S + "PublicSite", {siteId})
@@ -314,17 +316,26 @@ function siteAccess(siteId, a) {
             staff: operator || (joined && ["PsroOwner", "PsroModerator"].includes(m.roleEnumId)),
             open:
                 !!site &&
-                (site.statusId === "PsiPublished" || (joined && m.roleEnumId === "PsroOwner") || operator || internalParty(a.partyId))
+                (site.statusId === "PsiPublished" || (joined && m.roleEnumId === "PsroOwner") || operator || staffOfSite(site, a.partyId))
         }
     })
 }
+/* Why the signed-in account writes nothing on a site it has this access to (siteAccess), or null: no confirmed address (an
+   operator needs none), or a suspension there. What every write asks (Smithy.js writer), what a page offers by it, and
+   what the git host asks of who decides a deployment (SmithyHosting.js restWrite). */
+function writeRefusal(access) {
+    if (!access.operator && !confirmedAddress().currentConfirmed())
+        return "addressUnconfirmed: Confirm your email address to continue"
+    return access.suspended ? "accessDenied: Your account is suspended on this site" : null
+}
 /* Whether a site has Smithy: an enabled mount of the app. Without one no operation answers, and git takes no write. */
 const mounted = siteId => remember("mount|" + siteId, () => !!publicApps().mount(siteId, "smithy"))
-/* The site of a page operation, or Not Found: a site that is not open to the caller, and one that does not mount
-   Smithy, whatever rows it has. */
+/* The site of a page operation, or Not Found: a site that is not open to the caller, who is no internal party with a role in it
+   either, and one that does not mount Smithy, whatever rows it has. */
 function site(siteId) {
-    const access = siteAccess(siteId, actor())
-    if (!access.open || !mounted(siteId)) missing()
+    const a = actor()
+    const access = siteAccess(siteId, a)
+    if (!access.site || !(access.open || holdsSmithyRole(siteId, a.partyId)) || !mounted(siteId)) missing()
     return access.site
 }
 
@@ -337,7 +348,7 @@ function groupChain(groupId) {
         while (id) {
             const group =
                 chain.length < MAX_GROUP_DEPTH && !chain.some(g => g.smithyGroupId === id)
-                    ? one(M + "SmithyGroup", {smithyGroupId: id})
+                    ? memo?.get("read|" + id) || one(M + "SmithyGroup", {smithyGroupId: id})
                     : null
             if (!group) return null
             chain.push(group)
@@ -345,6 +356,22 @@ function groupChain(groupId) {
         }
         return chain
     })
+}
+/* Reads many groups and those above them for groupChain, with one find for each level; kept inside withMemo. */
+function readGroups(groupIds) {
+    let level = groupIds
+    for (let depth = 0; memo && depth < MAX_GROUP_DEPTH; depth++) {
+        level = Array.from(new Set(level)).filter(id => id && !memo.has("read|" + id))
+        if (!level.length) return
+        const found = Array.from(find(M + "SmithyGroup").condition("smithyGroupId", "in", level).list())
+        for (const group of found) memo.set("read|" + group.smithyGroupId, group)
+        level = found.map(group => group.parentGroupId)
+    }
+}
+/* The groups above a repository, none for one in a personal namespace; null when they are not whole and of its site. */
+function repositoryChain(repo) {
+    const chain = repo.smithyGroupId ? groupChain(repo.smithyGroupId) : repo.ownerPartyId ? [] : null
+    return chain && chain.every(g => g.siteId === repo.siteId) ? chain : null
 }
 const rowRank = row => (row && active(row) ? RANK[row.roleEnumId] || 0 : 0)
 /* The highest rank a party's active rows give on a chain of groups: [rank, the group the row is on]. */
@@ -390,10 +417,12 @@ function projectRank(repositoryId, a) {
         .count()
     return shared > 0 ? RANK.SmrGuest : 0
 }
-/* Whether what a chain of groups and a record allow is viewable: the site open, every group active (else only its
+const internal = partyId => remember("internal|" + partyId, () => internalParty(partyId))
+/* Whether what a chain of groups and a record allow is viewable: the site open, or a role given to an internal party on the record
+   or a group above it, which opens these while the site is not published; every group active (else only its
    requester and the operators), not hidden (else only an Owner and the site's staff), and the effective visibility. */
-function viewable(access, a, chain, rank, visibility, hidden) {
-    if (!access.open || !chain) return false
+function viewable(access, a, chain, rank, visibility, hidden, given) {
+    if (!(access.open || (access.site && given >= RANK.SmrGuest && internal(a.partyId))) || !chain) return false
     const pending = chain.filter(group => group.statusId !== "SmgActive")
     if (pending.length && !access.operator && !pending.every(group => !!a.partyId && group.requestedByPartyId === a.partyId))
         return false
@@ -411,6 +440,7 @@ function groupRights(group, a) {
         const whole = chain && chain.every(g => g.siteId === group.siteId) ? chain : null
         let rank = 0
         if (whole && a.partyId && !access.suspended) rank = groupRank(whole, a.partyId)[0]
+        const given = rank
         if (access.operator) rank = RANK.SmrOwner
         const visibility = whole ? Math.max(...whole.map(g => visibilityRank(g.visibilityEnumId))) : 3
         const hidden = !!whole && whole.some(g => !!g.hiddenDate)
@@ -421,7 +451,7 @@ function groupRights(group, a) {
             rank,
             visibility,
             hidden,
-            canView: viewable(access, a, whole, rank, visibility, hidden)
+            canView: viewable(access, a, whole, rank, visibility, hidden, given)
         }
     })
 }
@@ -435,13 +465,16 @@ function groupAvatarVisible(siteId, attachmentId) {
    groups' rows, its personal namespace and its projects' roles, and whether it may be viewed. */
 function repositoryRights(repo, a, depth = 0) {
     const access = siteAccess(repo.siteId, a)
-    const chain = repo.smithyGroupId ? groupChain(repo.smithyGroupId) : repo.ownerPartyId ? [] : null
-    const whole = chain && chain.every(g => g.siteId === repo.siteId) ? chain : null
+    const whole = repositoryChain(repo)
     let rank = 0
+    let given = 0
     if (whole && a.partyId && !access.suspended) {
-        rank = Math.max(
+        given = Math.max(
             rowRank(one(M + "SmithyRepositoryParty", {repositoryId: repo.repositoryId, partyId: a.partyId})),
-            groupRank(whole, a.partyId)[0],
+            groupRank(whole, a.partyId)[0]
+        )
+        rank = Math.max(
+            given,
             repo.ownerPartyId === a.partyId ? RANK.SmrOwner : 0,
             projectRank(repo.repositoryId, a)
         )
@@ -463,8 +496,31 @@ function repositoryRights(repo, a, depth = 0) {
         rank,
         visibility,
         hidden,
-        canView: viewable(access, a, whole, rank, visibility, hidden) && parentViewable(repo.repositoryId, a, depth)
+        canView: viewable(access, a, whole, rank, visibility, hidden, given) && parentViewable(repo.repositoryId, a, depth)
     }
+}
+/* Of repositories (SmithyRepository rows) those an actor of actor(userId) is an Owner of, as repositoryRights has it: its own
+   namespace's, or by a current Owner row on it or on a group above it. A project's role never makes an Owner. The party's
+   rows are read once and the groups a level at a time, so the finds do not grow with the repositories. */
+function ownedAmong(repos, a) {
+    if (!repos.length || !a.partyId) return []
+    const ownerRows = entity =>
+        remember("owner|" + entity + "|" + a.partyId, () =>
+            Array.from(find(M + entity, {partyId: a.partyId, roleEnumId: "SmrOwner"}).list()).filter(active)
+        )
+    const onRepositories = new Set(ownerRows("SmithyRepositoryParty").map(row => row.repositoryId))
+    const onGroups = new Set(ownerRows("SmithyGroupParty").map(row => row.smithyGroupId))
+    const isTheirs = repo => repo.ownerPartyId === a.partyId || onRepositories.has(repo.repositoryId)
+    const near = repos.filter(repo => isTheirs(repo) || (onGroups.size && repo.smithyGroupId))
+    readGroups(near.map(repo => repo.smithyGroupId))
+    return near.filter(repo => {
+        const chain = repositoryChain(repo)
+        return (
+            !!chain &&
+            (isTheirs(repo) || chain.some(group => onGroups.has(group.smithyGroupId))) &&
+            !remember("suspended|" + repo.siteId + "|" + a.partyId, () => suspendedOn(repo.siteId, a.partyId))
+        )
+    })
 }
 /* While a fork names a parent that is not public, viewing the fork also needs view of the parent (§9.2): the fork shares
    the parent's code, so a role on the fork gives nothing the parent does not, and a forker who loses the parent loses the
@@ -1098,6 +1154,7 @@ function seesPipelines(r) {
     groupRights,
     groupAvatarVisible,
     repositoryRights,
+    ownedAmong,
     repositoryViewable,
     rights,
     maintainerUserIds,
@@ -1136,5 +1193,6 @@ function seesPipelines(r) {
     // of an account by its userId (none: false), and of the signed-in account
     confirmed: userId => confirmedAddress().confirmed(userId),
     confirmedNow: () => confirmedAddress().currentConfirmed(),
+    writeRefusal,
     seesPipelines
 })

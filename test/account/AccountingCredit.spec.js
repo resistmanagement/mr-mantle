@@ -176,7 +176,8 @@ feature("a credit manager sets a customer's limit as dated rows; AR and the defa
         const ended = svc("mantle.account.CreditServices.store#Defaults", {
             organizationPartyId: f.org,
             changeReason: "No default",
-            ended: "Y"
+            // as Y does
+            ended: true
         })
         return {first, same, keptRow, endedRow, overdueRow, backRow, denied, noDefault, empty, defaults, ended}
     },
@@ -195,7 +196,7 @@ feature("a credit manager sets a customer's limit as dated rows; AR and the defa
         noDefault.includes("PERMISSION_DENIED")
         empty.includes("POLICY_EMPTY")
         defaults.changed == true
-        ended.changed == true
+        ended.changed == true && ended.customerCreditPolicyId == null
     }
 })
 
@@ -487,7 +488,7 @@ feature("an order of two parts holds the part over its limit, approves the other
         login(approver)
         svc("mantle.order.OrderServices.approve#Order", {orderId: other, orderPartSeqId: "01"})
         login("john.doe")
-        svc("mantle.order.OrderServices.update#OrderStatus", {orderId: other, orderPartSeqId: "01", statusId: "OrderCompleted"})
+        svc("mantle.order.OrderServices.complete#OrderPart", {orderId: other, orderPartSeqId: "01"})
         login(approver)
         const second = svc("mantle.order.OrderServices.approve#Order", {orderId: other, orderPartSeqId: "02"})
         return {

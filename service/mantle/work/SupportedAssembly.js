@@ -27,8 +27,7 @@ const WORK = "mantle.work.effort.WorkEffort",
     TRANS = "mantle.ledger.transaction.AcctgTrans"
 const heldStatuses = ["AstQuarantine", "AstOnHold", "AstDefective"]
 const zero = () => toDecimal(0)
-const dec = value => toDecimal(value ?? 0)
-const {blank} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {blank, dec} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const str = value => (blank(value) ? null : String(value).trim())
 const text = value => (value == null ? null : dec(value).compare(0) === 0 ? "0" : String(dec(value).toNumber()))
 const sum = (list, value) => list.reduce((total, row) => total.add(dec(value(row))), zero())
@@ -217,7 +216,7 @@ function plan(userScope, p, lock = false) {
 function preview(p) {
     if (!access.has("PRODUCTION_SUPERVISE") && !access.has("PRODUCTION_VIEW"))
         denied("PERMISSION_DENIED", "PRODUCTION_SUPERVISE or PRODUCTION_VIEW is required")
-    return plan(posting.scope(), p).answer
+    return plan(posting.scope("MANUFACTURING"), p).answer
 }
 // reverse#SupportedAssembly: the kits broken down and the slices cancelled in one transaction, at the preview the user saw.
 function reverse(p) {
@@ -228,7 +227,7 @@ function reverse(p) {
         "reason"
     ])
     if (begun.previous) return begun.previous
-    const userScope = posting.scope()
+    const userScope = posting.scope("MANUFACTURING")
     const found = plan(userScope, p, true)
     const settled = posting.settled(begun.op)
     if (settled) return settled

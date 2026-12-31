@@ -26,6 +26,7 @@ const R = "mantle.request.RequestServices.",
 const REQUEST = "mantle.request.Request"
 const find = (entity, conditions = {}) => ec.entity.find(entity).condition(conditions).disableAuthz()
 const one = (entity, conditions) => find(entity, conditions).one()
+const revisionOf = orderId => Number(one("mantle.order.OrderHeader", {orderId}).orderRevision)
 const rows = (entity, conditions) => Array.from(find(entity, conditions).list())
 // the approval decisions of a record of a kind (the one approval model), oldest first
 const decisionsOf = (approvalKindEnumId, recordId) =>
@@ -181,7 +182,7 @@ spec({
         call(B + "store#BudgetItem", {budgetId: state.budgetId, glAccountId: state.account, amount: 100000})
         login(state.budgetApprover)
         ec.artifactExecution.disableAuthz()
-        call(B + "change#BudgetState", {budgetId: state.budgetId, action: "approve"})
+        call(B + "change#BudgetState", {budgetId: state.budgetId, action: "approve", recordRevision: call(B + "get#BudgetAmounts", {budgetId: state.budgetId}).recordRevision})
         login("john.doe")
         ec.artifactExecution.disableAuthz()
     },
@@ -379,6 +380,35 @@ feature("a refusal leaves the request submitted with the refused decision; its a
     }
 })
 
+feature("a buyer who changes a submitted request is one of its authors and another person approves it; one who corrects a draft may approve", {
+    when() {
+        const buyer = user("BUYER_APPROVER", ["PURCHASE_ORDER_EDIT", "PURCHASE_APPROVE"])
+        const change = (requestId, quantity) =>
+            run(buyer, R + "store#PurchaseRequestItem", {requestId, requestItemSeqId: "01", quantity})
+        const decide = (userId, requestId) => run(userId, R + "decide#PurchaseRequestApproval", {requestId})
+        const revisedId = submittedRequest("Revised supplies", [[supplierA, 2, 20]])
+        // a line sent as it is changes nothing
+        const same = change(revisedId, 2)
+        const beforeChange = rows("mantle.approval.ApprovalContributor", {recordEntityName: REQUEST, recordId: revisedId}).length
+        const changed = change(revisedId, 3)
+        const own = decide(buyer, revisedId)
+        const other = decide(state.approver, revisedId)
+        const {requestId} = run(state.requester, R + "create#PurchaseRequest", {organizationPartyId: org, requestName: "Draft supplies"})
+        run(state.requester, R + "store#PurchaseRequestItem", {requestId, productId: product, quantity: 1, maximumAmount: 10})
+        const corrected = change(requestId, 2)
+        run(state.requester, R + "submit#PurchaseRequest", {requestId})
+        return {same, beforeChange, changed, own, other, corrected, ofDraft: decide(buyer, requestId)}
+    },
+    then(r) {
+        r.same.error == "" && r.beforeChange == 0
+        r.changed.error == ""
+        r.own.error.includes("SELF_APPROVAL")
+        r.other.error == "" && r.other.statusId == "ReqInProgress"
+        r.corrected.error == ""
+        r.ofDraft.error == "" && r.ofDraft.statusId == "ReqInProgress"
+    }
+})
+
 feature(
     "sourcing makes one draft order per supplier with the line's cost centre and names the line with no supplier; the retry after its supplier is chosen makes only its order; another conversion is refused as already sourced; nothing is placed",
     {
@@ -447,7 +477,7 @@ feature("approving a sourced purchase order converts the request's commitment, s
         const orderId = link.orderId
         const before = rows("mantle.other.budget.BudgetCommitment", {recordId: requestId, stageEnumId: "BcsRequest"})
         run(state.buyer, P + "place#PurchaseOrder", {orderId})
-        const decided = run(state.approver, P + "decide#PurchaseApproval", {orderId})
+        const decided = run(state.approver, P + "decide#PurchaseApproval", {orderId, orderRevision: revisionOf(orderId)})
         const order = rows("mantle.other.budget.BudgetCommitment", {recordId: orderId, stageEnumId: "BcsOrder"})
         const parent = one("mantle.other.budget.BudgetCommitment", {budgetCommitmentId: before[0]?.budgetCommitmentId})
         // one of the three cancelled, which leaves 2 on the line
@@ -466,7 +496,7 @@ feature("approving a sourced purchase order converts the request's commitment, s
             itemChanges: [{orderItemSeqId: link.orderItemSeqId, quantity: 4}],
             reason: "One more"
         })
-        const revised = run(state.approver, P + "decide#PurchaseApproval", {orderId})
+        const revised = run(state.approver, P + "decide#PurchaseApproval", {orderId, orderRevision: revisionOf(orderId)})
         const after = rows("mantle.other.budget.BudgetCommitment", {recordId: orderId, stageEnumId: "BcsOrder"})
         const open = [
             ...rows("mantle.other.budget.BudgetCommitment", {recordId: requestId, stageEnumId: "BcsRequest"}),
@@ -520,6 +550,18 @@ feature("completing a partly sourced request needs a reason and releases the uns
         const noReason = run(state.buyer, R + "complete#PurchaseRequest", {requestId})
         const completed = run(state.requester, R + "complete#PurchaseRequest", {requestId, reason: "Two are enough"})
         const again = run(state.buyer, R + "complete#PurchaseRequest", {requestId, reason: "Spec"})
+        // the status given on the request's own form completes it the same way
+        const byFormId = submittedRequest("Completed on its form", [[supplierA, 2, 20]])
+        approve(byFormId)
+        run(state.buyer, R + "convert#PurchaseSourcing", {
+            lines: [{requestId: byFormId, requestItemSeqId: "01", quantity: 1}],
+            operationKey: "spec-complete-2"
+        })
+        const byForm = {
+            done: run(state.requester, R + "update#Request", {requestId: byFormId, statusId: "ReqCompleted"}),
+            status: statusOf(byFormId),
+            commitments: rows("mantle.other.budget.BudgetCommitment", {recordId: byFormId, stageEnumId: "BcsRequest"})
+        }
         const requirementId = rows("mantle.request.requirement.RequirementRequestItem", {requestId})[0].requirementId
         return {
             nothing,
@@ -528,6 +570,7 @@ feature("completing a partly sourced request needs a reason and releases the uns
             noReason,
             completed,
             again,
+            byForm,
             status: statusOf(requestId),
             requirement: one("mantle.request.requirement.Requirement", {requirementId}),
             commitments: rows("mantle.other.budget.BudgetCommitment", {recordId: requestId, stageEnumId: "BcsRequest"}),
@@ -551,6 +594,8 @@ feature("completing a partly sourced request needs a reason and releases the uns
         r.commitments.every(row => row.statusId == "BcReleased")
         r.completed.releasedCount == 1
         r.again.error.includes("REQUEST_CLOSED")
+        r.byForm.done.error == "" && r.byForm.status == "ReqCompleted"
+        r.byForm.commitments.length == 1 && r.byForm.commitments[0].statusId == "BcReleased"
         r.orders == ["OrderOpen"]
     }
 })
@@ -720,6 +765,9 @@ feature("the general request services file, name, submit and cancel a purchase r
         const blanked = update(state.requester, {statusId: ""})
         const blankedStatus = statusOf(requestId)
         const cancelled = update(state.requester, {statusId: "ReqCancelled"})
+        // one In Progress with no demand or budget (bought outside the system) is completed on its form as any request is
+        const outsideId = one(REQUEST, {requestName: "Paper in progress", organizationPartyId: org}).requestId
+        const outside = {done: ask(state.requester, "update#Request", {requestId: outsideId, statusId: "ReqCompleted"}), status: statusOf(outsideId)}
         // an approved request with its demand: its currency stays, its name may change, and its cancel lets the demand go
         const heldId = submittedRequest("Held supplies", [[supplierA, 2, 25]])
         approve(heldId)
@@ -748,6 +796,7 @@ feature("the general request services file, name, submit and cancel a purchase r
             blanked,
             blankedStatus,
             cancelled,
+            outside,
             status: statusOf(requestId),
             held
         }
@@ -757,6 +806,7 @@ feature("the general request services file, name, submit and cancel a purchase r
         r.filed[1].includes("is approved by those who approve requests of its type")
         r.filed[2] == ""
         r.filedStatuses == ["ReqSubmitted", "none", "ReqInProgress"]
+        r.outside.done == "" && r.outside.status == "ReqCompleted"
         r.named == ""
         r.started.includes("is approved by those who approve requests of its type")
         r.row.requestName == "Spare parts"

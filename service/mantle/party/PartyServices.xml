@@ -181,7 +181,7 @@ along with this software (see the LICENSE.md file). If not, see
             <if condition="postalCode">
                 <set field="queryString" from="(queryString ? queryString + ' AND ' : '' ) + 'contactMechs.postalCode:' + postalCode + '*'"/></if>
             <if condition="customerStatusId">
-                <if condition="customerStatusId == '_exists_'">
+                <if condition="customerStatusId === '_exists_'">
                     <set field="queryString" from="(queryString ? queryString + ' AND ' : '' ) + '_exists_:customerStatusId'"/>
                     <else> 
                         <set field="queryString" from="(queryString ? queryString + ' AND ' : '' ) + 'customerStatusId:' + customerStatusId + '*'"/>
@@ -199,7 +199,8 @@ along with this software (see the LICENSE.md file). If not, see
                         {field: {name: 'privateOwnerUserId', op: 'eq', value: ec.user.userId}}]}}
                         : {field: {name: 'privateOwnerUserId', op: 'exists', negate: true}};
                 filter = orgIds ? {bool: {all: [{field: {name: 'ownerPartyId', op: 'in', values: orgIds.concat(['_NA_'])}}, privateFilter]}}
-                        : privateFilter;
+                        : {bool: {all: [privateFilter].concat(ec.resource.script('component://mr-mantle/service/mantle/search/SearchScope.js')
+                                .householdClauses('MantleParty'))}};
             ]]></script>
 
             <set field="orderByFields" from="orderByField ? [orderByField.replace('combinedName', 'combinedName.keyword').replace('username', 'userAccounts.username.keyword')] : null"/>
@@ -242,18 +243,19 @@ along with this software (see the LICENSE.md file). If not, see
         <in-parameters><parameter name="term"/></in-parameters>
         <out-parameters><parameter name="outList" type="List"/></out-parameters>
         <actions>
-            <entity-find entity-name="mantle.party.PersonAndUserAccount" list="pauList" limit="20">
+            <entity-find entity-name="mantle.party.PersonAndUserAccount" list="pauList" limit="60">
                 <econditions combine="or">
-                    <econdition field-name="firstName" operator="like" value="%${term}%" ignore-case="true"/>
-                    <econdition field-name="lastName" operator="like" value="%${term}%" ignore-case="true"/>
-                    <econdition field-name="username" operator="like" value="%${term}%" ignore-case="true"/>
+                    <econdition field-name="firstName" operator="contains" value="${term}" ignore-case="true"/>
+                    <econdition field-name="lastName" operator="contains" value="${term}" ignore-case="true"/>
+                    <econdition field-name="username" operator="contains" value="${term}" ignore-case="true"/>
                 </econditions>
                 <!-- a personal contact only for its owner -->
                 <econdition field-name="privateOwnerUserId" from="ec.user.userId" or-null="true"/>
                 <order-by field-name="^firstName,^lastName,^username"/>
             </entity-find>
-            <!-- nor a person who is only an applicant, but for who recruits them -->
-            <script>outList = ec.resource.script('component://mr-mantle/service/mantle/party/PartyReach.js').withoutApplicants(pauList)
+            <!-- of more than a page: nor a person who is only an applicant, but for who recruits them, nor at work one who is here
+                by a household alone -->
+            <script>outList = ec.resource.script('component://mr-mantle/service/mantle/party/PartyReach.js').reached(pauList).slice(0, 20)
                     .map((pau) =&gt; ({value:pau.partyId, label:ec.resource.expand('UsernameTemplate','',pau)}))</script>
         </actions>
     </service>
@@ -293,8 +295,9 @@ along with this software (see the LICENSE.md file). If not, see
             is). Written over each user's own state, not on get#UserNoticeCounts, which counts declined events and
             completed tasks and reads messages by toPartyId only. counts:
             - today: the overdue and due today items of the user's Today (mantle.work.WorkEffortServices.get#UserTodayItems:
-              tasks, activities and events; the apps' today-sources are not counted), the Today badge
-            - overdue: the overdue ones of those
+              tasks, activities and events; the apps' today-sources are not counted), the Today badge. In a household's
+              request those of its Today from earlier and today, not what anyone can do
+            - overdue: the overdue ones of those, in a household those past their due date
             - notifications: the user's unviewed notifications of the Notifications inbox (topics whose inboxEnumId is
               not NinUpdates, and every topic with an approve service), the Notifications badge
             - approvals: the unviewed ones whose topic has an approve service, a part of notifications
@@ -314,7 +317,11 @@ along with this software (see the LICENSE.md file). If not, see
             read only the user's own rows, with authorization disabled; another user's counts only for internal work, with
             authorization already disabled.
         </description>
-        <in-parameters><parameter name="userId"><description>Default the current user</description></parameter></in-parameters>
+        <in-parameters>
+            <parameter name="userId"><description>Default the current user</description></parameter>
+            <parameter name="withToday" type="Boolean" default="true"><description>False leaves today and overdue out of counts, for a
+                caller that counts a day of its own, as a suite of apps for a household does</description></parameter>
+        </in-parameters>
         <out-parameters>
             <parameter name="counts" type="Map">
                 <parameter name="today" type="Integer"/><parameter name="overdue" type="Integer"/>
@@ -355,18 +362,17 @@ along with this software (see the LICENSE.md file). If not, see
                 }
                 // each part in a transaction of its own: an error in one marks only its own transaction rollback-only
                 const callService = (name, parameters) => {
-                    const call = ec.service.sync().name(name).parameters(parameters).requireNewTransaction(true)
-                    // The shell publisher requests the recipient's counts. Only an internal caller
-                    // passed the cross-user guard above. Preserve that check on the six fixed reads.
-                    if (wasDisabled && userId !== currentUserId) call.disableAuthz()
-                    const out = call.call()
+                    // The user's own counts, or an internal caller's, who passed the guard above. A nested call asks the user's
+                    // grants again, and the shell counts for everybody, whatever apps they have: the six fixed reads go without.
+                    const out = ec.service.sync().name(name).parameters(parameters).requireNewTransaction(true).disableAuthz().call()
                     if (out == null) throw new Error(`${name} answered nothing`)
                     return out
                 }
-                part('today', ['today', 'overdue'], () => {
+                if (withToday) part('today', ['today', 'overdue'], () => {
                     const items = callService('mantle.work.WorkEffortServices.get#UserTodayItems', {userId: userId, countOnly: true})
                     if (items.failedSources?.length) throw new Error(items.failedSources.map((failure) => failure.message).join('; '))
-                    return {today: items.overdue.length + items.dueToday.length, overdue: items.overdue.length}
+                    // in a home only what is past its due date is late, not all that is from earlier
+                    return {today: items.overdue.length + items.dueToday.length, overdue: items.overdue.filter((item) => item.isLate !== false).length}
                 })
                 part('notifications', ['notifications', 'approvals', 'updates'], () => {
                     const out = callService('mantle.party.PartyServices.count#UserNotifications', {userId: userId})
@@ -389,6 +395,8 @@ along with this software (see the LICENSE.md file). If not, see
             approvalCount, those whose topic has an approve service, so wait on the user's decision, a part of
             notificationCount. The approve and refuse services get recordEntityName, recordId, the message's messageJson
             map and, for a refuse, reason (IronStone R23).
+            On a page of a suite of apps, or counted for one, without the topics that only apps of another suite's shell register
+            (org.moqui.ui.ShellServices.get#OtherSuiteTopics): their notifications are counted there.
             The rows are read with authorization disabled, for that user only; another user's counts only with
             authorization disabled already.
         </description>
@@ -412,15 +420,18 @@ along with this software (see the LICENSE.md file). If not, see
                     return
                 }
             }
-            const unviewed = ec.entity.find('moqui.security.user.NotificationMessageUser').condition('userId', userId)
+            let unviewed = ec.entity.find('moqui.security.user.NotificationMessageUser').condition('userId', userId)
                     .condition('viewedDate', null).disableAuthz().count()
             if (unviewed === 0) return
+            const elsewhere = new Set(Array.from(ec.service.sync().name('org.moqui.ui.ShellServices.get#OtherSuiteTopics')
+                    .parameters({userId: userId}).disableAuthz().call()?.topicList || []))
             const topicRows = Array.from(ec.entity.find('moqui.security.user.NotificationTopic').useCache(true).disableAuthz().list())
-            const updateTopics = topicRows.filter((topic) => topic.inboxEnumId === 'NinUpdates' && !topic.approveServiceName)
-                    .map((topic) => topic.topic)
-            const approvalTopics = topicRows.filter((topic) => topic.approveServiceName).map((topic) => topic.topic)
+            const hereOf = (rows) => rows.map((topic) => topic.topic).filter((topic) => !elsewhere.has(topic))
+            const updateTopics = hereOf(topicRows.filter((topic) => topic.inboxEnumId === 'NinUpdates' && !topic.approveServiceName))
+            const approvalTopics = hereOf(topicRows.filter((topic) => topic.approveServiceName))
             const countOf = (topics) => topics.length === 0 ? 0 : ec.entity.find('moqui.security.user.NotificationMessageByUser')
                     .condition('userId', userId).condition('viewedDate', null).condition('topic', 'in', topics).disableAuthz().count()
+            if (elsewhere.size) unviewed -= countOf(Array.from(elsewhere))
             updateCount = countOf(updateTopics)
             notificationCount = unviewed - updateCount
             approvalCount = countOf(approvalTopics)
@@ -464,12 +475,13 @@ along with this software (see the LICENSE.md file). If not, see
             For the entity ECAs of ShellCounts.eecas.xml: whether a write changed what get#ShellCounts counts and, when it
             did, the counts of the users it touches published (publish#PartyShellCounts). A create or a delete is a change;
             an update is one when a counted field of newValues differs from oldValues, the row before the write (none is a
-            change). The counted fields: WorkEffortParty partyId, statusId, fromDate, thruDate and snoozedThruDate; WorkEffort statusId,
+            change). The counted fields: WorkEffortParty partyId, statusId, fromDate, thruDate and snoozedThruDate; WorkEffortSnooze
+            snoozedThruDate; WorkEffort statusId,
             workEffortTypeEnumId, estimatedStartDate, estimatedCompletionDate, allDayStart and allDayEnd;
             NotificationMessageUser viewedDate; CommunicationEventParty readDate, archivedDate and snoozedThruDate;
             EmailMessage isRead, archivedDate, emailFolderId and snoozedThruDate, of an unread message (before or after the
             write; a read message changes no count). The users: those of the WorkEffortParty's or CommunicationEventParty's
-            party, the NotificationMessageUser's user, those of a WorkEffort's parties in effect, the owner and current
+            party, the NotificationMessageUser's user, those of a WorkEffort's parties in effect and of a private task that has none to do it its owner, the owner and current
             members of an EmailMessage's account (emailAccountId). Never fails the write: a failure is logged.
         </description>
         <in-parameters>
@@ -491,6 +503,7 @@ along with this software (see the LICENSE.md file). If not, see
             publishedUserIds = []
             const counted = {
                 'mantle.work.effort.WorkEffortParty': ['partyId', 'fromDate', 'statusId', 'thruDate', 'snoozedThruDate'],
+                'mantle.work.effort.WorkEffortSnooze': ['snoozedThruDate'],
                 'mantle.work.effort.WorkEffort': ['statusId', 'workEffortTypeEnumId', 'estimatedStartDate', 'estimatedCompletionDate',
                     'allDayStart', 'allDayEnd'],
                 'moqui.security.user.NotificationMessageUser': ['viewedDate'],
@@ -522,9 +535,15 @@ along with this software (see the LICENSE.md file). If not, see
                             .conditionDate('fromDate', 'thruDate', null).disableAuthz().list()) users.add(row.userId)
                     parameters.userIdList = Array.from(users)
                 } else if (entityName === 'mantle.work.effort.WorkEffort') {
-                    parameters.partyIdList = Array.from(ec.entity.find('mantle.work.effort.WorkEffortParty').condition('workEffortId', workEffortId)
+                    const on = Array.from(ec.entity.find('mantle.work.effort.WorkEffortParty').condition('workEffortId', workEffortId)
                             .condition(ec.entity.conditionFactory.makeConditionDate('fromDate', 'thruDate', ec.user.nowTimestamp))
-                            .selectField('partyId').disableAuthz().list()).map((row) => row.partyId)
+                            .selectField('partyId').selectField('roleTypeId').disableAuthz().list())
+                    parameters.partyIdList = on.map((row) => row.partyId)
+                    // a home's Today has it for its owner (work/HouseholdToday.js ownOfNobody)
+                    if (!on.some((row) => row.roleTypeId === 'Assignee')) {
+                        const work = ec.entity.find('mantle.work.effort.WorkEffort').condition('workEffortId', workEffortId).disableAuthz().one()
+                        if (work?.workEffortTypeEnumId === 'WetTask' && work.ownerPartyId && !work.organizationPartyId) parameters.partyIdList.push(work.ownerPartyId)
+                    }
                 } else {
                     parameters.partyIdList = entityName === 'mantle.work.effort.WorkEffortParty' && oldValues?.partyId && oldValues.partyId !== partyId
                             ? [oldValues.partyId, partyId] : [partyId]
@@ -574,7 +593,8 @@ along with this software (see the LICENSE.md file). If not, see
                     ec.user.context.filterFacilityIds = []
                     ec.user.context.thirdPartyFacilityIds = []
                     ec.user.context.activeFacilityIds = []
-                    ec.user.context.activeOrgId = null
+                    const {mode, NO_ORGANIZATION} = ec.resource.script('component://mr-mantle/service/mantle/party/Households.js')
+                    ec.user.context.activeOrgId = mode() ? NO_ORGANIZATION : null
                     ec.user.context.filterOwnPartyId = null
                 </script>
                 <set field="userOrgIds" from="[]"/>
@@ -662,15 +682,19 @@ along with this software (see the LICENSE.md file). If not, see
                 <econdition field-name="relationshipTypeEnumId" operator="in" value="PrtAgent,PrtEmployee,PrtMember"/>
                 <econdition field-name="fromPartyId" from="partyId"/>
             </entity-find>
-            <set field="userOrgIds" from="[]"/>
+            <set field="userOrgIds" from="[]"/><set field="workedForOrgIds" from="[]"/>
             <iterate list="userOrgRelList" entry="userOrgRel">
                 <!-- Employment rows normally use OrgEmployer, not OrgInternal, as their relationship role.
                      The target party's actual OrgInternal role is the organization boundary. -->
                 <entity-find-one entity-name="mantle.party.PartyRole" value-field="internalOrgRole" cache="true">
                     <field-map field-name="partyId" from="userOrgRel.toPartyId"/><field-map field-name="roleTypeId" value="OrgInternal"/>
                 </entity-find-one>
-                <if condition="internalOrgRole &amp;&amp; !userOrgIds.includes(userOrgRel.toPartyId)">
-                    <script>userOrgIds.push(userOrgRel.toPartyId)</script>
+                <if condition="internalOrgRole &amp;&amp; !workedForOrgIds.includes(userOrgRel.toPartyId)">
+                    <!-- one may be in the list as a child of another the party works for: its own children are looked for too -->
+                    <script>
+                        workedForOrgIds.push(userOrgRel.toPartyId)
+                        if (!userOrgIds.includes(userOrgRel.toPartyId)) userOrgIds.push(userOrgRel.toPartyId)
+                    </script>
                     <!-- look for direct child orgs and allow them too (rollup rel from child to parent) -->
                     <!-- NOTE: consider making this recursive (inline method or other service) to walk down multiple levels -->
                     <entity-find entity-name="mantle.party.PartyRelationship" list="childRelList" cache="true">
@@ -692,14 +716,14 @@ along with this software (see the LICENSE.md file). If not, see
         </actions>
     </service>
     <service verb="find" noun="PasswordRefuseWords" authenticate="anonymous-all" allow-remote="false" read-only="true">
-        <description>The names of the internal organizations, which a new password may not contain (the framework's
+        <description>The names of the internal organizations that are no household, which a new password may not contain (the framework's
             user-facade/password@refuse-words-service; crates/moqui-core/src/user/screen.rs). Called with authorization
             disabled, for a person setting their own password before they are signed in too.</description>
         <in-parameters><parameter name="userId"/></in-parameters>
         <out-parameters><parameter name="words" type="List"/></out-parameters>
         <actions><script><![CDATA[
-            const partyIds = Array.from(ec.entity.find('mantle.party.PartyRole').condition('roleTypeId', 'OrgInternal')
-                .selectField('partyId').limit(200).useCache(true).list()).map(row => row.partyId)
+            // a household's name is not told to anybody else by a refused password
+            const partyIds = ec.resource.script('component://mr-mantle/service/mantle/party/Households.js').businessIds().slice(0, 200)
             words = !partyIds.length ? [] : Array.from(ec.entity.find('mantle.party.Organization').condition('partyId', 'in', partyIds)
                 .selectField('organizationName').useCache(true).list()).map(row => row.organizationName).filter(Boolean)
         ]]></script></actions>
@@ -719,6 +743,11 @@ along with this software (see the LICENSE.md file). If not, see
         </script></actions>
     </service>
     <service verb="get" noun="PartyOrganizationInfo">
+        <description>The internal organizations of a party (get#PartyInternalOrgIds) that the request may know, those the entity
+            filters find records of, and the one in use. In a business's request a household is none of them, and is not taken as
+            the one in use from anybody. In a household's (party/Households.js) they are the household alone, for its members and
+            children; anybody else has none, and the one in use is then no organization's id, so that an administrator's filters
+            hold too. The user's choice of a business (ACTIVE_ORGANIZATION) is not read or cleared there.</description>
         <in-parameters><parameter name="partyId" default="ec.user.userAccount?.partyId"/></in-parameters>
         <out-parameters>
             <parameter name="activeOrgId"/>
@@ -726,30 +755,45 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="filterOrgIds" type="List"><parameter name="userOrgId"/></parameter>
         </out-parameters>
         <actions>
+            <set field="households" from="ec.resource.script('component://mr-mantle/service/mantle/party/Households.js')"/>
             <if condition="!partyId">
                 <set field="userOrgIds" from="[]"/><set field="filterOrgIds" from="[]"/>
+                <set field="activeOrgId" from="households.mode() ? households.NO_ORGANIZATION : null"/>
+                <return/>
+            </if>
+            <set field="requestMode" from="households.mode()"/>
+            <if condition="requestMode">
+                <script><![CDATA[
+                    const ownKind = partyId === ec.user.userAccount?.partyId ? requestMode.memberKind
+                        : households.membershipOf(requestMode.householdPartyId, partyId)?.memberKindEnumId
+                    const found = !!requestMode.householdPartyId && !!ownKind && ownKind !== 'HmkGuest'
+                    userOrgIds = found ? [requestMode.householdPartyId] : []
+                    filterOrgIds = userOrgIds
+                    activeOrgId = found ? requestMode.householdPartyId : households.NO_ORGANIZATION
+                ]]></script>
                 <return/>
             </if>
 
             <!-- Establish the caller’s membership before applying filters that depend on it. -->
             <service-call disable-authz="true" name="mantle.party.PartyServices.get#PartyInternalOrgIds" in-map="{partyId: partyId}" out-map="context"/>
+            <set field="userOrgIds" from="households.inMode(userOrgIds)"/>
 
             <!-- active org -->
             <set field="activeOrgId" from="ec.resource.script('component://mr-mantle/service/mantle/party/QueuedContext.js').selection()"/>
-            <if condition="activeOrgId != null &amp;&amp; activeOrgId.length == 0"><set field="activeOrgId" from="null"/></if>
+            <if condition="activeOrgId != null &amp;&amp; activeOrgId.length === 0"><set field="activeOrgId" from="null"/></if>
             <!-- if active org is not valid for the user ignore it -->
             <!-- Only a root administrator can keep a selection outside their memberships. Member filters
                  still use all their own organizations in every other area. -->
             <set field="outsideOrgAllowed" from="false"/>
-            <if condition="activeOrgId &amp;&amp; partyId == ec.user.userAccount?.partyId &amp;&amp; (ec.resource.script('component://mr-mantle/service/mantle/Access.js').areaAdmin())">
+            <if condition="activeOrgId &amp;&amp; partyId === (ec.user.userAccount?.partyId ?? null) &amp;&amp; (ec.resource.script('component://mr-mantle/service/mantle/Access.js').areaAdmin())">
                 <entity-find-one entity-name="mantle.party.PartyRole" value-field="outsideOrgRole" cache="true" disable-authz="true">
                     <field-map field-name="partyId" from="activeOrgId"/><field-map field-name="roleTypeId" value="OrgInternal"/>
                 </entity-find-one>
-                <set field="outsideOrgAllowed" from="!!outsideOrgRole"/>
+                <set field="outsideOrgAllowed" from="!!outsideOrgRole &amp;&amp; !households.isHousehold(activeOrgId)"/>
             </if>
             <if condition="activeOrgId &amp;&amp; !userOrgIds.includes(activeOrgId) &amp;&amp; !outsideOrgAllowed">
                 <set field="activeOrgId" from="null"/>
-                <if condition="partyId == ec.user.userAccount?.partyId &amp;&amp; ec.user.context.queuedActiveOrgId == null">
+                <if condition="partyId === (ec.user.userAccount?.partyId ?? null) &amp;&amp; ec.user.context.queuedActiveOrgId == null">
                     <script>ec.user.setPreference('ACTIVE_ORGANIZATION', null)</script>
                 </if>
             </if>
@@ -776,7 +820,7 @@ along with this software (see the LICENSE.md file). If not, see
         <actions>
             <set field="nothing" from="{bool: {none: [{match_all: {}}]}}"/>
             <if condition="!ec.user.userId"><set field="filter" from="nothing"/><return/></if>
-            <if condition="userId &amp;&amp; userId != ec.user.userId">
+            <if condition="userId &amp;&amp; userId !== ec.user.userId">
                 <return error="true" message="The organization row filter is computed for the signed-in user only"/></if>
             <set field="organizationField" from="rowFilterParameters?.organizationField || 'organizationPartyId'"/>
             <if condition="!/^[A-Za-z][A-Za-z0-9_.]{0,63}$/.test(organizationField)">
@@ -785,7 +829,12 @@ along with this software (see the LICENSE.md file). If not, see
                     disable-authz="true"/>
             <set field="systemAdmin" from="ec.resource.script('component://mr-mantle/service/mantle/product/ProductAccess.js').systemAdmin()"/>
             <if condition="systemAdmin &amp;&amp; !organizationInfo.activeOrgId">
-                <set field="filter" from="{match_all: {}}"/><return/></if>
+                <!-- every business: a household's rows are its own request's -->
+                <script>
+                    const households = ec.resource.script('component://mr-mantle/service/mantle/party/Households.js')
+                    const homes = households.ids().filter(households.foreign)
+                    filter = homes.length ? {field: {name: organizationField, op: 'in', values: homes, negate: true}} : {match_all: {}}
+                </script><return/></if>
             <!-- the active organization narrows the viewer's own; one outside them (a finance administrator may select any internal
                 organization for Accounting's scope) widens no dataset's rows, so it counts here only for a system administrator -->
             <set field="userOrgIds" from="Array.from(organizationInfo.userOrgIds || [])"/>
@@ -888,7 +937,9 @@ along with this software (see the LICENSE.md file). If not, see
             name from PartyFullNameTemplate; other account changes preserve the user's existing display name. The account is
             the caller's own (its userId the caller's, and its party the caller's party), or the caller holds
             ADMIN_IDENTITY_MANAGE, the account administrator's permission (check#AccountAction's), and ADMIN_IDENTITY_GLOBAL
-            for a person of an organization they do not administer (Identity.js requireAccountChange), and update#UserAccount
+            for a person of an organization they do not administer (Identity.js requireAccountChange). The name and email
+            address of a partyId with no account ask the right to correct the party (PartyNotes.js requirePartyEdit). A userId
+            and a partyId given together are of one account and its party. update#UserAccount
             still refuses another account's sign-in fields when that account holds access the caller lacks. An employee's birth
             date and gender are changed only by one who is shown them (PersonPrivacy.js); work with
             authorization disabled answers for itself (plans/archive/Security-Review.md SEC-RTE-81).</description>
@@ -916,15 +967,27 @@ along with this software (see the LICENSE.md file). If not, see
                 <entity-find-one entity-name="moqui.security.UserAccount" value-field="userAccount"/>
                 <set field="partyId" from="userAccount.partyId"/>
             </else-if></if>
+            <!-- one account and its party, whoever calls, as update#PartyUserAccount -->
+            <if condition="userId &amp;&amp; partyId">
+                <entity-find-one entity-name="moqui.security.UserAccount" value-field="partyUserAccount" auto-field-map="false">
+                    <field-map field-name="userId"/></entity-find-one>
+                <if condition="(partyUserAccount?.partyId ?? null) !== partyId">
+                    <return error="true" message="That account is not the party's"/></if>
+            </if>
             <!-- the caller's own account and party, or an account administrator: a screen or REST call that names another
                 account changes nothing of it -->
-            <if condition="!ec.artifactExecution.authzDisabled() &amp;&amp; !ec.user.hasPermission('ADMIN_IDENTITY_MANAGE')">
-                <if condition="!ec.user.userId || userId != ec.user.userId || (partyId &amp;&amp; partyId != ec.user.userAccount?.partyId)">
+            <if condition="!ec.artifactExecution.authzDisabled() &amp;&amp; !ec.resource.script('component://mr-mantle/service/mantle/Access.js').holds('ADMIN_IDENTITY_MANAGE')">
+                <if condition="!ec.user.userId || userId !== ec.user.userId || (partyId &amp;&amp; partyId !== (ec.user.userAccount?.partyId ?? null))">
                     <return error="true" message="That account is not yours"/></if>
             </if>
-            <!-- another's account, a person's call: not of an organization the caller does not administer (Identity.js requireAccountChange) -->
-            <script>if (userId &amp;&amp; ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall())
-                ec.resource.script('component://mr-mantle/service/mantle/party/Identity.js').requireAccountChange(userId)</script>
+            <!-- another's account, a person's call: not of an organization the caller does not administer (Identity.js
+                requireAccountChange); a party with no account by the party's own edit rule, a correction (PartyNotes.js) -->
+            <script><![CDATA[
+                if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall()) {
+                    if (userId) ec.resource.script('component://mr-mantle/service/mantle/party/Identity.js').requireAccountChange(userId)
+                    else ec.resource.script('component://mr-mantle/service/mantle/party/PartyNotes.js').requirePartyEdit(partyId, true)
+                }
+            ]]></script>
             <script>ec.context.putAll(ec.resource.script('component://mr-mantle/service/mantle/party/PartyDetails.js').execute('keepPrivate', context))</script>
             <set field="accountNameFields" from="['salutation', 'firstName', 'middleName', 'lastName', 'personalTitle', 'suffix', 'nickname']"/>
             <set field="accountPersonBefore" from="partyId ? ec.entity.find('mantle.party.Person').condition('partyId', partyId).one() : null"/>
@@ -1089,7 +1152,8 @@ along with this software (see the LICENSE.md file). If not, see
         <description>Update only the UserAccount and EmailPrimary. The account is partyId's own (a userId given must be
             that party's account), and it is the caller's own or the caller holds ADMIN_IDENTITY_MANAGE, as update#Account
             asks; that of a person who works for an organization the caller does not administer needs
-            ADMIN_IDENTITY_GLOBAL (Identity.js requireAccountChange). Work with authorization disabled answers for itself
+            ADMIN_IDENTITY_GLOBAL (Identity.js requireAccountChange), and the address of a party with no account the right to
+            correct the party (PartyNotes.js requirePartyEdit). Work with authorization disabled answers for itself
             (SEC-ADM-89). On their own account a user changes their name, locale, time zone, currency, username and email
             address; the rest is an account administrator's (update#UserAccount, AccountFields.js).</description>
         <in-parameters>
@@ -1105,6 +1169,7 @@ along with this software (see the LICENSE.md file). If not, see
 
             <parameter name="emailAddress"><text-email/></parameter>
             <parameter name="username"/>
+            <parameter name="changeReason"><description>Why, for the audit log of the account's fields changed</description></parameter>
         </in-parameters>
         <actions>
             <if condition="!userId">
@@ -1118,17 +1183,22 @@ along with this software (see the LICENSE.md file). If not, see
             <if condition="userId">
                 <entity-find-one entity-name="moqui.security.UserAccount" value-field="partyUserAccount" auto-field-map="false">
                     <field-map field-name="userId"/></entity-find-one>
-                <if condition="partyUserAccount == null || partyUserAccount.partyId != partyId">
+                <if condition="partyUserAccount == null || partyUserAccount.partyId !== partyId">
                     <return error="true" message="That account is not the party's"/></if>
             </if>
             <!-- the caller's own account and party, or an account administrator, as update#Account -->
-            <if condition="!ec.artifactExecution.authzDisabled() &amp;&amp; !ec.user.hasPermission('ADMIN_IDENTITY_MANAGE')">
-                <if condition="!ec.user.userId || partyId != ec.user.userAccount?.partyId || (userId &amp;&amp; userId != ec.user.userId)">
+            <if condition="!ec.artifactExecution.authzDisabled() &amp;&amp; !ec.resource.script('component://mr-mantle/service/mantle/Access.js').holds('ADMIN_IDENTITY_MANAGE')">
+                <if condition="!ec.user.userId || partyId !== (ec.user.userAccount?.partyId ?? null) || (userId &amp;&amp; userId !== ec.user.userId)">
                     <return error="true" message="That account is not yours"/></if>
             </if>
-            <!-- another's account, a person's call: not of an organization the caller does not administer (Identity.js requireAccountChange) -->
-            <script>if (userId &amp;&amp; ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall())
-                ec.resource.script('component://mr-mantle/service/mantle/party/Identity.js').requireAccountChange(userId)</script>
+            <!-- another's account, a person's call: not of an organization the caller does not administer (Identity.js
+                requireAccountChange); a party with no account by the party's own edit rule, as update#Account -->
+            <script><![CDATA[
+                if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall()) {
+                    if (userId) ec.resource.script('component://mr-mantle/service/mantle/party/Identity.js').requireAccountChange(userId)
+                    else ec.resource.script('component://mr-mantle/service/mantle/party/PartyNotes.js').requirePartyEdit(partyId, true)
+                }
+            ]]></script>
 
             <if condition="userId"><service-call name="org.moqui.impl.UserServices.update#UserAccount" in-map="context"/></if>
 
@@ -1358,9 +1428,9 @@ along with this software (see the LICENSE.md file). If not, see
             <script>ec.context.putAll(ec.resource.script('component://mr-mantle/service/mantle/party/PartyDetails.js').execute('keepDecided', context))</script>
             <entity-set value-field="party" include="nonpk" set-if-empty="true"/>
             <entity-update value-field="party"/>
-            <if condition="party.partyTypeEnumId == 'PtyPerson'">
+            <if condition="party.partyTypeEnumId === 'PtyPerson'">
                 <service-call name="update#mantle.party.Person" in-map="context"/></if>
-            <if condition="party.partyTypeEnumId == 'PtyOrganization'">
+            <if condition="party.partyTypeEnumId === 'PtyOrganization'">
                 <service-call name="update#mantle.party.Organization" in-map="context"/></if>
         </actions>
     </service>
@@ -1389,7 +1459,7 @@ along with this software (see the LICENSE.md file). If not, see
         <actions>
             <script>ec.resource.script('component://mr-mantle/service/mantle/party/PartyDetails.js').execute('requireConvert', context)</script>
             <entity-find-one entity-name="mantle.party.Party" value-field="party" for-update="true"/>
-            <if condition="party.partyTypeEnumId == 'PtyOrganization'">
+            <if condition="party.partyTypeEnumId === 'PtyOrganization'">
                 <return message="Party ${party.pseudoId} is already an organization"/></if>
             <entity-find-one entity-name="mantle.party.Person" value-field="person"/>
             <if condition="person != null">
@@ -1412,7 +1482,7 @@ along with this software (see the LICENSE.md file). If not, see
         <actions>
             <script>ec.resource.script('component://mr-mantle/service/mantle/party/PartyDetails.js').execute('requireConvert', context)</script>
             <entity-find-one entity-name="mantle.party.Party" value-field="party" for-update="true"/>
-            <if condition="party.partyTypeEnumId == 'PtyPerson'">
+            <if condition="party.partyTypeEnumId === 'PtyPerson'">
                 <return message="Party ${party.pseudoId} is already a person"/></if>
             <entity-find-one entity-name="mantle.party.Organization" value-field="organization"/>
             <if condition="organization != null">
@@ -1465,8 +1535,8 @@ along with this software (see the LICENSE.md file). If not, see
     <service verb="create" noun="PartyRelationship" allow-remote="false">
         <description>A relationship of two parties made by a person (Relationships.js): one that makes the from party an agent,
             employee, member or representative of an internal organization through IdentityServices
-            store#OrganizationMembership, an organization's parent through store#OrganizationParent, a reporting line, a
-            team's membership or an account's manager by a holder of its own service's permission, and any other between two
+            store#OrganizationMembership, an organization's parent through store#OrganizationParent, a reporting line (never
+            the user's own, SELF_APPROVAL), a team's membership or an account's manager by a holder of its own service's permission, and any other between two
             parties the user reads. A service with a check of its own writes the row itself.</description>
         <in-parameters><auto-parameters entity-name="mantle.party.PartyRelationship" include="nonpk"/></in-parameters>
         <out-parameters><parameter name="partyRelationshipId"/></out-parameters>
@@ -1621,7 +1691,7 @@ along with this software (see the LICENSE.md file). If not, see
             <script>if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall())
                 ec.resource.script('component://mr-mantle/service/mantle/party/PartyNotes.js').requirePartyEdit(partyId)</script>
             <entity-find-one entity-name="mantle.party.PartyIdentification" value-field="stored" for-update="true"/>
-            <if condition="stored == null || stored.partyId != partyId">
+            <if condition="stored == null || stored.partyId !== partyId">
                 <return error="true" message="RECORD_UNAVAILABLE: No such identification of this party"/></if>
             <service-call name="update#mantle.party.PartyIdentification" in-map="Object.assign({partyIdentificationId:partyIdentificationId},
                 Object.fromEntries(['idValue', 'issuedBy', 'issuedByPartyId', 'expireDate'].filter((field) => field in context)
@@ -1640,7 +1710,7 @@ along with this software (see the LICENSE.md file). If not, see
             <script>if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall())
                 ec.resource.script('component://mr-mantle/service/mantle/party/PartyNotes.js').requirePartyEdit(partyId)</script>
             <entity-find-one entity-name="mantle.party.PartyIdentification" value-field="stored" for-update="true"/>
-            <if condition="stored == null || stored.partyId != partyId">
+            <if condition="stored == null || stored.partyId !== partyId">
                 <return error="true" message="RECORD_UNAVAILABLE: No such identification of this party"/></if>
             <service-call name="delete#mantle.party.PartyIdentification" in-map="{partyIdentificationId:partyIdentificationId}"/>
         </actions>
@@ -1695,6 +1765,10 @@ along with this software (see the LICENSE.md file). If not, see
         </actions>
     </service>
     <service verb="scan" noun="PartyBadge">
+        <description>Records a badge's scan and, for PbspClockIn and PbspClockOut, clocks its person in or out (a running entry ends
+            first). A person's call that clocks another's badge is by one who may record that person's time
+            (mantle.work.TimeServices check#TimeEntryPerson, else PERMISSION_DENIED), and the work named is one the badge's person is on
+            or sees (WorkAccess.js seenByPerson), else RECORD_UNAVAILABLE.</description>
         <in-parameters>
             <auto-parameters entity-name="mantle.party.PartyBadgeScan" include="nonpk">
                 <exclude field-name="partyBadgeId"/><exclude field-name="scanDate"/>
@@ -1730,6 +1804,18 @@ along with this software (see the LICENSE.md file). If not, see
             <set field="partyId" from="partyBadge.partyId"/>
             <set field="organizationPartyId" from="partyBadge.organizationPartyId"/>
 
+            <!-- a clock for another person: by one who may record their time, on work of the badge's person (below a person's call
+                create#TimeEntryClockIn and store#TimeEntry leave both to this service) -->
+            <if condition="['PbspClockIn', 'PbspClockOut'].includes(scanPurposeEnumId)
+                    &amp;&amp; ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall()">
+                <set field="clockWorkEffortId" from="scanPurposeEnumId === 'PbspClockIn' ? workEffortId || null : null"/>
+                <service-call name="mantle.work.TimeServices.check#TimeEntryPerson"
+                        in-map="{partyId:partyId, date:scanDate, workEffortId:clockWorkEffortId}"/>
+                <if condition="ec.message.hasError()"><return/></if>
+                <if condition="clockWorkEffortId &amp;&amp; !ec.resource.script('component://mr-mantle/service/mantle/work/WorkAccess.js').seenByPerson(partyId, clockWorkEffortId)">
+                    <return error="true" message="RECORD_UNAVAILABLE: Work item ${clockWorkEffortId} is not available to ${partyId}"/></if>
+            </if>
+
             <!-- check valid dates -->
             <if condition="partyBadge.fromDate &amp;&amp; Number(partyBadge.fromDate) &gt; Number(ec.user.nowTimestamp)">
                 <set field="scanResultEnumId" value="PbsrNotYetValid"/>
@@ -1757,7 +1843,7 @@ along with this software (see the LICENSE.md file). If not, see
                 </entity-find>
                 <set field="openTimeEntry" from="openTimeEntryList?.length &gt; 0 ? openTimeEntryList[0] : null"/>
             </if>
-            <if condition="scanPurposeEnumId == 'PbspClockIn'"><then>
+            <if condition="scanPurposeEnumId === 'PbspClockIn'"><then>
                 <!-- If scanPurposeEnumId=PbspClockIn call mantle.work.TimeServices.create#TimeEntryClockIn
                     If there is an open TimeEntry call mantle.work.TimeServices.store#TimeEntry first -->
                 <if condition="openTimeEntry">
@@ -1770,7 +1856,7 @@ along with this software (see the LICENSE.md file). If not, see
                 <service-call name="mantle.work.TimeServices.create#TimeEntryClockIn" in-map="context" out-map="context"/>
                 <service-call name="update#mantle.party.PartyBadgeScan"
                         in-map="{partyBadgeScanId:partyBadgeScanId, timeEntryId:timeEntryId}"/>
-            </then><else-if condition="scanPurposeEnumId == 'PbspClockOut'">
+            </then><else-if condition="scanPurposeEnumId === 'PbspClockOut'">
                 <!-- If scanPurposeEnumId=PbspClockOut call mantle.work.TimeServices.store#TimeEntry -->
                 <if condition="openTimeEntry"><then>
                     <service-call name="mantle.work.TimeServices.store#TimeEntry"
@@ -1953,6 +2039,7 @@ along with this software (see the LICENSE.md file). If not, see
 
             <set field="docRr" from="ec.resource.getLocationReference(contentLocation)"/>
             <script>
+                ec.resource.script('component://mr-mantle/service/mantle/record/FileKinds.js').check(filename, contentFile)
                 const fileStream = contentFile.getInputStream()
                 try { docRr.putStream(fileStream) } finally { fileStream.close() }
             </script>
@@ -1997,7 +2084,8 @@ along with this software (see the LICENSE.md file). If not, see
     </service>
     <service verb="store" noun="PartySetting">
         <description>A setting of a party. A person's call needs the right to change the party (PartyNotes.js requireSettingEdit:
-            an internal organization's settings are its settings manager's, ADMIN_SETTINGS_MANAGE), a system administrator for a
+            an internal organization's settings are its settings manager's, ADMIN_SETTINGS_MANAGE, a household's those of who has
+            HOUSEHOLD_SETTINGS_MANAGE there), a system administrator for a
             template's location (OrgTemplate*), and leaves People's and Payroll's to their own settings (OWNER_SETTING). Mantle's
             callers, a call with no user and an app's service that checks its own permission and disables authorization
             pass.</description>
@@ -2040,10 +2128,21 @@ along with this software (see the LICENSE.md file). If not, see
             <if condition="partySettingType.enumTypeId"><then>
                 <entity-find-one entity-name="moqui.basic.Enumeration" value-field="valEnum">
                     <field-map field-name="enumId" from="settingValue"/></entity-find-one>
-                <if condition="valEnum == null || valEnum.enumTypeId != partySettingType.enumTypeId">
+                <if condition="valEnum == null || valEnum.enumTypeId !== partySettingType.enumTypeId">
                     <return error="true" message="Selected value ${valEnum?.description||settingValue} is not valid"/></if>
             </then><else-if condition="partySettingType.validRegexp">
-                <if condition="!new RegExp('^(?:' + partySettingType.validRegexp + ')$').test(settingValue)">
+                <!-- matched in linear time: an administrator's pattern never keeps a request busy going back over its value -->
+                <script><![CDATA[
+                    let settingValid = null
+                    try {
+                        settingValid = StringUtilities.regexTest('^(?:' + partySettingType.validRegexp + ')$', String(settingValue))
+                    } catch (err) {
+                        ec.logger.error('The pattern of party setting type ' + partySettingTypeId + ' cannot be used: ' + err.message)
+                    }
+                ]]></script>
+                <if condition="settingValid == null">
+                    <return error="true" message="The pattern (validRegexp) of setting type ${partySettingTypeId} cannot be used: it is over 1,000 characters, looks around or back, or is not a pattern"/></if>
+                <if condition="!settingValid">
                     <return error="true" message="Value ${settingValue} is not valid"/></if>
             </else-if></if>
             <!-- a template's location is run as server script where the document is printed: a component's file, whoever sets it -->
@@ -2056,7 +2155,7 @@ along with this software (see the LICENSE.md file). If not, see
             <!-- a party's default shipping gateway makes it one the party's shipments offer and counts the party among the
                 gateway's users: only a gateway whose every use the user's organizations hold, or any for a system administrator
                 (Shipping.js gatewayManaged; SEC-BAP-101), whoever writes it -->
-            <if condition="partySettingTypeId == 'DefaultShipmentGatewayConfigId'
+            <if condition="partySettingTypeId === 'DefaultShipmentGatewayConfigId'
                     &amp;&amp; !ec.resource.script('component://mr-mantle/service/mantle/shipment/Shipping.js').gatewayManaged(settingValue)">
                 <return error="true" message="GATEWAY_INVALID: Shipping gateway ${settingValue} is not one your organizations configure"/></if>
         </actions>
@@ -2070,6 +2169,10 @@ along with this software (see the LICENSE.md file). If not, see
         <description>
             Like the 'org.moqui.impl.EntityServices.send#DataDocumentNotifications' but also looks for partyId/fromPartyId/toPartyId
             fields in the DataDocument and looks up their UserAccount.userId values if there are any to notify those users.
+            Not the user who made the change, whom a feed's delivery runs as, nor whom a project's task (MantleTask) or a case
+            (MantleRequest) was assigned to a moment ago: Mantle tells them of that (WorkItemAssigned, or the topic of People's or
+            Maintenance's work; SupportCaseAssigned). Of a household's task nobody: it is on the day of whom it is given to, and
+            who chose to follow it has WorkItemChanged.
         </description>
         <implements service="org.moqui.EntityServices.receive#DataFeed"/>
         <actions>
@@ -2085,8 +2188,31 @@ along with this software (see the LICENSE.md file). If not, see
                         }
                     }
                 }
+                // the parties whom a notice of its own tells: whom a project's task or a case was assigned to a moment ago. An assignee
+                // of before is told: not every change has a notice of its own (a comment, a checklist's or a maintenance task), nor
+                // does WorkItemChanged reach who opens the task in My Account alone
+                function toldPartyIds(document) {
+                    const justNow = new Date(Number(ec.user.nowTimestamp) - 60000)
+                    if (document._type === 'MantleRequest') {
+                        const requestId = document._id
+                        if (!ec.entity.find('mantle.request.support.CaseProfile').condition({requestId}).disableAuthz().count()) return []
+                        return Array.from(ec.entity.find('mantle.request.RequestParty').condition({requestId, roleTypeId: 'Assignee'})
+                                .condition('fromDate', 'greater-equals', justNow)
+                                .disableAuthz().list(), row => row.partyId)
+                    }
+                    if (document._type !== 'MantleTask') return []
+                    const task = ec.entity.find('mantle.work.effort.WorkEffort').condition('workEffortId', document._id)
+                            .disableAuthz().one()
+                    if (!task?.rootWorkEffortId) return []
+                    return Array.from(ec.entity.find('mantle.work.effort.WorkEffortParty')
+                            .condition({workEffortId: task.workEffortId, roleTypeId: 'Assignee'})
+                            .condition('fromDate', 'greater-equals', justNow).conditionDate('fromDate', 'thruDate', null)
+                            .disableAuthz().list(), row => row.partyId)
+                }
             ]]></script>
+            <set field="households" from="ec.resource.script('component://mr-mantle/service/mantle/party/Households.js')"/>
             <iterate list="documentList" entry="document">
+                <if condition="document._type === 'MantleTask' &amp;&amp; households.isHousehold(document.organizationPartyId)"><continue/></if>
                 <set field="userIdSet" from="[]"/>
                 <script>findAllFieldsNestedMap("userId", document, userIdSet)</script>
                 <script>findAllFieldsNestedMap("fromUserId", document, userIdSet)</script>
@@ -2096,6 +2222,8 @@ along with this software (see the LICENSE.md file). If not, see
                 <script>findAllFieldsNestedMap("partyId", document, partyIdSet)</script>
                 <script>findAllFieldsNestedMap("fromPartyId", document, partyIdSet)</script>
                 <script>findAllFieldsNestedMap("toPartyId", document, partyIdSet)</script>
+                <script>const toldIds = toldPartyIds(document)
+                    partyIdSet = partyIdSet.filter(partyId => !toldIds.includes(partyId))</script>
                 <iterate list="partyIdSet" entry="partyId">
                     <if condition="!partyId"><continue/></if>
                     <entity-find entity-name="moqui.security.UserAccount" list="userAccountList">
@@ -2103,6 +2231,10 @@ along with this software (see the LICENSE.md file). If not, see
                     <iterate list="userAccountList" entry="userAccount">
                         <script>if (!userIdSet.includes(userAccount.userId)) userIdSet.push(userAccount.userId)</script></iterate>
                 </iterate>
+                <script>userIdSet = userIdSet.filter(userId => userId !== ec.user.userId)</script>
+                <!-- nor who is on the event or the task by a part that does not reach them (WorkGiven.js) -->
+                <if condition="['MantleEvent', 'MantleTask'].includes(document._type)"><script>userIdSet = ec.resource
+                    .script('component://mr-mantle/service/mantle/work/WorkGiven.js').toldOf(document._id, userIdSet)</script></if>
 
                 <!-- don't do this, send notifications even if no user IDs so that subscribers to all notifications on the topic still get them:
                 <if condition="userIdSet.length == 0">

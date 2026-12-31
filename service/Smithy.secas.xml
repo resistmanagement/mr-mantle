@@ -7,13 +7,13 @@
 <secas xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="http://moqui.org/xsd/mr-service-eca.xsd">
     <!-- hemp: mr-mantle:process/FileIssue -->
     <seca id="SmithyIssueOfNewTask" service="create#mantle.work.effort.WorkEffort" when="post-service">
-        <condition><expression>visibilityEnumId == 'WevGeneral' &amp;&amp; workEffortTypeEnumId == 'WetTask' &amp;&amp; workEffortId</expression></condition>
+        <condition><expression>visibilityEnumId === 'WevGeneral' &amp;&amp; workEffortTypeEnumId === 'WetTask' &amp;&amp; workEffortId</expression></condition>
         <actions><service-call name="mantle.smithy.SmithyIssueServices.ensure#Issue" in-map="{workEffortId:workEffortId}"
                 ignore-error="true" disable-authz="true"/></actions>
     </seca>
     <!-- hemp: mr-mantle:process/FileIssue -->
     <seca id="SmithyIssueOfPublicTask" service="update#mantle.work.effort.WorkEffort" when="post-service">
-        <condition><expression>visibilityEnumId == 'WevGeneral' &amp;&amp; workEffortId</expression></condition>
+        <condition><expression>visibilityEnumId === 'WevGeneral' &amp;&amp; workEffortId</expression></condition>
         <actions><service-call name="mantle.smithy.SmithyIssueServices.ensure#Issue" in-map="{workEffortId:workEffortId}"
                 ignore-error="true" disable-authz="true"/></actions>
     </seca>
@@ -31,6 +31,11 @@
     <!-- hemp: mr-mantle:process/AcceptChange -->
     <seca id="SmithyMergeRequestEvent" service="org.moqui.git.GitReviewServices.queue#MergeRequestEvent" when="post-service">
         <actions><service-call name="mantle.smithy.SmithyReviewServices.handle#MergeRequestEvent" in-map="{mergeRequestId:mergeRequestId, action:action}"
+                ignore-error="true" disable-authz="true"/></actions>
+    </seca>
+    <seca id="SmithySurfaceMergeRequest" service="org.moqui.git.GitReviewServices.queue#MergeRequestEvent" when="post-service">
+        <condition><expression>['opened', 'synchronize', 'updated', 'reopened', 'ready', 'reviewed'].includes(action) &amp;&amp; mergeRequestId</expression></condition>
+        <actions><service-call name="mantle.smithy.SmithySurfaceServices.check#MergeRequest" in-map="{mergeRequestId:mergeRequestId}"
                 ignore-error="true" disable-authz="true"/></actions>
     </seca>
     <seca id="SmithyMergeRequestMerged" service="org.moqui.git.GitReviewServices.merge#MergeRequest" when="post-service">

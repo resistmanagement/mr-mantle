@@ -39,6 +39,16 @@ function run(username, service, parameters = {}) {
 const code = out => (out.error ? /[A-Z][A-Z0-9_]{3,}(?=:)/.exec(out.error)?.[0] || out.error : "")
 const rows = (entity, conditions) => Array.from(ec.entity.find(entity).condition(conditions).disableAuthz().list())
 const one = (entity, conditions) => ec.entity.find(entity).condition(conditions).disableAuthz().one()
+// the revision of an adjustment as its approval is asked, which a decision of it names
+const revisionOf = recordId =>
+    Array.from(
+        ec.entity
+            .find("mantle.approval.Approval")
+            .condition({approvalKindEnumId: "PakPayAdjustment", recordId})
+            .orderBy("-requestedDate")
+            .disableAuthz()
+            .list()
+    )[0].recordRevision
 const live = partyRelationshipId =>
     rows(INPUT, {partyRelationshipId}).filter(row => ["PinProposed", "PinApproved", "PinFinalized"].includes(row.statusId))
 // the live inputs of an employment as "type day quantity", sorted
@@ -414,7 +424,7 @@ feature("the group's time basis decides which stream pays a day, and a day's ent
             quantity: "8",
             reason: "Badge reader down; confirmed by the shift lead"
         })
-        const approved = run(state.approver, S + "decide#Adjustment", {payrollInputId: resolved.payrollInputId})
+        const approved = run(state.approver, S + "decide#Adjustment", {payrollInputId: resolved.payrollInputId, recordRevision: revisionOf(resolved.payrollInputId)})
         const prepared = outcomes(prepare())
         return {
             blocked,
@@ -604,13 +614,13 @@ feature(
             )
             const noticeText = notices.map(row => String(row.titleText || "") + " " + String(row.messageJson || "")).join(" | ")
             const listed = run(state.approver, S + "find#Adjustments", {organizationPartyId: orgA, show: "decide"})
-            const self = code(run(state.maker, S + "decide#Adjustment", {payrollInputId: bonus.payrollInputId}))
-            const hr = code(run(state.hr, S + "decide#Adjustment", {payrollInputId: bonus.payrollInputId}))
+            const self = code(run(state.maker, S + "decide#Adjustment", {payrollInputId: bonus.payrollInputId, recordRevision: revisionOf(bonus.payrollInputId)}))
+            const hr = code(run(state.hr, S + "decide#Adjustment", {payrollInputId: bonus.payrollInputId, recordRevision: revisionOf(bonus.payrollInputId)}))
             // the approval changes the pay, so it asks for a recent sign-in; a refusal does not
             const {as, asked} = ec.resource.script("component://mr-mantle/test/RecentAuthCalls.js")
-            const unconfirmed = as(state.approver, 6, S + "decide#Adjustment", {payrollInputId: bonus.payrollInputId})
+            const unconfirmed = as(state.approver, 6, S + "decide#Adjustment", {payrollInputId: bonus.payrollInputId, recordRevision: revisionOf(bonus.payrollInputId)})
             const waiting = one(INPUT, {payrollInputId: bonus.payrollInputId}).statusId
-            const approved = as(state.approver, 1, S + "decide#Adjustment", {payrollInputId: bonus.payrollInputId})
+            const approved = as(state.approver, 1, S + "decide#Adjustment", {payrollInputId: bonus.payrollInputId, recordRevision: revisionOf(bonus.payrollInputId)})
             const once = run(state.maker, S + "store#Adjustment", {
                 partyRelationshipId: state.anaEmp,
                 payrollComponentId: state.bonus,
@@ -619,10 +629,10 @@ feature(
                 reason: "Spot award"
             })
             const noReason = code(
-                run(state.approver, S + "decide#Adjustment", {payrollInputId: once.payrollInputId, decision: "refuse"})
+                run(state.approver, S + "decide#Adjustment", {payrollInputId: once.payrollInputId, recordRevision: revisionOf(once.payrollInputId), decision: "refuse"})
             )
             const refused = as(state.approver, 6, S + "decide#Adjustment", {
-                payrollInputId: once.payrollInputId,
+                payrollInputId: once.payrollInputId, recordRevision: revisionOf(once.payrollInputId),
                 decision: "refuse",
                 reason: "Not in the budget"
             })
@@ -786,7 +796,7 @@ feature("a recovery of a paid advance passes neither what it has left when made 
             toInvoiceId: prefix + "_CLAIM",
             amountApplied: "250"
         })
-        const approve = code(run(state.approver, S + "decide#Adjustment", {payrollInputId: first.payrollInputId}))
+        const approve = code(run(state.approver, S + "decide#Adjustment", {payrollInputId: first.payrollInputId, recordRevision: revisionOf(first.payrollInputId)}))
         // Ana's employment opened in hours for pay: payroll reads its pay inputs, her manager its time inputs alone
         const opened = username =>
             unique(
@@ -816,5 +826,56 @@ feature("a recovery of a paid advance passes neither what it has left when made 
             payrollReads.includes("PitAdjustment") &&
             payrollReads.includes("PitReimbursement")
         managerReads == ["PitPaidLeave", "PitPieces", "PitUnpaidLeave", "PitWorked"]
+    }
+})
+
+feature("after a merge of two employed at one time, payroll pays each employment its own hours, and what was approved by a cutoff", {
+    when() {
+        const may = period(orgA, "2026-05-01", "2026-05-31", [state.sheets, state.attendanceGroup])
+        // Eve is paid by A for her weeks and Gus for his attendance; Fay, who is Eve too, worked for B on one of her days
+        const [eve, fay, gus, hal] = ["EVE", "FAY", "GUS", "HAL"].map(person)
+        const eveEmp = employ(eve, orgA),
+            gusEmp = employ(gus, orgA)
+        employ(fay, orgB)
+        assign(eveEmp, eve, state.sheets)
+        assign(gusEmp, gus, state.attendanceGroup)
+        entry(eve, sheet(eve, "2026-05-04", "TmshApproved"), "2026-05-04", 8)
+        entry(eve, sheet(eve, "2026-05-05", "TmshApproved"), "2026-05-05", 7)
+        entry(fay, sheet(fay, "2026-05-04", "TmshApproved"), "2026-05-04", 3)
+        const {attendanceDayId} = attendance(gusEmp, gus, "2026-05-05", 480, "AdsRecorded")
+        call("create#mantle.humanres.attendance.AttendancePunch", {
+            attendanceDayId,
+            partyId: gus,
+            partyRelationshipId: gusEmp,
+            organizationPartyId: orgA,
+            recordedDate: "2026-05-05T22:00:00Z"
+        })
+        const cutoffDate = Date.now()
+        const merged = [
+            [eve, fay],
+            [gus, hal]
+        ].map(([fromPartyId, toPartyId]) =>
+            code(run("john.doe", "mantle.party.DuplicateServices.merge#Parties", {fromPartyId, toPartyId}))
+        )
+        const late = entry(fay, sheet(fay, "2026-05-06", "TmshApproved"), "2026-05-06", 5, {vendorPartyId: orgA})
+        const [weeks, days] = [state.sheets, state.attendanceGroup].map(payrollGroupId =>
+            outcomes(run(state.payroll, S + "prepare#Inputs", {payrollGroupId, timePeriodId: may, cutoffDate}))
+        )
+        return {
+            merged,
+            weeks: weeks.FAY,
+            days: days.HAL,
+            eve: summary(eveEmp),
+            gus: summary(gusEmp),
+            isLateTaken: rows(INPUT + "Source", {recordEntityName: "mantle.work.time.TimeEntry", recordId: late}).length > 0
+        }
+    },
+    then({merged, weeks, days, eve, gus, isLateTaken}) {
+        merged == ["", ""]
+        weeks == "done" && days == "done"
+        eve == ["PitWorked 05-04 8", "PitWorked 05-05 7"]
+        gus == ["PitWorked 05-05 8"]
+        // approved after the cutoff: for the next preparation
+        !isLateTaken
     }
 })

@@ -275,6 +275,15 @@ feature("a line comment is a post with its anchor, read beside the comments Proj
         // the same form sent again is answered by the first post, not posted twice, and tells no one again
         const fromProjectsAgain = lib.service("SMQ_MAINT", "mantle.work.GitServices.create#ReviewComment", fromProjectsInput)
         const noticesAgain = commented()
+        // Projects' Code resolves a thread by Smithy's rule: a viewer who wrote neither it nor the merge request is refused
+        const settle = (username, done) => {
+            const out = lib.service(username, "mantle.work.GitServices.resolve#ReviewThread", {
+                communicationEventId: fromProjects.communicationEventId, resolved: done
+            })
+            const {statusId} = lib.row("mantle.party.communication.CommunicationEvent", {communicationEventId: fromProjects.communicationEventId})
+            return {refused: out.refused == true, statusId}
+        }
+        const settled = [settle("SMQ_REPORTER", true), settle("SMQ_MAINT", true), settle("SMQ_MAINT", false)]
         const threads = username => op(username, "getMergeRequestChanges", {mergeRequestNum: 1, withDiffs: true})
         const resolved = op("SMQ_DEV", "resolveReviewThread", {mergeRequestNum: 1, threadId: line.threadId, resolved: true})
         return {
@@ -286,6 +295,7 @@ feature("a line comment is a post with its anchor, read beside the comments Proj
             fromProjectsAgain,
             noticesOnce,
             noticesAgain,
+            settled,
             resolved,
             anchor: lib.row("mantle.party.communication.CommunicationEventGitAnchor", {communicationEventId: line.postId}),
             post: lib.row("mantle.forum.ForumPostState", {communicationEventId: line.postId}),
@@ -317,6 +327,7 @@ feature("a line comment is a post with its anchor, read beside the comments Proj
         fromProjectsAgain,
         noticesOnce,
         noticesAgain,
+        settled,
         resolved,
         anchor,
         post,
@@ -329,6 +340,7 @@ feature("a line comment is a post with its anchor, read beside the comments Proj
         fromProjectsAgain.communicationEventId == fromProjects.communicationEventId
         noticesOnce > 0
         noticesAgain == noticesOnce
+        settled.map(row => row.refused + ":" + row.statusId) == ["true:CeReceived", "false:CeResolved", "false:CeReceived"]
         // the REST names authors as Smithy's pages do: the profile's handle, never a party id (SEC-PFS-01)
         rest.length == 3
         rest.every(thread => thread.commentList.every(comment => !("fromPartyId" in comment)))
@@ -548,7 +560,7 @@ feature("group pages count only visible requests and bind the cursor to the acto
     }
 })
 
-feature("a draft and a missing required check do not merge; a text the gate refuses outright leaves the merge request closed and hidden", {
+feature("a draft, a missing required check and an unapproved protected file do not merge; a text the gate refuses outright leaves the merge request closed and hidden", {
     when() {
         const merge = number => op("SMQ_MAINT", "mergeMergeRequest", {mergeRequestNum: number, expectedRevision: revision(number)})
         const drafted = open("SMQ_DEV", "third", {draft: true})
@@ -558,6 +570,29 @@ feature("a draft and a missing required check do not merge; a text the gate refu
             requiredStatusContexts: "ci/build"
         })
         const unchecked = merge(drafted.mergeRequestNum)
+        // its file protected: the group an operator set approves it, and is not told; with none a Maintainer does, not a Developer
+        const rule = fields => lib.set("moqui.resource.GitBranchRule", {branchRuleId: lib.row("moqui.resource.GitBranchRule", {repositoryId: ids.repositoryId}).branchRuleId}, fields)
+        const approve = username =>
+            op(username, "submitReview", {
+                mergeRequestNum: drafted.mergeRequestNum,
+                decision: "approve",
+                operationId: "smq-lock-" + username,
+                expectedHeadCommitId: request(username, drafted.mergeRequestNum).mergeRequest.headCommitId
+            }).reviewerState
+        const waits = () => ({missing: request(null, drafted.mergeRequestNum).missingList, refused: merge(drafted.mergeRequestNum).message})
+        lib.role(SITE, {repositoryId: ids.repositoryId}, "SMQ_NEW", "SmrDeveloper")
+        rule({requiredStatusContexts: null, protectedPaths: "third*", pathApproverGroupId: "ADMIN"})
+        const locked = {approved: [approve("SMQ_NEW")]}
+        locked.group = waits()
+        rule({pathApproverGroupId: null})
+        locked.none = waits()
+        locked.approved.push(approve("SMQ_MAINT"))
+        locked.left = request(null, drafted.mergeRequestNum).missingList
+        // a push group an operator set merges where no approval is asked, and is not told either
+        rule({pushUserGroupId: "ADMIN"})
+        locked.push = waits()
+        rule({pushUserGroupId: null})
+        locked.merged = merge(drafted.mergeRequestNum).state
         // an account that is silenced on the site opens one through the git host (as Projects would): its text is refused
         lib.account(SITE, "SMQ_SILENCED", {handle: "smqsilenced"})
         lib.role(SITE, {repositoryId: ids.repositoryId}, "SMQ_SILENCED", "SmrDeveloper")
@@ -572,15 +607,26 @@ feature("a draft and a missing required check do not merge; a text the gate refu
         return {
             asDraft,
             unchecked,
+            locked,
             made,
             row,
             smithy: lib.row("mantle.smithy.SmithyMergeRequest", {mergeRequestId: row.mergeRequestId}),
             owner: request("SMQ_OWNER", row.mergeRequestNum)
         }
     },
-    then({asDraft, unchecked, row, smithy, owner}) {
+    then({asDraft, unchecked, locked, row, smithy, owner}) {
         asDraft.kind == "Conflict"
         unchecked.reason == "checksRequired"
+        locked.approved == ["approved", "approved"]
+        locked.group.missing.includes("It changes protected files (third.txt): its newest commit needs the approval of somebody the site's operators chose")
+        locked.group.refused.includes("somebody the site's operators chose")
+        /ADMIN|dministrator/.test(JSON.stringify(locked)) == false
+        locked.none.missing.includes("It changes protected files (third.txt): its newest commit needs the approval of a Maintainer who is not its author")
+        locked.none.refused.includes("a Maintainer who is not its author")
+        locked.left == []
+        locked.push.missing.includes("Only members of the target's push group merge into it, as its rules ask for no approval")
+        locked.push.refused.includes("only members of the group the branch rule names may merge into main")
+        locked.merged == "merged"
         row.statusId == "GmrClosed"
         row.hiddenDate != null
         smithy == null

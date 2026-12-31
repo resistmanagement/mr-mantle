@@ -34,9 +34,11 @@ function system(action) {
     }
 }
 // an operation as an account (null: a visitor): {result} or {error}
-function op(username, service, input) {
+// signedIn: how many minutes ago the user signed in, for what asks a recent sign-in; an internal login is none
+function op(username, service, input, signedIn = null) {
     if (username) login(username)
     else logout()
+    if (signedIn != null) signedInAgo(signedIn)
     ec.message.pushErrors()
     try {
         const out =
@@ -260,6 +262,17 @@ feature("a guest's link and a verified account read their own orders; another or
         const takenMechs = list(PCM, {partyId: ids.buyer}).filter(row => !row.thruDate && typed.includes(row.contactMechId))
         const guestMechs = list(PCM, {partyId: state.mine.partyId}).filter(row => typed.includes(row.contactMechId))
         const own = op(ids.buyer, A + "get#Order", {orderId: state.mine.orderId})
+        // a cancellation asked for that staff put on hold is open still
+        const change = system(() => {
+            const {requestId} = make("mantle.request.Request", {requestTypeEnumId: "RqtOrderChange", statusId: "ReqOnHold", ownerPartyId: ids.org})
+            make("mantle.order.OrderChangeRequest", {requestId, orderId: state.mine.orderId, orderChangeKindEnumId: "OckCancel"})
+            return requestId
+        })
+        const held = op(ids.buyer, A + "get#Order", {orderId: state.mine.orderId})
+        system(() => {
+            for (const entity of ["mantle.order.OrderChangeRequest", "mantle.request.Request"])
+                ec.entity.find(entity).condition("requestId", change).deleteAll()
+        })
         const others = op(ids.buyer, A + "get#Order", {orderId: state.other.orderId})
         const invoices = op(ids.buyer, "mantle.account.PortalServices.find#Invoices", {})
         const optInAfter = one("mantle.order.StoreCheckout", {orderId: state.mine.orderId})
@@ -280,6 +293,7 @@ feature("a guest's link and a verified account read their own orders; another or
             unverifiedOrder,
             overview,
             own,
+            held,
             others,
             invoices,
             optInBefore,
@@ -310,6 +324,8 @@ feature("a guest's link and a verified account read their own orders; another or
         r.overview.result.account.orderCount == 1
         r.overview.result.account.recentOrders[0].orderId == state.mine.orderId
         r.own.result.order.documents.length == 1
+        r.own.result.order.actions.cancellationRequested == false
+        r.held.result.order.actions.cancellationRequested == true
         r.others.error.includes("NOT_AVAILABLE")
         // the order's invoice is the account's own in Billing (the self relationship)
         r.invoices.result.invoiceList.length == 1
@@ -478,9 +494,11 @@ feature("an account's address and card setup posts count against its requester (
         finish.includes("RATE_LIMITED")
     }
 })
-feature("a card is added through the gateway's hosted setup once; ending one names the recurring order it pays", {
+feature("v5.0.0-7.5.3: a card is added through the gateway's hosted setup once; ending one names the recurring order it pays", {
     when() {
-        const begun = op(ids.buyer, A + "begin#PaymentMethodSetup", {})
+        // a card is added and ended only after a sign-in in the last five minutes; the provider's return asks none
+        const staleAdd = op(ids.buyer, A + "begin#PaymentMethodSetup", {}, 6)
+        const begun = op(ids.buyer, A + "begin#PaymentMethodSetup", {}, 0)
         const finished = op(ids.buyer, A + "finish#PaymentMethodSetup", {setupReference: begun.result?.setupReference})
         const again = op(ids.buyer, A + "finish#PaymentMethodSetup", {setupReference: begun.result?.setupReference})
         const method = finished.result?.methods[0]
@@ -520,12 +538,20 @@ feature("a card is added through the gateway's hosted setup once; ending one nam
                 amount: "10.00"
             })
         })
-        const asked = op(ids.buyer, A + "end#PaymentMethod", {paymentMethodId: method?.paymentMethodId})
-        const otherEnd = op(ids.unverified, A + "end#PaymentMethod", {paymentMethodId: method?.paymentMethodId, confirm: "true"})
-        const ended = op(ids.buyer, A + "end#PaymentMethod", {paymentMethodId: method?.paymentMethodId, confirm: "true"})
-        return {begun, finished, again, method, oneOrder, asked, otherEnd, ended}
+        const staleEnd = op(ids.buyer, A + "end#PaymentMethod", {paymentMethodId: method?.paymentMethodId, confirm: "true"}, 6)
+        const asked = op(ids.buyer, A + "end#PaymentMethod", {paymentMethodId: method?.paymentMethodId}, 0)
+        const otherEnd = op(
+            ids.unverified,
+            A + "end#PaymentMethod",
+            {paymentMethodId: method?.paymentMethodId, confirm: "true"},
+            0
+        )
+        const ended = op(ids.buyer, A + "end#PaymentMethod", {paymentMethodId: method?.paymentMethodId, confirm: "true"}, 0)
+        return {staleAdd, staleEnd, begun, finished, again, method, oneOrder, asked, otherEnd, ended}
     },
     then(r) {
+        r.staleAdd.error.includes("reauthRequired")
+        r.staleEnd.error.includes("reauthRequired")
         r.begun.result.redirectUrl.startsWith("https://" + ids.host + "/shop/PaymentMethods/return?setup=")
         r.finished.result.added == 1
         r.again.result.added == 0
@@ -643,7 +669,8 @@ feature("a site's preferences page shows and ends only the lists of the organiza
             list("mantle.marketing.contact.ContactListParty", {contactListId, partyId: ids.buyer}).some(
                 row => !row.thruDate && row.statusId === "CLPT_ACCEPTED"
             )
-        return {lists, shown, ended, own: current(lists.own), elsewhere: current(lists.elsewhere)}
+        const sources = list("mantle.party.PartyConsent", {partyId: ids.buyer, contactListId: lists.own}).map(row => row.sourceEnumId)
+        return {lists, shown, ended, own: current(lists.own), elsewhere: current(lists.elsewhere), sources}
     },
     then(r) {
         r.shown.includes(r.lists.own) && r.shown.includes(r.lists.shared)
@@ -651,6 +678,8 @@ feature("a site's preferences page shows and ends only the lists of the organiza
         !r.ended.error
         r.own == false
         r.elsewhere == true
+        // their own act, not staff's
+        r.sources.join() === "PcsForm"
     }
 })
 

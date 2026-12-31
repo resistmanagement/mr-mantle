@@ -6,10 +6,11 @@ const {find, call, uncheckedCall, denied, access, personCall} = ec.resource.scri
 const EVENT = "mantle.party.communication.CommunicationEvent"
 const PARTY = "mantle.party.Party"
 const ORDER = "mantle.order.OrderHeader"
+const WORK = "mantle.work.effort.WorkEffort"
 const JOINS = {
     [ORDER]: {entityName: "mantle.order.OrderCommunicationEvent", keyField: "orderId"},
     "mantle.request.Request": {entityName: "mantle.request.RequestCommEvent", keyField: "requestId"},
-    "mantle.work.effort.WorkEffort": {entityName: "mantle.work.effort.WorkEffortCommEvent", keyField: "workEffortId"},
+    [WORK]: {entityName: "mantle.work.effort.WorkEffortCommEvent", keyField: "workEffortId"},
     "moqui.resource.wiki.WikiPage": {
         entityName: "mantle.party.communication.WikiPageCommunicationEvent",
         keyField: "wikiPageId"
@@ -25,12 +26,22 @@ function link(recordEntityName, recordId) {
     return {entity: EVENT + "Record", key: {recordEntityName, recordId}}
 }
 const visible = (entity, fields) => ec.entity.find(entity).condition(fields)
+// The notes the user reads on the record: not those of a case they do not read there (a note may be filed on both).
 function visibleList(recordEntityName, recordId, options = {}) {
-    return list(recordEntityName, recordId, options, visible)
+    return list(recordEntityName, recordId, options, visible, caseHidden)
 }
-function list(recordEntityName, recordId, options = {}, read = find) {
+const caseHidden = ids =>
+    ["PeopleCases.js", "CaseNotes.js"].flatMap(name =>
+        Array.from(ec.resource.script("component://mr-mantle/service/mantle/request/" + name).hiddenEventIds(ids))
+    )
+function list(recordEntityName, recordId, options = {}, read = find, hiddenOf = () => []) {
     const {entity, key} = link(recordEntityName, recordId)
-    const ids = Array.from(read(entity, key).selectField("communicationEventId").list(), row => row.communicationEventId)
+    let ids = Array.from(read(entity, key).selectField("communicationEventId").list(), row => row.communicationEventId)
+    // a party's list leaves out every note that is on another record (partyOnly)
+    if (ids.length && recordEntityName !== PARTY) {
+        const hidden = new Set(hiddenOf(ids))
+        ids = ids.filter(id => !hidden.has(id))
+    }
     if (!ids.length) return []
     const query = read(EVENT, {isRecordNote: "Y", communicationEventTypeId: "Comment"})
         .condition("communicationEventId", "in", ids)
@@ -111,8 +122,16 @@ function writerReader() {
         if (!partyId) return false
         if (!orgIds)
             orgIds = new Set(Array.from(call("mantle.party.PartyServices.get#PartyOrganizationInfo", {partyId}).userOrgIds || []))
-        return orgIds.has(event.noteWriterOrganizationPartyId)
+        return orgIds.has(event.noteWriterOrganizationPartyId) || guestReads(event)
     }
+}
+// A guest of the household whose note it is, on a task that they have there
+function guestReads({communicationEventId, noteWriterOrganizationPartyId}) {
+    const households = ec.resource.script("component://mr-mantle/service/mantle/party/Households.js")
+    const {[WORK]: join} = JOINS
+    if (households.mode()?.householdPartyId !== noteWriterOrganizationPartyId) return false
+    const tasks = households.guestTasks()
+    return tasks.length > 0 && find(join.entityName, {communicationEventId}).condition(join.keyField, "in", tasks).count() > 0
 }
 function editable(recordEntityName, recordId, communicationEventId) {
     const event = one(recordEntityName, recordId, communicationEventId, true)
@@ -287,13 +306,21 @@ function writerScope(communicationEventId, recordEntityName, recordId, more = []
     const rootOrg = root && !external(root) ? root.noteWriterOrganizationPartyId : null
     setWriter(communicationEventId, rootOrg || writerOrganization(recordEntityName, recordId, more))
 }
-function setWriter(communicationEventId, noteWriterOrganizationPartyId) {
+// A comment on a household's work is that household's (party/Households.js here), a guest's too, whose organizations are none
+function householdScope(communicationEventId, workEffortId) {
+    const work = find("mantle.work.effort.WorkEffort", {workEffortId}).selectField("organizationPartyId").one()
+    if (!ec.resource.script("component://mr-mantle/service/mantle/party/Households.js").isHousehold(work?.organizationPartyId)) return
+    const note = find(EVENT, {communicationEventId}).forNoKeyUpdate(true).one()
+    if (note?.communicationEventTypeId !== "Comment" || note.noteWriterOrganizationPartyId) return
+    setWriter(communicationEventId, work.organizationPartyId, uncheckedCall)
+}
+function setWriter(communicationEventId, noteWriterOrganizationPartyId, write = call) {
     if (!noteWriterOrganizationPartyId) return
     const vars = ec.context.sharedMap,
         previous = vars[SCOPE]
     vars[SCOPE] = communicationEventId
     try {
-        call("update#" + EVENT, {communicationEventId, noteWriterOrganizationPartyId})
+        write("update#" + EVENT, {communicationEventId, noteWriterOrganizationPartyId})
     } finally {
         vars[SCOPE] = previous
     }
@@ -386,6 +413,7 @@ function guard(row, original) {
     external,
     orderScope,
     writerScope,
+    householdScope,
     writerReadable,
     writerReader,
     guard

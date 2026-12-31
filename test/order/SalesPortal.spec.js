@@ -326,9 +326,25 @@ feature(
             })
             const unissued = page("SPT_BUYER", "get#CustomerQuote", {orderId: revisedOrderId})
             const listAfter = page("SPT_BUYER", "find#CustomerQuotes", {})
-            return {draft, other, list, open, outsider, otherQuote, own, reproposed, unissued, listAfter, revisedOrderId}
+            // get#PortalCounts beside the open list, with one more quote sent
+            const counted = () => ({
+                counts: page("SPT_BUYER", "get#PortalCounts", {}).counts,
+                open: page("SPT_BUYER", "find#CustomerQuotes", {state: "open", limit: 50}).quoteList.length
+            })
+            const before = counted()
+            issued()
+            const after = counted()
+            const noContact = page("SPT_OUTSIDER", "get#PortalCounts", {})
+            const visitor = page(null, "get#PortalCounts", {})
+            const counts = {before, after, noContact, visitor}
+            return {draft, other, list, open, outsider, otherQuote, own, reproposed, unissued, listAfter, revisedOrderId, counts}
         },
-        then({draft, other, list, open, outsider, otherQuote, own, reproposed, unissued, listAfter, revisedOrderId}) {
+        then({draft, other, list, open, outsider, otherQuote, own, reproposed, unissued, listAfter, revisedOrderId, counts}) {
+            // the number is that of the open list: no revised and unsent quote, no answered one, no other customer's
+            JSON.stringify(counts.before.counts) == JSON.stringify({quotes: counts.before.open})
+            counts.after.counts.quotes == counts.after.open && counts.after.open == counts.before.open + 1
+            counts.after.open < listAfter.count + 1
+            counts.noContact.counts === null && counts.visitor.kind == "AuthenticationRequired"
             list.count >= 1 && list.quoteList.some(row => row.orderId == shared.accepted && row.state == "accepted")
             !list.quoteList.some(row => row.orderId == draft || row.orderId == other.orderId)
             !list.quoteList.some(row => row.orderId == revisedOrderId)
@@ -562,6 +578,16 @@ feature(
             const byPo = page("SPT_BUYER", "find#CustomerOrders", {reference: "po-p17"})
             const own = page("SPT_BUYER", "get#CustomerOrder", {orderId: shared.direct})
             const accepted = page("SPT_BUYER", "get#CustomerOrder", {orderId: shared.accepted})
+            // a cancellation asked for that staff put on hold is open still
+            system(() => {
+                const {requestId} = make("mantle.request.Request", {
+                    requestTypeEnumId: "RqtOrderChange",
+                    statusId: "ReqOnHold",
+                    ownerPartyId: f.orgA
+                })
+                make("mantle.order.OrderChangeRequest", {requestId, orderId: shared.accepted, orderChangeKindEnumId: "OckCancel"})
+            })
+            const held = page("SPT_BUYER", "get#CustomerOrder", {orderId: shared.accepted}).actions
             const otherOrder = page("SPT_BUYER", "get#CustomerOrder", {orderId: shared.other})
             const outsider = page("SPT_OUTSIDER", "find#CustomerOrders", {})
             const outsiderOwn = page("SPT_OUTSIDER", "get#CustomerOrder", {orderId: shared.direct})
@@ -573,9 +599,9 @@ feature(
             )
             const after = page("SPT_BUYER", "get#CustomerQuote", {orderId: shared.accepted})
             const receipt = page(null, "get#QuoteResponse", {token: shared.acceptedToken})
-            return {draft, base, list, byPo, own, accepted, otherOrder, outsider, outsiderOwn, card, before, after, receipt}
+            return {draft, base, list, byPo, own, accepted, held, otherOrder, outsider, outsiderOwn, card, before, after, receipt}
         },
-        then({draft, base, list, byPo, own, accepted, otherOrder, outsider, outsiderOwn, card, before, after, receipt}) {
+        then({draft, base, list, byPo, own, accepted, held, otherOrder, outsider, outsiderOwn, card, before, after, receipt}) {
             list.orderList.some(row => row.orderId == shared.direct) && list.orderList.some(row => row.orderId == shared.accepted)
             !list.orderList.some(row => [draft, base, shared.other, shared.storeOrder].includes(row.orderId))
             list.orderList.find(row => row.orderId == shared.direct).deliveryText == "Shipped"
@@ -583,6 +609,7 @@ feature(
             byPo.orderList.length == 1 && byPo.orderList[0].orderId == shared.direct
             own.invoices[0].billingUrl == "https://spt.example.test/billing/InvoicePay?invoiceId=" + own.invoices[0].invoiceId
             accepted.acceptedQuote.purchaseOrder == "PO-SPT" && accepted.capabilities.quoteLink == true
+            accepted.actions.cancellationRequested == false && held.cancellationRequested == true
             otherOrder.kind == "NotFound"
             outsider.count == 0 && outsiderOwn.kind == "NotFound"
             card.lines.some(line => line.includes("open order")) &&

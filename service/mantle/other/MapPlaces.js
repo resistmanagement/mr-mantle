@@ -21,6 +21,8 @@
 // - A facility: in the caller's facility scope (FacilityScope.js) to read; FACILITY_EDIT there to write, as store#Facility.
 // - An asset: in the stock scope (StockScope.js: its owner's or its facility's owner's organization) to read;
 //   MAINTENANCE_RESOURCE_EDIT or FACILITY_EDIT there to write.
+// - An event: who sees it reads where it is (EventServices.check#EventAccess); who may change it chooses the point, with
+//   PARTY_LOCATION_EDIT.
 // - A transaction's address (an order's, a shipment's or an invoice's own contact mechanism, kept by the document when the
 //   party's address changes): read only by a reader of the document by Mantle's rules of its kind (Sales' order scope,
 //   Customer Service's, Commerce's store orders, a purchasing read, receivables or payables, fulfillment at its facility;
@@ -52,7 +54,7 @@ const PROVENANCE = "mantle.party.contact.GeoPointProvenance"
 const GEO_POINT = "moqui.basic.GeoPoint"
 const DATA_SOURCE = "MANTLE_MAP_CHOICE"
 // a home address, named with the other private contacts in party/PersonPrivacy.js
-const {privatePurposes} = ec.resource.script("component://mr-mantle/service/mantle/party/PersonPrivacy.js")
+const {privatePurposes, contactPrivacy} = ec.resource.script("component://mr-mantle/service/mantle/party/PersonPrivacy.js")
 const PRIVATE_PURPOSES = [privatePurposes.homeAddress]
 // a person's address another user reads: the public work identity's (as People's Employees.js workPurposes)
 const PERSON_BUSINESS_PURPOSES = ["PostalWork"]
@@ -78,7 +80,7 @@ const FEATURE_CAP = 2000
 const OWNERLESS_PAGES = 4
 const FACILITY_DEPTH = 12
 // route keys the application showing the map resolves (never a path)
-const ROUTES = {party: "partyDetail", facility: "facilityDetail", asset: "assetDetail"}
+const ROUTES = {party: "partyDetail", event: "eventDetail", facility: "facilityDetail", asset: "assetDetail"}
 // a point recorded before these adapters, with no provenance row: its precision is not known (one wording, every answer)
 const LEGACY_PRECISION = "precision unknown — recorded before provenance"
 // the address a transaction's map opens on when no purpose is asked for, before its other addresses
@@ -140,6 +142,7 @@ function caller() {
 }
 
 // ===== parties =====
+const households = ec.resource.script("component://mr-mantle/service/mantle/party/Households.js")
 const internalParty = partyId => !!partyId && !!one("mantle.party.PartyRole", {partyId, roleTypeId: "OrgInternal"})
 // An organization's top-level organization: up its current PrtOrgRollup parents (child to parent), at most ten levels, as
 // PartyReach.js reads it; memo is the call's.
@@ -206,8 +209,8 @@ function hrReader(who, partyId) {
 // or by one of them; the staff of an internal organization (or of a unit under an internal top-level one, a department)
 // and such an organization itself only under one of the caller's top-level organizations, and write only within theirs. An
 // internal organization's own places, and a unit's under one, are its configuration's (SEC-BOS-89, as BOSS's contact record):
-// written only with ADMIN_SETTINGS_MANAGE too, by a caller who works in it (or in the unit's top-level organization). A shared
-// party (owned by _NA_) is read, never written.
+// written only with ADMIN_SETTINGS_MANAGE too, by a caller who works in it (or in the unit's top-level organization); a household's
+// own, with HOUSEHOLD_SETTINGS_MANAGE there alone. A shared party (owned by _NA_) is read, never written.
 function partyAccess(who, party) {
     const none = {read: false, write: false}
     if (!party || !who.userId) return none
@@ -218,7 +221,8 @@ function partyAccess(who, party) {
     if (party.disabled === "Y" || who.external) return none
     const organizations = who.organizations()
     const editor = access.has("PARTY_LOCATION_EDIT")
-    if (organizations == null) return {read: true, write: editor, person}
+    // every organization is every business: a household's people and its own address are its members' to see
+    if (organizations == null) return [party.partyId, party.ownerPartyId].some(households.foreign) ? none : {read: true, write: editor, person}
     if (!organizations.length) return none
     const reach = (read, write) => ({read, write: read && write && editor, person})
     const tenantOf = orgId => {
@@ -226,8 +230,10 @@ function partyAccess(who, party) {
         return internalParty(orgId) || internalParty(root) ? root : null
     }
     // an internal organization or a unit under one: its settings manager's to write
-    const settings = () => access.has("ADMIN_SETTINGS_MANAGE")
-    if (organizations.includes(party.partyId))
+    const settings = () => access.managesSettings(party.partyId)
+    const isOurs = organizations.includes(party.partyId)
+    if (households.isHousehold(party.partyId)) return {read: isOurs, write: isOurs && settings(), person}
+    if (isOurs)
         return reach(true, !tenantOf(party.partyId) || settings())
     // staff of internal organizations (their units included)
     const staffOf = employersOf(party.partyId).filter(orgId => tenantOf(orgId))
@@ -241,10 +247,13 @@ function partyAccess(who, party) {
     if (tenant) return reach(who.organizationRoots().has(tenant), organizations.includes(tenant) && settings())
     const owner = party.ownerPartyId
     const ours = organizations.includes(owner)
+    const home = households.mode()
     // a party of theirs: PARTY_LOCATION_EDIT, or Sales' account editor for an account of their sales scope or its contact
     return {
         read: owner === "_NA_" || ours,
         write: ours && (editor || salesAccountEditor(who, party.partyId)),
+        // a contact of the household in use, whose addresses its people keep
+        isHomeContact: !!home && owner === home.householdPartyId,
         person
     }
 }
@@ -256,9 +265,14 @@ const NO_ACCESS = {read: false, write: false}
 function purposeAccess(who, found, partyId, purposeId, hr = true) {
     if (found.self || found.owner) return {read: true, write: !!found.write}
     if (!found.read) return NO_ACCESS
+    // in a household its contacts have the addresses that their page shows there
+    if (found.isHomeContact && found.person)
+        return contactPrivacy([partyId], who.userId).hides(partyId, purposeId) ? NO_ACCESS : {read: true, write: !!found.write}
     if (PRIVATE_PURPOSES.includes(purposeId))
         return found.person && hr && hrReader(who, partyId) ? {read: true, write: false} : NO_ACCESS
     if (found.person && !PERSON_BUSINESS_PURPOSES.includes(purposeId)) return NO_ACCESS
+    // somebody of the household in use shares no address there
+    if (found.person && households.mode() && contactPrivacy([partyId], who.userId).hides(partyId, purposeId)) return NO_ACCESS
     return {read: true, write: !!found.write}
 }
 function partyLabel(partyId) {
@@ -272,12 +286,17 @@ function facilityRead(who, facility) {
 function facilityWrite(who, facility) {
     return facilityRead(who, facility) && access.has("FACILITY_EDIT")
 }
+// An asset of a household, or in a place of one, that the request is not in: every organization is every business
+const isForeignAsset = ({ownerPartyId, facilityId}) =>
+    households.ids().length > 0 &&
+    [ownerPartyId, facilityId && facilityScope.facilityOrganization(facilityId)].some(households.foreign)
 function assetRead(who, asset) {
     return (
         !!asset &&
         !!who.userId &&
         !who.external &&
-        stockScope.assetAllowed({organizationIds: who.facilityScope().organizationPartyIds}, asset)
+        stockScope.assetAllowed({organizationIds: who.facilityScope().organizationPartyIds}, asset) &&
+        !isForeignAsset(asset)
     )
 }
 function assetWrite(who, asset) {
@@ -493,6 +512,57 @@ function partyTarget(who, partyId, purposeId) {
         links
     }
 }
+const EVENT = "mantle.work.effort.WorkEffort"
+const EVENT_ADDRESS = "mantle.work.effort.WorkEffortContactMech"
+// Where an event is, is the text of its location. A point chosen for it is that of an address of the event with the text as its
+// street line, so that another text has none until one is chosen again; the address of an earlier text stays with the event, ended.
+function eventTarget(who, workEffortId) {
+    if (blank(workEffortId) || !who.userId) unavailable()
+    const {find: findWork} = ec.resource.script("component://mr-mantle/service/mantle/work/WorkRows.js")
+    const row = () => findWork(EVENT).condition("workEffortId", workEffortId)
+    const event = row().one()
+    if (event?.workEffortTypeEnumId !== "WetEvent") unavailable()
+    const found = call("mantle.work.EventServices.check#EventAccess", {workEffortId, permission: "check"})
+    if (!found.canView) unavailable()
+    const links = () =>
+        Array.from(
+            current(find(EVENT_ADDRESS, {workEffortId}))
+                .condition("contactMechPurposeId", "PostalPrimary")
+                .orderBy("-fromDate")
+                .list()
+        )
+    const address = {address1: text(event.location)}
+    const pointOfAddress = () => {
+        const kept = links()
+            .map(link => one("mantle.party.contact.PostalAddress", {contactMechId: link.contactMechId}))
+            .find(each => each && addressHash(each) === addressHash(address))
+        return kept?.geoPointId || null
+    }
+    const versionOf = (location, geoPointId) =>
+        "event:" + workEffortId + ":" + hash([text(location)]).slice(0, 16) + ":" + (geoPointId || "-")
+    const geoPointId = address.address1 ? pointOfAddress() : null
+    const label = text(event.workEffortName) || L("Event")
+    return {
+        label,
+        place: address.address1 ? addressPlace({...address, geoPointId}) : null,
+        version: versionOf(event.location, geoPointId),
+        write: !!address.address1 && !!found.canEdit && access.has("PARTY_LOCATION_EDIT"),
+        address,
+        lock: () => {
+            const locked = row().forUpdate(true).one()
+            return !!locked && versionOf(locked.location, pointOfAddress()) === versionOf(event.location, geoPointId)
+        },
+        apply: chosenId => {
+            const at = now()
+            for (const link of links())
+                call("update#" + EVENT_ADDRESS, {workEffortContactMechId: link.workEffortContactMechId, thruDate: at})
+            const {contactMechId} = call("create#mantle.party.contact.ContactMech", {contactMechTypeEnumId: "CmtPostalAddress"})
+            call("create#mantle.party.contact.PostalAddress", {contactMechId, address1: address.address1, geoPointId: chosenId})
+            call("create#" + EVENT_ADDRESS, {workEffortId, contactMechId, contactMechPurposeId: "PostalPrimary", fromDate: at})
+        },
+        links: [{label, route: ROUTES.event, parameters: {workEffortId}}]
+    }
+}
 function facilityTarget(who, facilityId, purposeId) {
     const facility = blank(facilityId) ? null : one("mantle.facility.Facility", {facilityId})
     if (!facilityRead(who, facility)) unavailable()
@@ -606,7 +676,7 @@ const inList = (list, partyId) => !!partyId && (list == null || list.includes(pa
 // Whether the caller's organizations hold a party (every one for a system administrator).
 const ourParty = (who, partyId) => {
     const organizations = who.organizations()
-    return !!partyId && (organizations == null || organizations.includes(partyId))
+    return !!partyId && (organizations == null ? !households.foreign(partyId) : organizations.includes(partyId))
 }
 function fulfillsAt(who, facilityId) {
     if (!facilityId || !anyOf(FULFILLMENT_READ)) return false
@@ -810,6 +880,7 @@ const targets = {
     party: (who, key, purposeId) => partyTarget(who, text(key.partyId), purposeId),
     facility: (who, key, purposeId) => facilityTarget(who, text(key.facilityId), purposeId),
     asset: (who, key) => assetTarget(who, text(key.assetId)),
+    event: (who, key) => eventTarget(who, text(key.workEffortId)),
     transactionAddress: (who, key, purposeId) => transactionTarget(who, key, purposeId)
 }
 function targetOf(kind, who, p) {
@@ -995,6 +1066,11 @@ function ancestorOrganizations(rows) {
     }
     return found
 }
+// A find of every organization's records, which is every business's: a household's are its people's to see
+const ofBusinesses = (query, ...fields) =>
+    households.ids().length
+        ? fields.reduce((narrowed, field) => narrowed.condition(households.conditionOf(households.limit(field))), query)
+        : query
 // The facilities of the caller's facility scope with their own point within the viewport, open ones only, at most limit.
 // A facility with no owner of its own is its nearest owning ancestor's: those of the viewport are read apart, a page of
 // limit + 1 at a time and each page scope-checked before it counts, at most OWNERLESS_PAGES pages; stopping there says
@@ -1017,11 +1093,14 @@ function facilityFeatures(p) {
     let truncated = false
     let rows
     if (organizations == null) {
-        rows = Array.from(
-            base()
+        const found = Array.from(
+            ofBusinesses(base(), "ownerPartyId")
                 .limit(limit + 1)
                 .list()
         )
+        truncated = found.length > limit
+        const organizationOf = ancestorOrganizations(found)
+        rows = found.filter(row => !households.foreign(organizationOf[row.facilityId]))
     } else {
         const owned = Array.from(
             base()
@@ -1094,6 +1173,7 @@ function assetFeatures(p) {
                 "or"
             )
         )
+    else query = ofBusinesses(query, "ownerPartyId", "facilityOwnerPartyId")
     const found = Array.from(query.limit(limit + 1).list())
     const rows = found.slice(0, limit)
     const precision = precisions(rows.map(row => row.geoPointId))
@@ -1190,6 +1270,8 @@ const operations = {
     assetContext: p => context("asset", p),
     assetStore: p => store("asset", p),
     assetFeatures,
+    eventContext: p => context("event", p),
+    eventStore: p => store("event", p),
     transactionAddressContext: p => context("transactionAddress", p)
 }
 function execute(op, p) {

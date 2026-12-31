@@ -54,20 +54,15 @@ const FACTOR_WINDOW = DAY
 const DONE_WINDOW = 15 * MINUTE
 const NOT_VALID = "This invitation is no longer valid"
 
-const ms = value =>
-    value == null || value === ""
-        ? null
-        : value instanceof Date
-          ? value.getTime()
-          : /^-?\d+$/.test(String(value))
-            ? Number(value)
-            : Date.parse(String(value))
-const nowMs = () => ms(ec.user.nowTimestamp)
 const iso = value => (value == null ? null : new Date(value).toISOString())
-const {text, refusal: refused} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {
+    text,
+    refusal: refused,
+    nowMillis: nowMs,
+    toMillis: ms
+} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const stamp = row => String(ms(row?.lastUpdatedStamp) ?? "")
 const openAt = lib.active
-const validToken = token => /^[A-Za-z0-9_-]{8,128}$/.test(String(token ?? ""))
 const sameAddress = (a, b) => !!text(a) && text(a).toLowerCase() === text(b).toLowerCase()
 // a framework or Mantle service with authorization as it is, its error thrown
 function callService(name, parameters) {
@@ -86,6 +81,8 @@ function requirePermission(permission) {
 }
 // a party's name, another user's personal contact by its ID (EntityLib partyName)
 const partyName = partyId => lib.partyName(partyId)
+// a person's or an invitation's first and last name
+const fullName = named => [named?.firstName, named?.lastName].filter(Boolean).join(" ")
 function userName(userId) {
     const account = userId ? one(ACCOUNT, {userId}) : null
     return account ? account.userFullName || account.username : ""
@@ -165,8 +162,10 @@ function scopedInvitation(invitationId) {
 // permission the inviter (inviterUserId) does not hold, as only a holder gives a membership that carries one (an app
 // administrator group with its every-organization permission, SEC-BOS-84: an ADMIN invites into it, an access administrator of
 // one organization does not); the reason of the first such bundle, or null. Checked as the inviter when the invitation is made
-// or resent, and again from the inviter's records at acceptance.
+// or resent, and again from the inviter's records at acceptance. Nor a group for people from outside, as who accepts works here.
 function invitationRefusal(ids, inviterUserId) {
+    const outside = ec.resource.script("component://mr-mantle/service/mantle/party/CustomerAccounts.js").againstStaff(ids)
+    if (outside) return refused("OUTSIDE_GROUP", outside)
     const privileged = new Set(Array.from(UserSecurityChecks.privilegedGroups()))
     const sealed = new Set(Array.from(UserSecurityChecks.sealedPermissions()))
     const at = nowMs()
@@ -254,35 +253,163 @@ function inviterRefusal(row, authority = {}) {
     return null
 }
 
+// a relationship in effect or still to come, not one cancelled before it began
+const goesOn = (row, at) => (ms(row.thruDate) ?? Infinity) > Math.max(at, ms(row.fromDate) ?? at)
+
+// ===== an employment that ended =====
+// An invitation gives access for work at the organization, so it goes with the employment. One made for a hire (Lifecycle.js
+// inviteFor) is accepted while the person is employed there, at an address they have still; any other of a person whose
+// employment there ended after it was sent, or whose separation was recorded since, is not accepted, unless they are employed there
+// again, or will be; so it is with one for other work, as a contractor or a member, that ended since. A separation applied revokes
+// the person's open invitations there, whatever its date, and the daily job those of an employment that ended in any other way, a
+// fixed term's among them; a new invitation, sent since, is accepted as any.
+const lifecycle = () => ec.resource.script("component://mr-mantle/service/mantle/party/Lifecycle.js")
+function unfiltered(read) {
+    const already = ec.artifactExecution.disableAuthz()
+    try {
+        return read()
+    } finally {
+        if (!already) ec.artifactExecution.enableAuthz()
+    }
+}
+// The people an invitation is of: the one it names, or whose account has its address; else those whose address on record it is
+function invitedPeople(row) {
+    const partyId = invitedParty(row.partyId, row.emailAddress)
+    if (partyId) return [partyId]
+    const mechIds = Array.from(
+        find("mantle.party.contact.ContactMech")
+            .condition(ec.entity.conditionFactory.makeCondition("infoString", "equals", row.emailAddress).ignoreCase())
+            .list()
+    ).map(mech => mech.contactMechId)
+    if (!mechIds.length) return []
+    return Array.from(find("mantle.party.contact.PartyContactMech").condition("contactMechId", "in", mechIds).list())
+        .filter(row => openAt(row, nowMs()))
+        .map(row => row.partyId)
+}
+// Why an open invitation is accepted no more: EMPLOYMENT_ENDED, WORK_ENDED (the work it is for, other than an employment) or
+// ADDRESS_CHANGED, null for one that may be. people: whom it is of
+function endedReason(row, people = null) {
+    return unfiltered(() => {
+        const now = nowMs()
+        const sent = ms(row.sentDate) ?? 0
+        const kind = row.relationshipTypeEnumId || "PrtEmployee"
+        const related = (partyId, relationshipTypeEnumId) =>
+            rows(RELATIONSHIP, {fromPartyId: partyId, toPartyId: row.organizationPartyId, relationshipTypeEnumId})
+        const hire = lifecycle().hireOf(row)
+        if (hire && !related(hire.partyId, "PrtEmployee").some(employment => goesOn(employment, now))) return "EMPLOYMENT_ENDED"
+        if (hire) return hire.addresses.includes(text(row.emailAddress).toLowerCase()) ? null : "ADDRESS_CHANGED"
+        for (const partyId of people || invitedPeople(row)) {
+            // other work that goes on keeps its invitation, whatever became of an employment
+            const others = kind === "PrtEmployee" ? [] : related(partyId, kind)
+            if (others.some(work => goesOn(work, now))) continue
+            const employments = related(partyId, "PrtEmployee")
+            const ended = employment =>
+                ms(employment.thruDate) >= sent || lifecycle().separatedSince(employment.partyRelationshipId, sent)
+            if (employments.length && !employments.some(employment => goesOn(employment, now)) && employments.some(ended))
+                return "EMPLOYMENT_ENDED"
+            if (others.some(work => ms(work.thruDate) >= sent)) return "WORK_ENDED"
+        }
+        return null
+    })
+}
+// The refusal told to the invited person, and to who resends it
+const endedTexts = {
+    EMPLOYMENT_ENDED: [
+        organization => "This invitation ended with your employment at " + organization + ": ask them for a new invitation",
+        organization => "The person is not employed by " + organization + " any more: nothing is given. Hire them again to give them access"
+    ],
+    WORK_ENDED: [
+        organization => "This invitation ended with your work for " + organization + ": ask them for a new invitation",
+        organization =>
+            "The person's work for " +
+            organization +
+            " has ended: revoke this invitation, and send a new one if they work there again"
+    ],
+    ADDRESS_CHANGED: [
+        organization => organization + " has another address for you since this invitation was sent: ask them for a new invitation",
+        () => "The address this invitation went to is no longer the person's: revoke it, and invite them at their own address"
+    ]
+}
+function endedRefusal(row, people = null, forInviter = false) {
+    const code = endedReason(row, people)
+    return code && refused(code, endedTexts[code][forInviter ? 1 : 0](partyName(row.organizationPartyId)))
+}
+// Open invitations revoked, each locked and read again, as its person may accept it meanwhile; the count
+function revokeEnded(list, reason, replaced = false) {
+    let count = 0
+    for (const found of list) {
+        const row = locked(found)
+        if (!row || row.statusId !== "UinvPending") continue
+        ec.context.putAll({statusId_changeReason: reason, revokedDate_changeReason: reason})
+        update(INVITATION, {
+            userInvitationId: row.userInvitationId,
+            statusId: "UinvRevoked",
+            revokedDate: ec.user.nowTimestamp,
+            revokedByUserId: ec.user.userId || null
+        })
+        lifecycle().invitationEnded(row, replaced)
+        ec.logger.info("Invitation " + row.userInvitationId + " revoked: " + reason)
+        count++
+    }
+    return count
+}
+// in one order, in which they are locked
+const openInvitations = conditions =>
+    Array.from(
+        find(INVITATION, {...conditions, statusId: "UinvPending"})
+            .condition("expireDate", "greater", ec.user.nowTimestamp)
+            .orderBy("userInvitationId")
+            .list()
+    )
+// Those of a person at an employer who separates them (Employment.js applyChange, in its transaction)
+const endOfSeparated = (partyId, organizationPartyId) =>
+    unfiltered(() =>
+        revokeEnded(
+            openInvitations({organizationPartyId}).filter(row => invitedPeople(row).includes(partyId)),
+            "The person was separated"
+        )
+    )
+// Those of the person's earlier hires by the employer, as a later one (its operation) sends its own (Lifecycle.js inviteFor)
+const endOfEarlierHires = ({userLifecycleOperationId, partyId, organizationPartyId, requestedDate}) =>
+    unfiltered(() =>
+        revokeEnded(
+            openInvitations({organizationPartyId}).filter(row => {
+                const hire = lifecycle().hireOf(row)
+                return (
+                    hire?.partyId === partyId &&
+                    hire.operation.userLifecycleOperationId !== userLifecycleOperationId &&
+                    ms(hire.operation.requestedDate) <= ms(requestedDate)
+                )
+            }),
+            "The person was hired again",
+            true
+        )
+    )
+// Those of every employment or other work that ended by now (the daily job, Employment.js), or of the people of the employments given
+const endOfEmployments = (partyRelationshipIds = []) =>
+    unfiltered(() => {
+        const only = partyRelationshipIds.map(partyRelationshipId => one(RELATIONSHIP, {partyRelationshipId})).filter(Boolean)
+        const asked = row =>
+            !only.length ||
+            only.some(of => of.toPartyId === row.organizationPartyId && invitedPeople(row).includes(of.fromPartyId))
+        return revokeEnded(
+            openInvitations({}).filter(row => asked(row) && ["EMPLOYMENT_ENDED", "WORK_ENDED"].includes(endedReason(row))),
+            "The employment, or the other work it was for, ended"
+        )
+    })
+
 // ===== tokens and mail =====
-function newToken() {
-    // 43 characters of [A-Za-z0-9_-] (the token route's form), 256 bits
-    return ec.user.randomString(43)
-}
-function byToken(token) {
-    if (!validToken(token)) return null
-    return one(INVITATION, {tokenHash: ec.user.singleUseCodeHash(String(token))})
-}
+const {newToken, hashOf, validToken, currentSession, ...tokens} = ec.resource.script(
+    "component://mr-mantle/service/mantle/party/InvitationTokens.js"
+)
+const byToken = token => tokens.byToken(INVITATION, token)
 // The invitation's email template: the app's own (emailTemplateId, an EMT_ACCOUNT_INVITE template invite#User checked), else
 // Mantle's; and its acceptance route: the app's own token route (acceptRouteName), else Mantle's /i/.
 const templateOf = row => text(row?.emailTemplateId) || TEMPLATE
 const routeOf = row => text(row?.acceptRouteName) || "i"
-// The template's mail server can send: it has an SMTP host (Admin's first setup check reads the same).
-function canSendMail(row) {
-    const template = one("moqui.basic.email.EmailTemplate", {emailTemplateId: templateOf(row)})
-    const server = template?.emailServerId ? one("moqui.basic.email.EmailServer", {emailServerId: template.emailServerId}) : null
-    return !!text(server?.smtpHost)
-}
-function acceptUrl(token, baseUrl, row) {
-    let root = text(baseUrl)
-    if (!root) {
-        const template = one("moqui.basic.email.EmailTemplate", {emailTemplateId: templateOf(row)})
-        if (template?.webHostName) root = "https://" + template.webHostName
-        else if (template?.emailServerId)
-            root = text(one("moqui.basic.email.EmailServer", {emailServerId: template.emailServerId})?.webBaseUrl)
-    }
-    return root.replace(/\/+$/, "") + "/" + routeOf(row) + "/" + token
-}
+const canSendMail = row => tokens.canSendMail(templateOf(row))
+const siteRoot = (baseUrl, row) => tokens.siteRoot(templateOf(row), baseUrl)
+const acceptUrl = (token, baseUrl, row) => siteRoot(baseUrl, row) + "/" + routeOf(row) + "/" + token
 // The invitation's mail through the outbound ledger (plans/archive/Data-Model-Review.md M7, 12 #41): one delivery a send (its event key the
 // invitation and its send number), queued in the issuing transaction and attempted once it commits; the ledger tries it again and
 // keeps its outcome. The link's token is made by the build at each attempt and only its hash kept, and no stored message keeps it.
@@ -300,7 +427,7 @@ function queueMail(row, baseUrl) {
         recordEntityName: INVITATION,
         recordId: row.userInvitationId,
         inTransaction: true,
-        bodyParameters: {invitationId: row.userInvitationId, sendCount: Number(row.sendCount), baseUrl: text(baseUrl) || null}
+        bodyParameters: {invitationId: row.userInvitationId, sendCount: Number(row.sendCount), baseUrl: siteRoot(baseUrl, row) || null}
     })
     ec.service
         .special()
@@ -323,7 +450,7 @@ function buildMessage(p) {
     // its link was given by hand after a send that failed: a later try would end that link
     if (row.linkShownDate) return {suppress: "The invitation's link was shown to whoever sent it"}
     const token = newToken()
-    update(INVITATION, {userInvitationId: row.userInvitationId, tokenHash: ec.user.singleUseCodeHash(token)})
+    update(INVITATION, {userInvitationId: row.userInvitationId, tokenHash: hashOf(token)})
     return {
         toAddress: row.emailAddress,
         storeMessage: false,
@@ -363,7 +490,7 @@ function issue(row, p) {
     const mail = canSendMail(row)
     const fields = {
         userInvitationId: row.userInvitationId,
-        tokenHash: ec.user.singleUseCodeHash(token),
+        tokenHash: hashOf(token),
         expireDate: iso(now + days * DAY),
         sentDate: iso(now),
         sendCount: Number(row.sendCount || 0) + 1,
@@ -424,7 +551,7 @@ function inviteUser(p) {
             message: text(p.message).slice(0, 2000) || null,
             statusId: "UinvPending",
             // a placeholder, replaced at once by issue()
-            tokenHash: ec.user.singleUseCodeHash(newToken()),
+            tokenHash: hashOf(newToken()),
             inviterUserId: ec.user.userId,
             sendCount: 0,
             operationKey,
@@ -452,6 +579,8 @@ function inviteUser(p) {
             ec.user.username +
             (sent.mailSent ? " by mail" : sent.linkPending ? ", the link to be shown" : ", mail failed")
     )
+    const account = partyId ? one(ACCOUNT, {partyId}) : accountOfAddress(emailAddress)
+    if (account) ec.resource.script("component://mr-mantle/service/mantle/party/CustomerAccounts.js").tellStillOutside([account.userId])
     return Object.assign({applied: true, reasonCode: null, reason: null, invitationId, state: "pending"}, sent)
 }
 // An app's own acceptance page and email for the invitation (invite#User's acceptRouteName and emailTemplateId): a route name
@@ -678,15 +807,7 @@ function findInvitations(p) {
         .condition("organizationPartyId", "in", organizationIds.length ? organizationIds : ["_NA_"])
     const term = text(p.text)
     if (term) {
-        const factory = ec.entity.conditionFactory
-        found = found.condition(
-            factory.makeCondition(
-                ["emailAddress", "firstName", "lastName"].map(field =>
-                    factory.makeCondition(field, "contains", term).ignoreCase()
-                ),
-                "or"
-            )
-        )
+        found = found.condition(lib.nameCondition(["emailAddress", "firstName", "lastName"], term))
     }
     const state = text(p.state)
     const at = nowMs()
@@ -697,7 +818,7 @@ function findInvitations(p) {
     const limit = Math.max(1, Math.min(200, Number(p.pageSize || 50)))
     const offset = Math.max(0, Number(p.pageIndex || 0)) * limit
     const invitationList = all.slice(offset, offset + limit).map(({row, state}) => {
-        const person = row.partyId ? partyName(row.partyId) : [row.firstName, row.lastName].filter(Boolean).join(" ")
+        const person = row.partyId ? partyName(row.partyId) : fullName(row)
         return {
             invitationId: row.userInvitationId,
             emailAddress: row.emailAddress,
@@ -750,6 +871,8 @@ function resendInvitation(p) {
               ec.user.hasPermission(GLOBAL)
           )
     if (outside) return outside
+    const ended = endedRefusal(row, null, true)
+    if (ended) return ended
     const ids = bundleIds(row)
     const blocked = invitationRefusal(ids, ec.user.userId)
     if (blocked) return blocked
@@ -826,7 +949,7 @@ function endInvitationsOf(p) {
                 userInvitationId: row.userInvitationId,
                 statusId: "UinvRevoked",
                 revokedDate: ec.user.nowTimestamp,
-                revokedByUserId: ec.user.userId
+                revokedByUserId: text(p.endedByUserId) || ec.user.userId
             })
             ec.logger.info("Invitation " + row.userInvitationId + " revoked: its account was closed, revoked or given another address")
         })
@@ -856,7 +979,7 @@ function revealInvitationLink(p) {
     const token = newToken()
     update(INVITATION, {
         userInvitationId: row.userInvitationId,
-        tokenHash: ec.user.singleUseCodeHash(token),
+        tokenHash: hashOf(token),
         linkShownDate: ec.user.nowTimestamp
     })
     ec.logger.info("Invitation " + row.userInvitationId + " link shown to " + ec.user.username)
@@ -864,18 +987,12 @@ function revealInvitationLink(p) {
 }
 
 // ===== the token holder: check#InvitationToken, get#InvitationSummary, accept#Invitation, confirm#InvitationFactor =====
-// The session that accepted: the Visit the acceptance ran in, or the account itself signed in. Only it sees the factor step
-// and its key (impl-admin F-P5-9), so a forwarded or later-read email does not give out the account's authenticator key.
-function currentVisitId() {
-    try {
-        return ec.user.visitId || null
-    } catch (error) {
-        return null
-    }
-}
+// The session that accepted: the one the acceptance ran in (its visit, or its own key where the server keeps no visits), or
+// the account itself signed in. Only it sees the factor step and its key (impl-admin F-P5-9), so a forwarded or later-read
+// email does not give out the account's authenticator key.
 function acceptingSession(row) {
     if (ec.user.userId && ec.user.userId === row.userId) return true
-    return !!row.acceptVisitId && currentVisitId() === row.acceptVisitId
+    return !!row.acceptVisitId && currentSession() === row.acceptVisitId
 }
 // The step a token is at: invitation (pending and in date), factor (accepted, its new factor not yet confirmed, within a
 // day, for the accepting session), done (accepted in the last fifteen minutes) or spent (every other token, an unknown one
@@ -938,6 +1055,8 @@ function getInvitationSummary(p) {
             }
         })
     }
+    const ended = endedRefusal(row)
+    if (ended) return {open: false, step: "spent", message: ended.reason}
     const ids = bundleIds(row)
     const current = ec.user.userId ? one(ACCOUNT, {userId: ec.user.userId}) : null
     const holder = accountOfAddress(row.emailAddress)
@@ -952,7 +1071,7 @@ function getInvitationSummary(p) {
     return Object.assign(out, {
         inviterName: userName(row.inviterUserId),
         emailAddress: row.emailAddress,
-        personName: row.partyId ? own(row.partyId) : [row.firstName, row.lastName].filter(Boolean).join(" "),
+        personName: row.partyId ? own(row.partyId) : fullName(row),
         bundleList: bundleSummary(ids),
         expireDate: ms(row.expireDate),
         accountMode,
@@ -971,7 +1090,15 @@ function staffNow(partyId) {
 // framework's EECAs decide each) and, when a bundle's group requires a factor the account lacks, an authenticator factor to
 // confirm; all or nothing. A second accept by the same account answers the first.
 function acceptInvitation(p) {
-    const row = locked(byToken(p.token))
+    const found = byToken(p.token)
+    // the employments before the invitation, in the order a separation takes them
+    if (found)
+        unfiltered(() => {
+            const own = ec.user.userId ? one(ACCOUNT, {userId: ec.user.userId})?.partyId : null
+            for (const partyId of Array.from(new Set(invitedPeople(found).concat(own || []))).sort())
+                lifecycle().lockedEmployments(partyId, found.organizationPartyId)
+        })
+    const row = locked(found)
     const step = stepOf(row)
     if (row && step !== "invitation" && ec.user.userId && row.userId === ec.user.userId)
         return {applied: true, reasonCode: null, reason: null, userId: row.userId, step, retried: true}
@@ -979,6 +1106,9 @@ function acceptInvitation(p) {
     const authority = {}
     const blocked = inviterRefusal(row, authority)
     if (blocked) return blocked
+    // asked again here, whatever ended the invitations of a person who left: on the row as it is locked
+    const over = endedRefusal(row)
+    if (over) return over
     const notTheirs =
         "The person who invited you cannot add this account to the organization: ask them to have it invited by an administrator of all organizations"
     const outside = partyId => identityRefusal(partyId, authority.organizations, authority.global, notTheirs)
@@ -1033,7 +1163,8 @@ function acceptInvitation(p) {
             partyId,
             username,
             emailAddress: row.emailAddress,
-            userFullName: displayName || [row.firstName, row.lastName].filter(Boolean).join(" ") || null,
+            // left empty, it is the person's own name: of a person known before, the invitation has none
+            userFullName: displayName || fullName(row) || fullName(one("mantle.party.Person", {partyId})) || null,
             newPassword: String(p.newPassword),
             newPasswordVerify: String(p.newPasswordVerify)
         }).userId
@@ -1041,15 +1172,21 @@ function acceptInvitation(p) {
         created = true
     }
     if (!account.partyId) return refused("NO_PERSON", "This account has no person record: ask the person who invited you")
+    // the account's own person, who may have worked there under another address than the one invited
+    const left = row.partyId === account.partyId || created ? null : endedRefusal(row, [account.partyId])
+    if (left) return left
     staffNow(account.partyId)
     const reason = ("Invitation " + row.userInvitationId).slice(0, 255)
-    // the organization relationship, unless one of that kind is open
+    // the organization relationship, unless one of that kind is open, or an employment that starts later; a hire's invitation makes
+    // none, its employment is it
     const relationshipTypeEnumId = row.relationshipTypeEnumId || "PrtEmployee"
-    const openRelationship = rows(RELATIONSHIP, {
-        fromPartyId: account.partyId,
-        toPartyId: row.organizationPartyId,
-        relationshipTypeEnumId
-    }).some(rel => openAt(rel, now))
+    const openRelationship =
+        !!unfiltered(() => lifecycle().hireOf(row)) ||
+        rows(RELATIONSHIP, {
+            fromPartyId: account.partyId,
+            toPartyId: row.organizationPartyId,
+            relationshipTypeEnumId
+        }).some(rel => (relationshipTypeEnumId === "PrtEmployee" ? goesOn(rel, now) : openAt(rel, now)))
     if (!openRelationship) {
         const value = ec.entity.makeValue(RELATIONSHIP)
         value.setSequencedIdPrimary()
@@ -1119,11 +1256,16 @@ function acceptInvitation(p) {
             userId: account.userId,
             partyId: account.partyId,
             factorId,
-            acceptVisitId: factorId ? currentVisitId() : null
+            acceptVisitId: factorId ? currentSession() : null
         })
     } finally {
         if (!authzOff) ec.artifactExecution.enableAuthz()
     }
+    // an end of the employment that is set already, by a separation or a fixed term, ends the new account's access as well
+    lifecycle().endsToCome(account.partyId, row.organizationPartyId)
+    // and one that came while this ran gives no account: all of it is rolled back
+    const passed = endedRefusal(row, [account.partyId])
+    if (passed) throw new Error(passed.reason)
     ec.logger.info("Invitation " + row.userInvitationId + " accepted by " + account.username + (created ? " (new account)" : ""))
     return {
         applied: true,
@@ -1167,6 +1309,11 @@ const operations = {
     confirmInvitationFactor
 }
 ;({
+    // for a separation applied and the daily job (Employment.js)
+    endOfSeparated,
+    endOfEmployments,
+    // for the invitation of a hire (Lifecycle.js)
+    endOfEarlierHires,
     execute: (op, parameters) => {
         if (!Object.hasOwn(operations, op)) throw new Error("Unknown invitation operation " + op)
         return operations[op](parameters)

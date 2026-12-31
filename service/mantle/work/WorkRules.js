@@ -9,14 +9,16 @@
 // or has rules of fields, only a manager gives it another flow, but for an item still at the start of both (flowRefusal); and only a manager makes
 // someone the reporter or the owner of an item whose flow keeps a move for that role or leaves it out of a rule (roleRefusal).
 //
-// A flow holds for work items alone. The framework lets other work (a project, a run, a work order) make a move that any flow has;
-// one that only the projects' own flows have (WorkFlow) is no move of it, but for a record that names the flow.
+// A flow holds for work items alone. The framework lets other work (a project, a run, a work order) make a move that any flow has.
+// Here it makes one that a component's flow has (StatusFlow.managedBy): the projects' own flows (WorkFlow) and the instance's own, such
+// as a copy made in Tools, open their moves only to a record that names the flow.
 //
 // What decides is read past the user's filters: a rule holds though its user sees neither the project nor the flow. Not inert: who
 // the user is counts at each call.
-const {find, one, blank, statusText} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
-const {active, denied} = ec.resource.script("component://mr-mantle/service/mantle/ledger/EntityLib.js")
+const {find, one, blank} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {active, denied, access} = ec.resource.script("component://mr-mantle/service/mantle/ledger/EntityLib.js")
 const {WORK, DONE, itemOf, ownAccess} = ec.resource.script("component://mr-mantle/service/mantle/work/WorkItems.js")
+const words = ec.resource.script("component://mr-mantle/service/mantle/work/StatusWords.js")
 const ASKED = "WorkRules|asked"
 const MOVE = "moqui.basic.StatusFlowTransition"
 const ON_PROJECT = "WrrProject"
@@ -70,6 +72,9 @@ function strandedCount(projectId) {
     ).filter(row => !has(row.purposeEnumId, row.statusId)).length
 }
 const isWorkFlow = statusFlowId => cached("mantle.work.effort.WorkFlow", {statusFlowId}).length > 0
+// whether a flow's moves are open to all other work: a component keeps it, and it is not the projects' own
+const isShared = statusFlowId =>
+    !!find("moqui.basic.StatusFlow", {statusFlowId}).useCache(true).one()?.managedBy && !isWorkFlow(statusFlowId)
 const movesOf = statusFlowId =>
     cached(MOVE, {statusFlowId}).filter(
         move => statusItem(move.statusId)?.statusTypeId === "WorkEffort" && statusItem(move.toStatusId)?.statusTypeId === "WorkEffort"
@@ -111,7 +116,7 @@ function movesFrom(statusFlowId, statusId) {
     if (!blank(statusId) && isStop(statusFlowId, statusId))
         return openStatuses(statusFlowId, statusId).map(toStatusId => ({toStatusId, transitionName: null}))
     return movesOf(statusFlowId)
-        .filter(move => move.statusId === statusId && (!move.userPermissionId || ec.user.hasPermission(move.userPermissionId)))
+        .filter(move => move.statusId === statusId && (!move.userPermissionId || access.holds(move.userPermissionId)))
         .sort((left, right) => inOrder(left.toStatusId, right.toStatusId))
         .map(({toStatusId, transitionName}) => ({toStatusId, transitionName: transitionName || null}))
 }
@@ -147,7 +152,7 @@ function manages(projectId) {
     return (
         !!info.allProjects ||
         among(info.managedProjectIds) ||
-        (among(info.visibleProjectIds) && ec.user.hasPermission("PROJECT_MANAGE"))
+        (among(info.visibleProjectIds) && access.holds("PROJECT_MANAGE"))
     )
 }
 // Whether the user holds a role on a task, or on its project: (role) => true or false, what decides it read once. Who makes a task
@@ -181,6 +186,29 @@ function movesOfUser(task) {
     const holds = holderOf(task)
     return movesFrom(statusFlowId, task.statusId).filter(({toStatusId}) => holds(moveRoles(statusFlowId, task.statusId, toStatusId)))
 }
+// The same of many tasks for a list, a map of each id to {statusFlowId, toStatusIds}: the flows of their projects are one find, and the moves
+// from a status are worked out once, but where the flow keeps moves for roles, which are of each task.
+function movesOfEach(tasks) {
+    const rows = Array.from(tasks)
+    const flows = new Map(rows.map(row => [row.workEffortId, row.statusFlowId]))
+    const above = Array.from(new Set(rows.map(row => row.rootWorkEffortId).filter(id => id && !flows.has(id))))
+    if (above.length)
+        for (const row of find(WORK).condition("workEffortId", "in", above).selectField("workEffortId,statusFlowId").list())
+            flows.set(row.workEffortId, row.statusFlowId)
+    const flowIn = ({statusFlowId, rootWorkEffortId, purposeEnumId}) =>
+        statusFlowId ||
+        (rootWorkEffortId && (typeFlow(rootWorkEffortId, purposeEnumId) || flows.get(rootWorkEffortId))) ||
+        "Default"
+    const moves = new Map()
+    return new Map(
+        rows.map(task => {
+            const statusFlowId = flowIn(task)
+            const key = keptMoves(statusFlowId).length ? task.workEffortId : statusFlowId + " " + task.statusId
+            if (!moves.has(key)) moves.set(key, movesOfUser({...task, statusFlowId}).map(move => move.toStatusId))
+            return [task.workEffortId, {statusFlowId, toStatusIds: moves.get(key)}]
+        })
+    )
+}
 const mayMove = (task, toStatusId) => movesOfUser(task).some(move => move.toStatusId === toStatusId)
 // Whether a move is of the item's flow and kept for no role: what a change with no person (a mirror's fetch) may make.
 function isOpenMove(task, toStatusId) {
@@ -192,8 +220,8 @@ function isOpenMove(task, toStatusId) {
 }
 
 // ---- why a move is not made ----
-// The framework's message for a move that a status flow has not.
-function notAllowed(statusId, toStatusId) {
+// The framework's message for a move that a status flow has not, for work of the organization given.
+function notAllowed(statusId, toStatusId, organizationPartyId) {
     const localized = ec.l10n.localize("StatusFlowTransitionNotFoundTemplate")
     const template =
         localized && localized !== "StatusFlowTransitionNotFoundTemplate"
@@ -202,9 +230,9 @@ function notAllowed(statusId, toStatusId) {
     return L(template, {
         fullEntityName: "Work Effort",
         lookedUpStatusId: statusId,
-        lookedUpStatusName: statusText(statusId),
+        lookedUpStatusName: words.wordOf(statusId, organizationPartyId),
         parameterStatusId: toStatusId,
-        parameterStatusName: statusText(toStatusId)
+        parameterStatusName: words.wordOf(toStatusId, organizationPartyId)
     })
 }
 const roleText = ({roleOfEnumId, roleTypeId}) =>
@@ -217,10 +245,10 @@ function reason(task, toStatusId) {
     const roles = movesFrom(statusFlowId, task.statusId).some(move => move.toStatusId === toStatusId)
         ? moveRoles(statusFlowId, task.statusId, toStatusId)
         : []
-    if (!roles.length || !ownAccess([task.workEffortId]).staff) return notAllowed(task.statusId, toStatusId)
+    if (!roles.length || !ownAccess([task.workEffortId]).staff) return notAllowed(task.statusId, toStatusId, task.organizationPartyId)
     return L("From ${from} to ${to} it is moved by: ${roles}, or a manager of the project", {
-        from: ec.l10n.localize(statusText(task.statusId)),
-        to: ec.l10n.localize(statusText(toStatusId)),
+        from: words.nameOf(task.statusId, task.organizationPartyId),
+        to: words.nameOf(toStatusId, task.organizationPartyId),
         roles: roles.map(roleText).sort().join(", ")
     })
 }
@@ -229,7 +257,7 @@ const changes = (task, toStatusId) => !blank(toStatusId) && !blank(task.statusId
 const FLOW_FIELDS = ["purposeEnumId", "rootWorkEffortId", "statusFlowId"]
 // The task as it will be with the changes to what gives it its flow, those given alone.
 const withFlow = (task, given) => {
-    const after = Object.fromEntries(["workEffortId", "statusId", "ownerPartyId", ...FLOW_FIELDS].map(field => [field, task[field]]))
+    const after = Object.fromEntries(["workEffortId", "statusId", "ownerPartyId", "organizationPartyId", ...FLOW_FIELDS].map(field => [field, task[field]]))
     for (const field of FLOW_FIELDS) if (given[field] !== undefined) after[field] = given[field] || null
     return after
 }
@@ -307,18 +335,18 @@ function asked(workEffortId, toStatusId, body) {
         ec.context.sharedMap[ASKED] = before
     }
 }
-// Whether other work goes from a status to another: by a move of a flow that is not the projects' own, or of the one the record
-// names, whose permission, if it has one, the user holds. A project names the flow of its items, not its own. From a status that
-// only the projects' own flows have it goes by any move, so work that came into one can leave it.
+// Whether other work goes from a status to another: by a move of a flow that a component keeps and that is not the projects' own, or
+// of the one the record names, whose permission, if it has one, the user holds. A project names the flow of its items, not its own.
+// From a status that no such flow leaves it goes by any move, so work that came into one can leave it.
 function otherWorkMoves(row, toStatusId) {
     const named = row.workEffortTypeEnumId === "WetProject" ? null : row.statusFlowId
     const moves = cached(MOVE, {statusId: row.statusId, toStatusId})
     return (
         !moves.length ||
-        !cached(MOVE, {statusId: row.statusId}).some(({statusFlowId}) => !isWorkFlow(statusFlowId)) ||
+        !cached(MOVE, {statusId: row.statusId}).some(({statusFlowId}) => isShared(statusFlowId)) ||
         moves.some(
             ({statusFlowId, userPermissionId}) =>
-                (statusFlowId === named || !isWorkFlow(statusFlowId)) && (!userPermissionId || ec.user.hasPermission(userPermissionId))
+                (statusFlowId === named || isShared(statusFlowId)) && (!userPermissionId || access.holds(userPermissionId))
         )
     )
 }
@@ -347,12 +375,12 @@ function guard(original, row) {
         if (why) denied("STATUS_FLOW", why)
     }
     if (!moved || (isTask && (mayMove(original, statusId) || itemOf(workEffortId)))) return
-    if (!otherWorkMoves(original, statusId)) denied("STATUS_FLOW", notAllowed(original.statusId, statusId))
+    if (!otherWorkMoves(original, statusId)) denied("STATUS_FLOW", notAllowed(original.statusId, statusId, original.organizationPartyId))
 }
 // Whether the framework's check, which asks for a move of any flow, refuses a move that the rules may allow (from a status that no move
 // leaves): the service writes the row (WorkAccess.js writeStatus).
 const isUnknownMove = (statusId, toStatusId) =>
-    !cached(MOVE, {statusId, toStatusId}).some(move => !move.userPermissionId || ec.user.hasPermission(move.userPermissionId))
+    !cached(MOVE, {statusId, toStatusId}).some(move => !move.userPermissionId || access.holds(move.userPermissionId))
 
-;({flowOf, rolesOf, flowOfAll, statusesOf, isStop, firstStatuses, firstStatus, choices, isChoice, strandedCount, manages, movesOfUser, isOpenMove, reason, refusal, refusalOf, moveRefusal, keepsFor, roleRefusal,
+;({flowOf, rolesOf, flowOfAll, statusesOf, isStop, firstStatuses, firstStatus, choices, isChoice, strandedCount, manages, movesOfUser, movesOfEach, isOpenMove, reason, refusal, refusalOf, moveRefusal, keepsFor, roleRefusal,
     isUnknownMove, asked, guard})

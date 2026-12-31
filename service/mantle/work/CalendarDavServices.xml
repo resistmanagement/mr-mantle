@@ -45,13 +45,7 @@ along with this software (see the LICENSE.md file). If not, see
                 for (let i = 0; i < text.length; i++) { const c = text.charCodeAt(i); a = Math.imul(a ^ c, 16777619); b = Math.imul(b ^ c, 2246822519) }
                 return (a >>> 0).toString(16).padStart(8, '0') + (b >>> 0).toString(16).padStart(8, '0')
             }
-            const millis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const text = String(value)
-                return /^-?\d+$/.test(text) ? Number(text) : Date.parse(text)
-            }
+            const {toMillis: millis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const rows = Array.from(ec.entity.find('mantle.work.calendar.CalendarWorkEffortDetail').condition('calendarId', calendarId)
                     .condition(cf.makeCondition('statusId', 'not-equals', 'WeCancelled', true)).list())
             objectList = []
@@ -86,14 +80,16 @@ along with this software (see the LICENSE.md file). If not, see
                     .condition('partyId', userPartyId).list())) add(row.workEffortId, `r${row.offsetMinutes}~${row.methodEnumId}~${millis(row.lastUpdatedStamp)}`)
             const recurring = new Set(Array.from(ec.entity.find('mantle.work.effort.WorkEffortRecurrence').condition(cf.makeCondition('workEffortId', 'in', seriesIds))
                     .selectField('workEffortId').list()).map((row) => row.workEffortId))
+            // the days of an all day event, from the midnight that begins the first to the one that ends the last, in UTC
+            const {calendarDateText} = ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js')
             for (const row of series) {
                 const id = row.workEffortId
                 const parts = [id].concat((stamps.get(id) || []).sort())
                 for (const override of overridesOf.get(id) || [])
                     parts.push(override.workEffortId, millis(override.recurrenceDate), ...(stamps.get(override.workEffortId) || []).sort())
                 const allDay = row.estimatedStartDate == null && row.allDayStart != null
-                const start = allDay ? Date.parse(String(row.allDayStart).substring(0, 10)) : millis(row.estimatedStartDate)
-                const end = allDay ? Date.parse(String(row.allDayEnd || row.allDayStart).substring(0, 10)) + 86400000 : millis(row.estimatedCompletionDate)
+                const start = allDay ? Date.parse(calendarDateText(row.allDayStart)) : millis(row.estimatedStartDate)
+                const end = allDay ? Date.parse(calendarDateText(row.allDayEnd || row.allDayStart)) + 86400000 : millis(row.estimatedCompletionDate)
                 objectList.push({workEffortId: id, name: row.davName || `${id}.ics`, etag: hash(parts.join('|')), uid: row.universalId || `mantle-${id}`,
                     start: start, end: end ?? start, recurring: recurring.has(id)})
             }
@@ -102,7 +98,7 @@ along with this software (see the LICENSE.md file). If not, see
     </service>
     <service verb="get" noun="TaskObjectTags">
         <description>The user's tasks for CalDAV's Tasks collection: the WetTask work efforts the user's party is assigned to
-            now, not cancelled, and completed or closed ones only for 30 days after they were completed, each named by its
+            now, a household's while they are in it, not cancelled, and completed or closed ones only for 30 days after they were completed, each named by its
             UID (universalId, else workEffortId) with .ics, an entity tag over the task and the user's assignment, and the
             collection's ctag. A protected task (People's offboarding and separation tasks, ChecklistStep isProtected, and the
             tasks linked to a confidential case, P21; IronStone People design §12, F22) is left out, so a phone never lists, reads or
@@ -121,16 +117,19 @@ along with this software (see the LICENSE.md file). If not, see
                 for (let i = 0; i < text.length; i++) { const c = text.charCodeAt(i); a = Math.imul(a ^ c, 16777619); b = Math.imul(b ^ c, 2246822519) }
                 return (a >>> 0).toString(16).padStart(8, '0') + (b >>> 0).toString(16).padStart(8, '0')
             }
-            const millis = (value) => value == null || value === '' ? null : (value instanceof Date ? value.getTime() : (/^-?\d+$/.test(String(value)) ? Number(String(value)) : Date.parse(String(value))))
+            const {toMillis: millis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             objectList = []
             const partyId = ec.user.userAccount?.partyId
             if (!partyId) { ctag = hash('none'); return }
+            const households = ec.resource.script('component://mr-mantle/service/mantle/party/Households.js')
             const assigned = new Map(Array.from(ec.entity.find('mantle.work.effort.WorkEffortParty').condition('partyId', partyId)
                     .condition(cf.makeConditionDate('fromDate', 'thruDate', null)).list()).map((row) => [row.workEffortId, row]))
             const ids = Array.from(assigned.keys())
             const since = Date.now() - 30 * 86400000
             const tasks = ids.length ? Array.from(ec.entity.find('mantle.work.effort.WorkEffort').condition(cf.makeCondition('workEffortId', 'in', ids))
-                    .condition('workEffortTypeEnumId', 'WetTask').condition(cf.makeCondition('statusId', 'not-equals', 'WeCancelled', true)).list()) : []
+                    .condition('workEffortTypeEnumId', 'WetTask').condition(cf.makeCondition('statusId', 'not-equals', 'WeCancelled', true)).list())
+                    // a phone asks for all of the person's work at once: a household's only while they are in it
+                    .filter((task) => !households.isHousehold(task.organizationPartyId) || households.membershipOf(task.organizationPartyId, partyId)) : []
             // People's protected tasks are left out (impl-people P7, F22)
             // P21: and the tasks linked to a confidential case (PeopleCases.js protectedTaskIds)
             const protectedIds = new Set(tasks.length ? ec.resource.script('component://mr-mantle/service/mantle/request/PeopleCases.js')
@@ -290,7 +289,7 @@ along with this software (see the LICENSE.md file). If not, see
             const names = objectNameList ? new Set(Array.from(objectNameList).map(String)) : null
             const tool = withData ? ec.factory.getTool('ICalendar') : null
             if (withData && tool == null) { ec.message.addError('The ICalendar tool is not available'); return }
-            const millis = (value) => value == null || value === '' ? null : (value instanceof Date ? value.getTime() : (/^-?\d+$/.test(String(value)) ? Number(String(value)) : Date.parse(String(value))))
+            const {toMillis: millis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             // a projected collection (P12): its owner's events, read only
             if (String(collectionId).startsWith('projected-')) {
                 if (componentType && componentType !== 'VEVENT') return
@@ -366,7 +365,7 @@ along with this software (see the LICENSE.md file). If not, see
     <service verb="put" noun="DavObject">
         <description>Store an object a CalDAV client wrote: a calendar's event series (edit permission, not a subscription
             calendar) through store#CalendarFeedEvents by its UID, the name kept as davName; or a task in Tasks (a new one
-            made with create#SimpleTask assigned to the user). A task the user is assigned to changes through the task
+            made with create#SimpleTask, the user its owner and assignee). A task the user is assigned to changes through the task
             services, as on the screens: its name, description, priority, percent complete, start and due through
             TaskServices.update#Task, its status through set#TaskStatus along the task's status flow (get#TaskStatusFlow; Complete
             sets the resolution and the completion date), COMPLETED being Complete or Closed; a to-do reopened from Complete,
@@ -428,7 +427,7 @@ along with this software (see the LICENSE.md file). If not, see
                     const partyId = ec.user.userAccount?.partyId
                     if (!partyId) { status = 403; return }
                     const made = ec.service.sync().name('mantle.work.TaskServices.create#SimpleTask').parameters(Object.assign({}, fields,
-                        {statusId: statusOf[todo.status] || 'WeInPlanning', universalId: todo.uid || objectName.replace(/\.ics$/, ''), assignToPartyId: partyId,
+                        {statusId: statusOf[todo.status] || 'WeInPlanning', universalId: todo.uid || objectName.replace(/\.ics$/, ''), ownerPartyId: partyId, assignToPartyId: partyId,
                             priority: fields.priority || 5})).call()
                     if (ec.message.hasError()) return
                     created = true
@@ -500,7 +499,7 @@ along with this software (see the LICENSE.md file). If not, see
             // a new time for an event that holds a meeting room or equipment, checked as a move on the screens is before anything
             // is stored: a clash with another booking of it refuses the change (409)
             const moved = []
-            const millis = (value) => value == null || value === '' ? null : (value instanceof Date ? value.getTime() : (/^-?\d+$/.test(String(value)) ? Number(String(value)) : Date.parse(String(value))))
+            const {toMillis: millis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const seriesRow = Array.from(eventRows.find('mantle.work.calendar.CalendarWorkEffortDetail').condition('calendarId', collectionId).condition('universalId', uid).list())
                     .find((row) => eventRows.find('mantle.work.effort.WorkEffortRecurrenceInstance').condition('workEffortId', row.workEffortId).count() === 0) ?? null
             // an event of the calendar the user may not change (one it only shows, one its organizer or an application keeps) is
@@ -533,7 +532,7 @@ along with this software (see the LICENSE.md file). If not, see
                         return {estimatedStartDate: null, estimatedCompletionDate: null, allDayStart: startDay, allDayEnd: endDay && endDay > startDay ? endDay : null}
                     }
                     const start = millis(event.start), end = millis(event.end)
-                    return {estimatedStartDate: start == null || Number.isNaN(start) ? null : new Date(start), estimatedCompletionDate: end == null || Number.isNaN(end) ? null : new Date(end),
+                    return {estimatedStartDate: start == null ? null : new Date(start), estimatedCompletionDate: end == null ? null : new Date(end),
                         allDayStart: null, allDayEnd: null}
                 }
                 const spanOf = (workEffort) => ec.service.sync().name('mantle.work.WorkEffortServices.get#WorkEffortStartEnd')

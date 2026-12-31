@@ -73,15 +73,13 @@ const policyFields = [
     "description"
 ]
 const ruleFields = ["productCategoryId", "facilityId"]
-const {blank, textOrNull: text} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
-const dec = value => toDecimal(value ?? 0)
+const {blank, textOrNull: text, dec, unique} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const now = () => ms(ec.user.nowTimestamp)
 const partyName = partyId => lib.partyNames([partyId])[partyId] || partyId || ""
 const userName = userId => (userId ? one("moqui.security.UserAccount", {userId})?.userFullName || userId : "")
 const quorumOf = step => Math.max(1, Number(step.quorum || 1))
 const money = (value, currencyUomId) =>
     value == null ? "" : currencyUomId ? ec.l10n.formatCurrency(lib.money(value, currencyUomId), currencyUomId) : String(value)
-const unique = values => [...new Set(values.filter(Boolean))]
 
 function requirePermission(...permissions) {
     if (!permissions.some(permission => access.has(permission)))
@@ -218,6 +216,19 @@ function stepsFor(source, at = now()) {
     return {noPolicy: false, missing: false, steps}
 }
 
+// The amount a source of no limit is approved at: the lowest amount of the highest band among the rules in effect that fit it, so
+// it takes the steps the largest amounts take (zero with no band).
+function topBand(source, at = now()) {
+    let all = rulesInEffect(source.organizationPartyId, source.sourceTypeEnumId, at)
+    if (!all.length && ruleKinds[source.sourceTypeEnumId])
+        all = rulesInEffect(source.organizationPartyId, ruleKinds[source.sourceTypeEnumId], at)
+    return all
+        .filter(row => (!row.currencyUomId || row.currencyUomId === source.currencyUomId) && factsFit(row, source))
+        .reduce((top, row) => (dec(row.fromAmount).compare(top) > 0 ? dec(row.fromAmount) : top), toDecimal(0))
+}
+// A source's amount as its approvers read it: its own wording (an agreement of no limit), else the amount.
+const amountTextOf = source => source.amountText || money(source.amount, source.currencyUomId)
+
 // ===== a source on the engine =====
 // A source's kind, the id of its record (a supplier's SupplierProfile row in effect) and its revision as the request binds it.
 const kindOf = source => source.sourceTypeEnumId
@@ -277,8 +288,9 @@ function votesOf(approvalId) {
     return {votes, decisions}
 }
 // A source's approval at its revision: each step in force (its rule's approver, group, quorum, self-approval, separation and
-// expiry) with the users whose approval counts (not expired), done when they reach its quorum; the current step (the first
-// not done); complete when the request is approved; refused when it was refused at the revision; the missing policy and the
+// expiry) with the users whose approval counts (not expired), done when they reach its quorum, and whether the caller is one
+// of those who may decide it (callerDecides: one decision counts for each step of a sequence they may); the current step
+// (the first not done); complete when the request is approved; refused when it was refused at the revision; the missing policy and the
 // no-policy rule. Read from the engine: the request at the revision, else the route it would take; an amount with no record
 // from the rules themselves (stepsFor).
 function progress(source) {
@@ -286,7 +298,7 @@ function progress(source) {
     if (!recordId) {
         const plan = stepsFor(source)
         const steps = plan.steps.map(step =>
-            Object.assign({}, step, {userIds: [], done: false, eligibleCount: null, approverNames: ""})
+            Object.assign({}, step, {userIds: [], done: false, eligibleCount: null, approverNames: "", callerDecides: false})
         )
         return {
             noPolicy: plan.noPolicy,
@@ -310,6 +322,7 @@ function progress(source) {
               currencyUomId: source.currencyUomId || null
           })
     const {votes, decisions} = votesOf(approval?.approvalId)
+    const callerPartyId = ec.user.userAccount?.partyId || null
     const steps = Array.from(summary.steps || []).map(step => {
         const rule = step.approvalPolicyId ? one(POLICY, {approvalPolicyId: step.approvalPolicyId}) : null
         const userIds = step.approvalStepId ? unique(votes[step.approvalStepId] || []) : []
@@ -328,7 +341,9 @@ function progress(source) {
             userIds,
             done: !!step.done,
             approverNames: step.approverNames || "",
-            eligibleCount: step.done ? null : Array.from(step.approverPartyIds || []).length
+            eligibleCount: step.done ? null : Array.from(step.approverPartyIds || []).length,
+            callerDecides: !step.done && Array.from(step.approverPartyIds || []).includes(callerPartyId),
+            unresolved: !step.done && !!step.unresolved
         }
     })
     const statusId = approval ? summary.statusId : null
@@ -458,9 +473,29 @@ function orderSource(po) {
             (!!partyId && order.enteredByPartyId === partyId) || orderAuthors(order).includes(userId)
     }
 }
+// What an organization buys from a supplier on: the profile fields an approval covers.
+const supplierTerms = ["settlementTermId", "isSelfBilling", "currencyUomId", "incotermEnumId"]
+// Who wrote a supplier's profile since its last approval: who started each profile row after it, up to the row given. A row that
+// only records a decision or a suspension (another status, the terms as they were) is no writing: who refused a supplier or
+// suspended it may approve it once it is submitted again.
+function supplierAuthors(profileRows, current) {
+    if (!current) return []
+    let authors = []
+    let previous = null
+    for (const row of profileRows.slice().sort((a, b) => (ms(a.fromDate) ?? 0) - (ms(b.fromDate) ?? 0))) {
+        const changedStatus = !!previous && (row.approvalStatusId || null) !== (previous.approvalStatusId || null)
+        const sameTerms = !!previous && supplierTerms.every(field => (row[field] ?? null) === (previous[field] ?? null))
+        const decision = changedStatus && sameTerms && ["SupaApproved", "SupaRejected", "SupaSuspended"].includes(row.approvalStatusId)
+        if (decision && row.approvalStatusId === "SupaApproved") authors = []
+        else if (!decision) authors.push(row.createdByUserId)
+        if (row.supplierProfileId === current.supplierProfileId) break
+        previous = row
+    }
+    return unique(authors)
+}
 // A supplier as a source of an organization: its record is its profile row in effect, its revision the count of its profile
-// rows (each change starts one), and the user who submitted it is the one who started the profile row in effect (or the
-// profile row given: the hook's).
+// rows (each change starts one), and its authors those of the profile since its last approval (supplierAuthors; of the profile
+// row given, the hook's).
 function supplierSource(organizationPartyId, supplierPartyId, profileRow = null) {
     const profileRows = rows(PROFILE, {organizationPartyId, supplierPartyId})
     const current = profileRow || lib.rowInEffect(profileRows)
@@ -479,8 +514,8 @@ function supplierSource(organizationPartyId, supplierPartyId, profileRow = null)
         statusId: current?.approvalStatusId || null,
         label: "supplier " + partyName(supplierPartyId),
         sourceText: "supplier " + partyName(supplierPartyId),
-        authors: () => (current?.createdByUserId ? [current.createdByUserId] : []),
-        submittedBy: userId => !!current && current.createdByUserId === userId
+        authors: () => supplierAuthors(profileRows, current),
+        submittedBy: userId => supplierAuthors(profileRows, current).includes(userId)
     }
 }
 // A source rebuilt from the record of its kind (the hook's: it runs with no caller scope), or null.
@@ -535,7 +570,7 @@ function messageOf(source) {
         organizationName: partyName(source.organizationPartyId),
         supplierPartyId: source.supplierPartyId,
         supplierName: partyName(source.supplierPartyId),
-        amountText: money(source.amount, source.currencyUomId),
+        amountText: amountTextOf(source),
         currencyUomId: source.currencyUomId
     }
     if (source.sourceEntityName === ORDER) message.orderId = source.sourceId
@@ -581,6 +616,17 @@ function clearNotices(source) {
     const recordId = recordIdOf(source)
     if (!recordId) return 0
     return engine().recordChanged(kindOf(source), recordId, {recordEntityName: recordEntities[kindOf(source)], always: true})
+}
+// A purchase order approved by approve#Order itself, as the buying policy allows with its approval gate off: the request that waits
+// has nothing left to decide, so it closes and its notices are read. One decided through its steps is closed already.
+function orderApproved(orderId) {
+    if (one(ORDER, {orderId})?.statusId !== "OrderApproved") return 0
+    if (!rows("mantle.order.OrderPart", {orderId}).some(part => orders().isPurchasePart(part))) return 0
+    return engine().recordChanged("PasOrder", String(orderId), {
+        recordEntityName: ORDER,
+        always: true,
+        reason: "The order was approved without it"
+    })
 }
 // A source's earlier revisions decided no longer (a key field changed): their requests waiting superseded and an approval
 // voided, with the reason. Answers how many it closed.
@@ -667,8 +713,9 @@ function revisionChanged(p) {
         reason: "Revision " + revision
     })
     // a placed order's approvers are sent the new revision: its earlier decisions no longer count, and an earlier notice would
-    // be refused as stale
-    if (order.statusId === "OrderPlaced")
+    // be refused as stale. Not while a refusal rejects the order (PurchaseOrders.js rejecting): that cancels the lines, which counts
+    // a revision while the order is placed still, and nobody is asked about that one
+    if (order.statusId === "OrderPlaced" && !ec.context.sharedMap["PurchaseRejection:" + p.orderId])
         notify(
             orderSource({
                 orderId: String(p.orderId),
@@ -952,6 +999,7 @@ function stepRows(source, state) {
             approvedByText: step.userIds.map(userName).join(", "),
             eligibleText: eligible ? eligible.map(user => userName(user.userId)).join(", ") : step.approverNames,
             eligibleCount: eligible ? eligible.length : step.eligibleCount,
+            callerDecides: step.callerDecides,
             separateApprover: step.separateApprover === "Y",
             selfApprovalText:
                 step.selfApprovalAllowed === "Y"
@@ -1006,6 +1054,8 @@ function preview(p) {
     const userId = ec.user.userId,
         partyId = ec.user.userAccount?.partyId || null
     const refusal = source.sourceId && state.current ? refusalFor(source, state, userId, partyId) : null
+    // a step whose approvers may not decide this source (its author is the one named) waits for its rule to change
+    const stuck = refusal && state.current.unresolved
     return {
         preview: {
             sourceEntityName: source.sourceEntityName,
@@ -1013,7 +1063,7 @@ function preview(p) {
             sourceRevision: source.revision,
             organizationPartyId: source.organizationPartyId,
             organizationName: partyName(source.organizationPartyId),
-            amountText: money(source.amount, source.currencyUomId),
+            amountText: amountTextOf(source),
             currencyUomId: source.currencyUomId,
             noPolicy: state.noPolicy,
             missing: state.missing,
@@ -1021,13 +1071,23 @@ function preview(p) {
                 ? "No approval policy of " +
                   partyName(source.organizationPartyId) +
                   " covers " +
-                  money(source.amount, source.currencyUomId)
+                  amountTextOf(source)
                 : "",
             complete: state.complete,
             refused: state.refused,
             currentStepText: state.current ? stepText(state, state.current) : "",
             canDecide: !!state.current && !state.refused && access.has("PURCHASE_APPROVE") && !refusal,
-            refusalText: refusal ? refusal[1] : "",
+            refusalText: stuck
+                ? "No one may decide step " +
+                  state.current.sequenceNum +
+                  " (" +
+                  approverText(state.current) +
+                  "): it waits until the approval policy of " +
+                  partyName(source.organizationPartyId) +
+                  " names another approver"
+                : refusal
+                  ? refusal[1]
+                  : "",
             stepRows: stepRows(source, state),
             budgetResult: budget.result,
             budgetRows: budget.budgetRows
@@ -1070,8 +1130,8 @@ function submitSupplier(p) {
 function notifyNewSupplier(organizationPartyId, supplierPartyId) {
     return notify(supplierSource(organizationPartyId, supplierPartyId))
 }
-// decide#SupplierApproval: a Pending supplier's step decided at its revision; the last step's approval sets it Approved, a
-// refusal (with its reason) Rejected.
+// decide#SupplierApproval: a Pending supplier's step decided at its revision, which the approver names; the last step's
+// approval sets it Approved, a refusal (with its reason) Rejected.
 function decideSupplier(p) {
     const {organizationPartyId, supplierPartyId} = supplierOf(p, "PURCHASE_APPROVE")
     const decision = String(p.decision || "approve")
@@ -1082,7 +1142,12 @@ function decideSupplier(p) {
     const source = supplierSource(organizationPartyId, supplierPartyId)
     if (source.statusId !== "SupaPending")
         denied("NOT_PENDING", partyName(supplierPartyId) + " is not waiting for approval; submit it first")
-    if (!blank(p.sourceRevision) && Number(p.sourceRevision) !== source.revision)
+    if (blank(p.sourceRevision))
+        denied(
+            "REVISION_REQUIRED",
+            "Reload the profile of " + partyName(supplierPartyId) + " and try again (revision " + source.revision + ")"
+        )
+    if (Number(p.sourceRevision) !== source.revision)
         denied(
             "STALE_REVISION",
             partyName(supplierPartyId) + "'s profile is at revision " + source.revision + "; review it again"
@@ -1285,10 +1350,12 @@ const operations = {
     stepText,
     notify,
     clearNotices,
+    orderApproved,
     supersede,
     historyRows,
     refusedAtRevision,
     rulesInEffect,
+    topBand,
     notifyNewSupplier,
     reserveBudget,
     execute: (op, parameters) => {

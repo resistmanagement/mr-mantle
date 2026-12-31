@@ -782,7 +782,8 @@ feature("a price changed after the reservation is refused at the payment's start
             operationId: key()
         })
         const payment = row("mantle.account.payment.Payment", {paymentId: reservationOf(reserved.reference).paymentId})
-        return {shown, stale, paymentsAfterStale, missingKey, reshown, started, payment}
+        const [line] = rows("mantle.order.OrderItem", {orderId: payment.orderId, productId: prefix + "_SEAT_P"})
+        return {shown, stale, paymentsAfterStale, missingKey, reshown, started, payment, line}
     },
     then(r) {
         !!r.shown.priceKey && r.shown.amountDueText.includes("40")
@@ -792,6 +793,7 @@ feature("a price changed after the reservation is refused at the payment's start
         r.reshown.priceKey != r.shown.priceKey && r.reshown.amountDueText.includes("50")
         r.started.payment.paymentState == "pending"
         toDecimal(r.payment.amount).eq(toDecimal("53.00"))
+        r.line.priceSource == "product-price"
     }
 })
 
@@ -1178,7 +1180,7 @@ feature(
                 registrationId: two.eventRegistrationId,
                 expectedRevision: read.registration.revision,
                 reason: "Organizer moved the date",
-                refundPercent: "100"
+                refundPercent: "33.3"
             })
             const override = rows("mantle.work.registration.EventRegistrationAction", {
                 eventRegistrationId: two.eventRegistrationId,
@@ -1189,7 +1191,7 @@ feature(
             const changed = as(users.manager, E + "store#RegistrationOffer", {
                 eventRegistrationOfferId: ids.terms.eventRegistrationOfferId,
                 expectedRevision: entityRevisionOf("mantle.work.registration.EventRegistrationOffer", offerKeys),
-                refundPercent: "25"
+                refundPercent: "16.1"
             })
             const badPercent = as(users.manager, E + "store#RegistrationOffer", {
                 eventRegistrationOfferId: ids.terms.eventRegistrationOfferId,
@@ -1237,10 +1239,10 @@ feature(
             r.threeAfter.refundStatusId == "ErfNone" && toDecimal(r.threeAfter.refundPercent).eq(toDecimal("0"))
             r.read.termsRefundPercent != null && toDecimal(r.read.termsRefundPercent).eq(toDecimal("0"))
             r.staff.refusal == "" &&
-                toDecimal(r.staff.refundPercent).eq(toDecimal("100")) &&
+                toDecimal(r.staff.refundPercent).eq(toDecimal("33.3")) &&
                 r.staff.refundStatusId == "ErfRequested"
             r.override.length == 1 && r.override[0].reason.includes("Organizer moved the date")
-            r.refunds == "21.2,42.4"
+            r.refunds == "14.12,21.2"
             r.changed.refusal == "" && r.termsRevision == 1
             code(r.badPercent) == "REFUND_INVALID"
         }
@@ -1517,7 +1519,8 @@ feature("a typed address attaches no reservation or attendee to the directory pa
             ec.message.popErrors()
             login("john.doe")
         }
-        return {known, guest, own, typed: reservationOf(typed.reference), completed, typedPlaces, mine: reservationOf(mine.registration.reference)}
+        return {known, guest, own, typed: reservationOf(typed.reference), completed, typedPlaces, mine: reservationOf(mine.registration.reference),
+            capabilities: rows("mantle.party.ExternalAccessCapability", {recordType: "EventRegistration", recordId: typed.reference})}
     },
     then(r) {
         r.completed.registration.state == "confirmed"
@@ -1527,7 +1530,8 @@ feature("a typed address attaches no reservation or attendee to the directory pa
         r.typedPlaces[0].attendeePartyId == r.typed.buyerPartyId
         r.typedPlaces[1].attendeePartyId != r.guest && r.typedPlaces[1].attendeePartyId != r.typed.buyerPartyId
         emailOf(r.typedPlaces[1].attendeePartyId) == "guest.known@mkrg.example.test"
-        rows("mantle.party.ExternalAccessCapability", {recordId: r.typed.eventReservationId}).every(cap => cap.partyId == r.typed.buyerPartyId)
+        r.capabilities.length > 0
+        r.capabilities.every(cap => cap.partyId == r.typed.buyerPartyId)
         r.mine.buyerPartyId == r.own
     }
 })

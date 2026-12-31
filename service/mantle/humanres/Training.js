@@ -86,8 +86,7 @@ const sessionCap = 2000
 const reminderMinutes = 1440
 
 const ms = lib.ms
-const nowMs = () => ms(ec.user.nowTimestamp)
-const {text, yes: flag} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {text, yes: flag, nowMillis: nowMs} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const given = value => value != null
 const unique = people.unique
 const stampOf = row => String(ms(row?.lastUpdatedStamp) ?? 0)
@@ -506,9 +505,7 @@ function getTraining(p) {
             let answers = []
             if (full && row.formResponseId) {
                 const response = one("moqui.screen.form.FormResponse", {formResponseId: row.formResponseId})
-                const responseMap = {}
-                for (const answer of rows("moqui.screen.form.FormResponseAnswer", {formResponseId: row.formResponseId}))
-                    responseMap[answer.fieldName] = answer.valueText
+                const responseMap = forms().answerMapOf(row.formResponseId)
                 answers = response ? forms().answersOf(row.formId, response.responseDate, responseMap) : []
             }
             return {

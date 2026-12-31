@@ -63,14 +63,18 @@ const policyFields = [
 ]
 const minuteMs = 60 * 1000
 
-const {blank, textOrNull: text, yes: flag, statusText, enumText} = ec.resource.script(
-    "component://framework/service/org/moqui/ScriptLib.js"
-)
-const nowMs = () => ms(ec.user.nowTimestamp)
+const {
+    blank,
+    textOrNull: text,
+    yes: flag,
+    statusText,
+    enumText,
+    nowMillis: nowMs,
+    unique
+} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const stamp = millis => (millis == null ? null : new Date(millis))
 const dateText = value => (value == null || value === "" ? "" : lib.dateText(value))
 const number = value => (value == null || value === "" ? null : Number(String(value)))
-const unique = list => Array.from(new Set(list.filter(Boolean)))
 const openAt = lib.active
 const uomText = uomId => (uomId ? one("moqui.basic.Uom", {uomId})?.abbreviation || uomId : "")
 const numberText = value => (value == null ? "" : String(Number(String(value))))
@@ -477,7 +481,14 @@ function transcribeVoiceNote(p) {
             ec.service
                 .sync()
                 .name("org.moqui.call.SpeechServices.transcribe#Audio")
-                .parameters({audioLocation: location, mediaType, purpose: "maintenanceCheck:" + check.workEffortCheckId, timeoutSeconds: 60})
+                .parameters({
+                    audioLocation: location,
+                    mediaType,
+                    // whose voice it is: a guarded account's is not transcribed, whoever asks
+                    speakerUserIdList: [check.userId],
+                    purpose: "maintenanceCheck:" + check.workEffortCheckId,
+                    timeoutSeconds: 60
+                })
                 .disableAuthz()
                 .call() || {}
     } catch (error) {

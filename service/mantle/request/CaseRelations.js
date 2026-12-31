@@ -51,9 +51,14 @@ const dayMs = 86400000
 const maxSources = 10
 const runningStates = ["SlsRunning", "SlsPaused"]
 
-const {blank, textOrNull: text, statusText, enumText} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {
+    blank,
+    textOrNull: text,
+    statusText,
+    enumText,
+    nowMillis: nowMs
+} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const now = () => ec.user.nowTimestamp
-const nowMs = () => Number(ms(ec.user.nowTimestamp))
 const stamp = millis => (millis == null ? null : new Date(Number(millis)))
 const msOf = value => (value == null || value === "" ? null : Number(ms(value)))
 const L = words => ec.l10n.localize(words)
@@ -223,7 +228,12 @@ function opens(request) {
     if (!request) return false
     const assigneePartyId = cases.roleParty(cases.partiesOf(request.requestId), "Assignee")
     return (
-        queueAccess.canWork(cases.queueOf(request.requestCategoryId)?.queue, request.organizationPartyId, assigneePartyId) &&
+        queueAccess.canWork(
+            cases.queueOf(request.requestCategoryId)?.queue,
+            request.organizationPartyId,
+            assigneePartyId,
+            request.requestCategoryId
+        ) &&
         ec.resource.script("component://mr-mantle/service/mantle/request/RequestScope.js").visible(request)
     )
 }

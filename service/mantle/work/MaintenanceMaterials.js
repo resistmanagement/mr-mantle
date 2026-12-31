@@ -48,8 +48,7 @@ const closedStatuses = ["WeClosed", "WeCancelled"]
 const stockTypes = ["AstTpInventory", "AstTpSupplies"]
 const stockOptionLimit = 20
 
-const {blank, textOrNull: text, yes: flag} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
-const dec = value => toDecimal(value ?? 0)
+const {blank, textOrNull: text, yes: flag, dec} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const zero = () => toDecimal(0)
 const num = value => (value == null || value === "" ? 0 : Number(String(value)))
 const qty = value => (value == null ? null : dec(value).compare(0) === 0 ? "0" : String(dec(value).toNumber()))
@@ -100,8 +99,8 @@ function requireExecute(userScope, workEffortId) {
 
 // ===== the charge of a work order (store#MaintenanceWorkOrder's cost centre and project, design §3 "Charging a project") =====
 // The fields to write: a cost centre (the organization or an internal organization rolling up to it) and a project (a project of
-// the organization); empty clears one; VALUE_INVALID otherwise.
-function chargeFields(p, organizationPartyId) {
+// the organization that the user sees, or the one the work has); empty clears one; VALUE_INVALID otherwise.
+function chargeFields(p, organizationPartyId, currentProjectId = null) {
     const fields = {}
     if (p.costCenterId != null) {
         const costCenterId = text(p.costCenterId)
@@ -121,7 +120,8 @@ function chargeFields(p, organizationPartyId) {
         const projectWorkEffortId = text(p.projectWorkEffortId)
         if (projectWorkEffortId) {
             const project = one(WORK, {workEffortId: projectWorkEffortId})
-            if (!project || project.workEffortTypeEnumId !== "WetProject" || project.ownerPartyId !== organizationPartyId)
+            const chosen = projectWorkEffortId === currentProjectId || maintenanceAccess.seenProjects([projectWorkEffortId]).size
+            if (!project || project.workEffortTypeEnumId !== "WetProject" || project.ownerPartyId !== organizationPartyId || !chosen)
                 denied("VALUE_INVALID", "Project " + projectWorkEffortId + " is not one of the organization's")
         }
         fields.projectWorkEffortId = projectWorkEffortId
@@ -131,12 +131,11 @@ function chargeFields(p, organizationPartyId) {
 // The charge as get#MaintenanceWorkOrder shows it.
 function chargeOf(order) {
     const names = lib.partyNames([order.costCenterId])
-    const project = order.projectWorkEffortId ? one(WORK, {workEffortId: order.projectWorkEffortId}) : null
     return {
         costCenterId: order.costCenterId || null,
         costCenterName: order.costCenterId ? names[order.costCenterId] || order.costCenterId : "",
         projectWorkEffortId: order.projectWorkEffortId || null,
-        projectName: project ? project.workEffortName || project.workEffortId : ""
+        projectName: maintenanceAccess.projectName(order.projectWorkEffortId)
     }
 }
 
@@ -159,11 +158,11 @@ function suggestionsOf(order, plannedProductIds) {
         quantity: qty(row.quantity ?? 1)
     }))
 }
-// The stock a line may be issued from: available inventory of the product owned by the work's organization, in a facility of
-// the caller's (the posting guard's scope), the line's source facility first.
+// The stock a line may be issued from: available inventory of the product owned by the work's organization, in a facility that
+// the posting reaches (stockScope), the line's source facility first.
 function stockOptionsFor(products, organizationPartyId, sourceFacilities) {
     if (!products.length) return {}
-    const stockScope = facilityScope.scope("MAINTENANCE")
+    const stockScope = posting.stockScope("MAINTENANCE")
     const assets = Array.from(
         find(ASSET)
             .condition("productId", "in", products)
@@ -366,9 +365,9 @@ function read(p) {
 }
 
 // ===== store#MaintenanceMaterial =====
-function requirePart(productId) {
+function requirePart(userScope, productId) {
     const product = productId ? one(PRODUCT, {productId}) : null
-    if (!product) denied("VALUE_INVALID", "Choose the part")
+    if (!product || !facilityScope.ownsProduct(userScope, product)) denied("VALUE_INVALID", "Choose the part")
     return product
 }
 function store(p) {
@@ -406,7 +405,7 @@ function store(p) {
         return {workEffortId: node.workEffortId, addedProductIds: added}
     }
     const productId = text(p.productId)
-    requirePart(productId)
+    requirePart(userScope, productId)
     const remove = flag(p.remove)
     const quantity = blank(p.estimatedQuantity) ? null : dec(p.estimatedQuantity)
     if (!remove && (quantity == null || quantity.compare(0) <= 0)) denied("QUANTITY_INVALID", "Give a quantity above zero")
@@ -465,7 +464,7 @@ function issuePlan(p) {
     if (quantity.compare(0) <= 0) denied("QUANTITY_INVALID", "Give a quantity above zero")
     if (order.assetId && order.assetId === text(p.assetId)) denied("NOT_STOCK", "The equipment under repair is not a spare part")
     // inventory or supplies (posting.stock refuses equipment, NOT_STOCK)
-    const asset = posting.stock(posting.scope(), p.assetId, quantity)
+    const asset = posting.stock(posting.stockScope("MAINTENANCE"), p.assetId, quantity)
     if (!stockTypes.includes(asset.assetTypeEnumId))
         denied(
             "NOT_STOCK",
@@ -570,7 +569,7 @@ function returnPlan(p) {
             "QUANTITY_EXCEEDS_ISSUED",
             "Only " + qty(returnable) + " of issuance " + issuance.assetIssuanceId + " is left to return"
         )
-    const stockScope = posting.scope()
+    const stockScope = posting.stockScope("MAINTENANCE")
     const source = find(ASSET, {assetId: issuance.assetId}).forUpdate(true).one()
     if (!source) denied("RECORD_UNAVAILABLE", "Asset " + issuance.assetId + " is not available")
     let target, intoOriginal

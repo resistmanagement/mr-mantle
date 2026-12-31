@@ -60,6 +60,23 @@ spec({
         ids.event = event.workEffortId
         system(() => {
             make("mantle.work.registration.RegistrationEvent", {workEffortId: ids.event, organizationPartyId: orgA})
+            // its published offer of twelve seats, with one place confirmed, one held that has run out and one cancelled
+            const offerId = prefix + "_OFFER"
+            const occurrenceStart = ec.entity.find("mantle.work.effort.WorkEffort").condition({workEffortId: ids.event}).one().estimatedStartDate
+            make("mantle.work.registration.EventRegistrationOffer", {
+                eventRegistrationOfferId: offerId,
+                workEffortId: ids.event,
+                occurrenceStart,
+                occurrenceEnd: new Date(Date.now() + 5 * dayMs + 2 * 3600000),
+                organizationPartyId: orgA,
+                statusId: "EroPublished",
+                totalSeats: 12
+            })
+            const place = (statusId, more) =>
+                make("mantle.work.registration.EventRegistration", Object.assign({eventRegistrationOfferId: offerId, statusId}, more))
+            place("EvrConfirmed")
+            place("EvrHeld", {holdExpireDate: new Date(Date.now() - 3600000)})
+            place("EvrCancelled")
             const send = (campaignSendId, marketingCampaignId, organizationPartyId, sendName, scheduledDate) =>
                 make("mantle.marketing.campaign.CampaignSend", {
                     campaignSendId,
@@ -100,7 +117,7 @@ feature("the calendar shows the organization's campaign window, scheduled send a
         kinds["campaign|" + ids.campaign].endDay == day(Date.now() + 10 * dayMs)
         kinds["campaign|" + ids.campaign].endText == day(Date.now() + 11 * dayMs)
         kinds["send|" + prefix + "_SEND"].allDay == false
-        kinds["send|" + prefix + "_SEND"].title == "Send: Calendar newsletter"
+        kinds["send|" + prefix + "_SEND"].title == "Campaign send: Calendar newsletter"
         kinds["send|" + prefix + "_SEND"].stateText.length > 0
         Object.values(kinds).some(item => item.kind === "event" && item.workEffortId === ids.event)
         // another organization's campaign and send are not in the author's calendar, and its organization is refused
@@ -156,7 +173,7 @@ feature("the Campaign calendar collection: listed for MARKETING_VIEW, the same i
         !analyst.includes("projected-MarketingCampaigns")
         collection.readOnly == true
         data.includes("Campaign: Calendar spring")
-        data.includes("Send: Calendar newsletter")
+        data.includes("Campaign send: Calendar newsletter")
         data.includes("Calendar workshop")
         !data.includes("Calendar other")
         !data.includes("@")
@@ -175,6 +192,10 @@ feature("Home's Upcoming answers its events and publication dates from the calen
         Array.from(upcoming.rows).some(
             row => row.recordId === ids.event && row.route === "marketingEvent" && row.title === "Calendar workshop"
         )
+        // the places taken and the seats, as numbers; none where nothing is registered for
+        const event = Array.from(upcoming.rows).find(row => row.recordId === ids.event)
+        event.registeredCount === 1 && event.capacity === 12
+        Array.from(upcoming.rows).every(row => row === event || row.capacity == null)
         !Array.from(upcoming.rows).some(row => String(row.title).includes("Calendar other"))
         Array.from(upcoming.rows).some(row => row.recordId === ids.endsToday && row.kind === "Campaign ends")
     }

@@ -8,7 +8,8 @@
 //   or administers every project, changes it.
 // - An employee's pay rate is their employer's payroll's: read and set with the payroll permissions by one who works at the
 //   employer (reachedEmployers, asked by get#PayRateAccess), on any project, and never one's own. A rate in effect in an
-//   employment stays the employer's when it ends (payRates); one that begins later is a contractor's.
+//   employment stays the employer's when it ends (payRates); one that begins later is a contractor's. Of a person with several
+//   employers it names the one it is of (payEmployer).
 // - A costing rate has its own rule (CostingRates.js).
 // A system administrator reads and changes every one; a Mantle service beneath and a call with authorization off pass.
 const lib = ec.resource.script("component://mr-mantle/service/mantle/ledger/EntityLib.js")
@@ -16,6 +17,8 @@ const {access, denied, find, one, personCall, rows} = lib
 const {blank, uncheckedCall, unique} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 
 const EFFORT = "mantle.work.effort.WorkEffort"
+const RELATIONSHIP = "mantle.party.PartyRelationship"
+const EMPLOYMENT = "mantle.humanres.employment.Employment"
 const WORKER = "RaprVendor"
 const COST = "RaprCost"
 const restricted = ["WevRestricted", "WevConfidential"]
@@ -96,7 +99,8 @@ function requireRate(rate, {employeePay = false, changed = false} = {}) {
 }
 const isWorker = rate => rate.ratePurposeEnumId === WORKER && !!rate.partyId
 // Whose pay the rates (RateAmount rows, or what a new one holds) are, asked once for a list: of a rate of the list, whether it is an
-// employee's, and whether the user may not read (hidden) or set it (locked), by the time it is in effect (get#PayRateAccess).
+// employee's, whether the user may not read (hidden) or set it (locked), and whether it is their own pay, which another payroll
+// editor sets and ends (own), by the time it is in effect (get#PayRateAccess).
 function payRates(rates) {
     const keys = new Map(Array.from(rates).map((rate, index) => [rate, String(index)]))
     const entryList = Array.from(keys).filter(([rate]) => isWorker(rate))
@@ -110,7 +114,7 @@ function payRates(rates) {
             return found.has(keys.get(rate))
         }
     }
-    return {employee: among("employeeKeys"), hidden: among("hiddenKeys"), locked: among("lockedKeys")}
+    return {employee: among("employeeKeys"), hidden: among("hiddenKeys"), locked: among("lockedKeys"), own: among("ownKeys")}
 }
 // Whether a person's call is told what the worker of a time entry is paid (partyId, date: the entry's): an employee's pay by who
 // reads it on that date (get#PayRateAccess), anyone else's by who manages money. The rate itself is read past the user's filters.
@@ -141,11 +145,37 @@ function workerRates(organizationIds) {
     }
     return found
 }
+// Whether a person's call is told a rate of the purpose on the date: what a worker (partyId) is paid by readsWorkerRate, what a
+// client pays, a worker's rate of nobody by name and a costing rate by who Rates shows them to (check#RateAccess).
+function readsRate(ratePurposeEnumId, partyId, date) {
+    if (passes()) return true
+    if (ratePurposeEnumId === WORKER && partyId) return readsWorkerRate(partyId, date)
+    const may = ask("mantle.work.ProjectBillingServices.check#RateAccess", {need: "none"})
+    return !!(ratePurposeEnumId === COST ? may.cost : ratePurposeEnumId === WORKER ? may.worker : may.client)
+}
 // The organization of a person's new rate of no project that names none: their only one.
 function defaultOrganization() {
     if (passes()) return null
     const {all, orgIds} = scopeOf()
     return !all && orgIds.length === 1 ? orgIds[0] : null
+}
+
+// Of a person with several employers in the time of a pay rate, those whose pay the user sets: such a rate names one of them, as a pay
+// run takes the newest rate that names its employer or none (PayrollRuns.js). Empty for a person with one employer, whose rate stays
+// for the time of every organization.
+function payEmployers(rate) {
+    const {overlaps} = ec.resource.script("component://mr-mantle/service/mantle/PeriodGuard.js")
+    const during = rows(RELATIONSHIP, {fromPartyId: rate.partyId, relationshipTypeEnumId: "PrtEmployee"}).filter(
+        row => overlaps(row, rate) && one(EMPLOYMENT, {partyRelationshipId: row.partyRelationshipId})
+    )
+    const ids = unique(during.map(row => row.toPartyId))
+    return ids.length > 1 ? [...reachedEmployers(ids)] : []
+}
+// The employer of an employee's new pay rate that names none, null for every organization's.
+function payEmployer(rate) {
+    const employerIds = payEmployers(rate)
+    if (employerIds.length > 1) denied("ORGANIZATION_REQUIRED", "Choose the employer whose pay rate it is")
+    return employerIds[0] || null
 }
 
 // Of the rates (RateAmount rows), those the user reads, each a map with canChange. may: check#RateAccess's answer, by which the
@@ -163,10 +193,9 @@ function readable(rates, may) {
         for (const row of Array.from(find(EFFORT).condition("workEffortId", "in", effortIds).list()))
             efforts.set(row.workEffortId, row)
     const scope = scopeOf()
-    const me = ec.user.userAccount?.partyId
     const canChange = rate => {
         if (rate.ratePurposeEnumId === COST) return costing.get(rate.rateAmountId)
-        if (pay.employee(rate)) return !pay.locked(rate) && rate.partyId !== me
+        if (pay.employee(rate)) return !pay.locked(rate) && !pay.own(rate)
         return !!may.client && (!!rate.workEffortId || !!rate.organizationPartyId || scope.everywhere())
     }
     const shown = rate => {
@@ -179,4 +208,15 @@ function readable(rates, may) {
     return list.filter(shown).map(rate => Object.assign({}, rate.getMap ? rate.getMap() : rate, {canChange: canChange(rate)}))
 }
 
-;({reachedEmployers, requireRate, payRates, readsWorkerRate, workerRates, defaultOrganization, readable})
+;({
+    reachedEmployers,
+    requireRate,
+    payRates,
+    readsWorkerRate,
+    readsRate,
+    workerRates,
+    defaultOrganization,
+    payEmployers,
+    payEmployer,
+    readable
+})

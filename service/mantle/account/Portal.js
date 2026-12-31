@@ -223,11 +223,21 @@ function operate(paymentId, operation, again) {
     ec.logger.error("The gateway refused to " + operation + " portal payment " + paymentId + ": " + paymentGatewayResponse.reasonMessage)
     return true
 }
-// Look the gateway up for a pending portal payment, under its lock, and capture or release an authorization: the outcome is the
-// gateway's, never what the payer's browser carries back. An attempt that failed without an answer is cancelled. {statusId,
-// failed}: failed when the gateway refused that.
+// Look the gateway up for a pending portal payment, in a transaction of its own, then capture or release an authorization under the
+// payment's lock: the outcome is the gateway's, never what the payer's browser carries back. An attempt that failed without an
+// answer is cancelled. {statusId, failed}: failed when the gateway refused that.
 function refresh({paymentId, again}) {
-    const payment = find(P, {paymentId}).forUpdate(true).one()
+    const before = one(P, {paymentId})
+    const wasThere = pending(before) && atGateway(before)
+    if (wasThere && !(stands(before) && !gatewaySends().unrecorded(paymentId)))
+        asPortalPayment(paymentId, () => {
+            try {
+                lib.entityLib.probe("mantle.account.PaymentServices.get#SinglePaymentGatewayDetails", {paymentId})
+            } catch (error) {
+                ec.logger.warn("Invoice payment " + paymentId + " lookup failed: " + String(error.message).split("\n")[0])
+            }
+        })
+    const payment = lockedToFinish(paymentId)
     let failed = false
     const settled = () => ({statusId: settle(paymentId).statusId, failed})
     if (!pending(payment)) return settled()
@@ -235,24 +245,27 @@ function refresh({paymentId, again}) {
         end(paymentId)
         return settled()
     }
-    if (!atGateway(payment)) return settled()
+    if (!atGateway(payment)) {
+        // the gateway says it has nothing of it any more (it expired there)
+        if (wasThere) end(paymentId)
+        return settled()
+    }
     asPortalPayment(paymentId, () => {
         if (stands(payment) && !gatewaySends().unrecorded(paymentId)) {
             failed = giveBack(paymentId, again)
             return
         }
-        try {
-            call("mantle.account.PaymentServices.get#SinglePaymentGatewayDetails", {paymentId})
-        } catch (error) {
-            ec.message.clearErrors()
-            ec.logger.warn("Invoice payment " + paymentId + " lookup failed: " + String(error.message).split("\n")[0])
-        }
-        if (one(P, {paymentId}).statusId === "PmntAuthorized") failed = finish(paymentId, again)
+        if (payment.statusId === "PmntAuthorized") failed = finish(paymentId, again)
     })
-    // the gateway says it has nothing of it any more (it expired there)
+    // nor once an approval is given back
     const after = one(P, {paymentId})
     if (pending(after) && !atGateway(after)) end(paymentId)
     return settled()
+}
+// The payment with its row locked, after its organization (OrderLocks.js) unless it still waits for its payer.
+function lockedToFinish(paymentId) {
+    if (one(P, {paymentId}).statusId !== "PmntPromised") gatewaySends().organizationsFirst(paymentId, "capture")
+    return find(P, {paymentId}).forUpdate(true).one()
 }
 // refresh for a page, in a transaction of its own: a payment whose gateway cannot be asked, or whose capture fails, stays as it
 // is, and the page still shows it.
@@ -285,26 +298,33 @@ function getInvoice(p) {
         capabilities: {canPay: !!gatewayId && toDecimal(view.due).compare(0) > 0, canShare: checked.via === "contact"}
     }
 }
-// The invoices of the customers the signed-in user is a Billing contact of, from the organization the site serves.
-function findInvoices(p) {
-    const organizationPartyId = served(p.siteId, "billing")
-    if (!ec.user.userId) fail("AuthenticationRequired", "Sign in to see your invoices")
-    // Shop P6 (R-SHP-W06): the account's own party through the self relationship beside its contact grants
+// The customers of the organization the signed-in account reads the invoices of: those it is a Billing contact of and (Shop P6,
+// R-SHP-W06) its own party through the self relationship.
+function billedParties(organizationPartyId) {
     const own = ec.user.userAccount?.partyId
-    const parties = access
+    return access
         .contactParties(organizationPartyId, "billing")
         .concat(own && access.selfOf(own) ? [own] : [])
         .filter((partyId, index, all) => all.indexOf(partyId) === index)
+}
+// The issued invoices of the organization to these customers: the one filter of the list and of every count beside it.
+const invoicesOf = (organizationPartyId, parties) =>
+    find("mantle.account.invoice.InvoiceAndOrganization", {organizationPartyId, direction: "receivable"})
+        .condition("fromPartyId", organizationPartyId)
+        .condition("toPartyId", "in", parties)
+        .condition("statusId", "in", issued)
+// How many of them are still to be paid (invoiceView's Open).
+const openInvoiceCount = (organizationPartyId, parties) =>
+    Number(invoicesOf(organizationPartyId, parties).condition("unpaidTotal", "greater-than", 0).count())
+const signInToInvoices = () => fail("AuthenticationRequired", "Sign in to see your invoices")
+// The invoices of the customers the signed-in user is a Billing contact of, from the organization the site serves.
+function findInvoices(p) {
+    const organizationPartyId = served(p.siteId, "billing")
+    if (!ec.user.userId) signInToInvoices()
+    const parties = billedParties(organizationPartyId)
     if (!parties.length) return {invoiceList: []}
     const list = Array.from(
-        find("mantle.account.invoice.InvoiceAndOrganization", {organizationPartyId, direction: "receivable"})
-            .condition("fromPartyId", organizationPartyId)
-            .condition("toPartyId", "in", parties)
-            .condition("statusId", "in", issued)
-            .orderBy("-invoiceDate")
-            .orderBy("invoiceId")
-            .limit(50)
-            .list()
+        invoicesOf(organizationPartyId, parties).orderBy("-invoiceDate").orderBy("invoiceId").limit(50).list()
     )
     return {
         invoiceList: list.map(row => {
@@ -419,8 +439,7 @@ function startInvoicePayment(p) {
             resumed: !!begun.resumed,
             alreadyApplied: !!begun.alreadyApplied
         }
-    // a new attempt: the gateway, under the payment's lock only
-    find(P, {paymentId}).forUpdate(true).one()
+    // a new attempt: the gateway, under the payment's lock only, in a transaction of its own; then its capture
     // the key as returnToken, a name the request log's secret rule leaves out (SEC-PSS-27)
     const returnUrl = apps.pageUrl(
         p.siteId,
@@ -428,12 +447,12 @@ function startInvoicePayment(p) {
         "/InvoicePay/return?attemptId=" + encodeURIComponent(paymentId) + "&returnToken=" + encodeURIComponent(begun.returnKey)
     )
     asPortalPayment(paymentId, () => {
-        call("mantle.account.PaymentServices.authorize#SinglePayment", {
+        lib.entityLib.probe("mantle.account.PaymentServices.authorize#SinglePayment", {
             paymentId,
             operationKey: "pay-auth-" + paymentId,
             returnUrl
         })
-        if (one(P, {paymentId}).statusId === "PmntAuthorized") finish(paymentId)
+        if (lockedToFinish(paymentId).statusId === "PmntAuthorized") finish(paymentId)
     })
     // pending with nothing of it at the gateway: failed, not left to be resumed
     const after = one(P, {paymentId})
@@ -683,17 +702,28 @@ function appReadiness(p) {
 // The PASS Account hub's Billing card (Shop P6, F6): the open invoices the signed-in account reaches (its contacts' and its
 // own through the self relationship).
 function accountCard(p) {
-    const list = findInvoices(p).invoiceList
-    const open = list.filter(row => row.statusText !== "Paid")
+    const organizationPartyId = served(p.siteId, "billing")
+    if (!ec.user.userId) signInToInvoices()
+    const parties = billedParties(organizationPartyId)
+    const all = parties.length ? Number(invoicesOf(organizationPartyId, parties).count()) : 0
     return {
         title: "Invoices",
-        lines: [list.length ? open.length + " open of " + list.length : "No invoices"],
+        lines: [all ? openInvoiceCount(organizationPartyId, parties) + " open of " + all : "No invoices"],
         url: apps.pageUrl(p.siteId, "billing", "/Invoices")
     }
+}
+// get#PortalCounts: how many invoices wait to be paid by the customers the account acts for; null for an account that acts for
+// none.
+function portalCounts(p) {
+    const organizationPartyId = served(p.siteId, "billing")
+    if (!ec.user.userId) signInToInvoices()
+    const parties = billedParties(organizationPartyId)
+    return {counts: parties.length ? {invoices: openInvoiceCount(organizationPartyId, parties)} : null}
 }
 
 const operations = {
     accountCard,
+    portalCounts,
     beginPayment,
     resolvePending,
     // Billing's refresh never touches another purpose's attempt (X9)

@@ -94,11 +94,10 @@ const exportColumns = [
 ]
 
 const ms = lib.ms
-const {text} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {text, nowMillis: nowMs} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const unique = people.unique
 const zero = () => toDecimal(0)
 const decimalOf = value => (value == null || value === "" ? zero() : toDecimal(value))
-const nowMs = () => ms(ec.user.nowTimestamp)
 const stamp = millis => (millis == null ? null : new Date(Number(millis)))
 const moneyText = (amount, currencyUomId) =>
     amount == null || amount === "" ? "" : currencyUomId ? ec.l10n.formatCurrency(amount, currencyUomId) : String(amount)
@@ -973,11 +972,12 @@ function reconciliationOf(batch) {
 // from what its sender signed off (TOTALS_DIFFER) and at least one ready row (NOTHING_READY). An export is written and stored with its
 // manifest; history's ready rows each recorded in a transaction of its own; results' employees each in a transaction of their own into
 // the period's pay run. A batch done already answers as it ended (repeated).
-function executeBatch(p) {
+// What refuses it at once, with what it reconciles to; a batch done already has none
+function checkBatch(p) {
     const userScope = readerScope()
-    let batch = batchIn(userScope, p.payrollExchangeBatchId)
+    const batch = batchIn(userScope, p.payrollExchangeBatchId)
     scopeFor(batch.exchangeKindEnumId)
-    if (batch.statusId === "PxbExecuted") return Object.assign(batchAnswer(batch), {repeated: true})
+    if (batch.statusId === "PxbExecuted") return {batch}
     if (batch.statusId !== "PxbReconciled") denied("NOT_RECONCILED", "Reconcile the batch before it is done")
     const now = reconciled(batch, false)
     if (now.revision !== batch.reconcileRevision)
@@ -991,6 +991,11 @@ function executeBatch(p) {
                     .join("; ")
         )
     if (!now.summary.readyCount) denied("NOTHING_READY", "No row of the batch is ready")
+    return {batch, now}
+}
+function executeBatch(p) {
+    let {batch, now} = checkBatch(p)
+    if (!now) return Object.assign(batchAnswer(batch), {repeated: true})
     if (batch.exchangeKindEnumId === "PxkExport") executeExport(batch, now.summary)
     else if (batch.exchangeKindEnumId === "PxkHistory") executeHistory(batch)
     else executeResults(batch)
@@ -1588,6 +1593,7 @@ const operations = {
     previewBatch,
     reconcileBatch,
     executeBatch,
+    checkBatch,
     getBatch,
     findBatches,
     findExchangeRuns,

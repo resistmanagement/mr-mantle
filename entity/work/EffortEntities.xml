@@ -390,6 +390,11 @@ along with this software (see the LICENSE.md file). If not, see
             <moqui.basic.Enumeration description="Deployment" enumId="WepDeployment" enumTypeId="WorkEffortPurpose"/>
 
             <moqui.basic.Enumeration description="Sub-contracting" enumId="WepSubcontracting" enumTypeId="WorkEffortPurpose"/>
+
+            <!-- the purposes of tasks that an app works by a service of its own and shows by its own today-source, each put here by the app
+                that brings it, as an EnumGroupMember: Today leaves their tasks to that source, and undo#TaskStatus takes none back
+                (service/mantle/work/WorkScope.js ownServicePurposes) -->
+            <moqui.basic.Enumeration description="Tasks worked by a service of their own" enumId="EngTaskOwnService" enumTypeId="EnumGroup"/>
             <moqui.basic.Enumeration description="Phone Call" enumId="WepPhoneCall" enumTypeId="WorkEffortPurpose"/>
             <moqui.basic.Enumeration description="Email" enumId="WepEmail" enumTypeId="WorkEffortPurpose"/>
 
@@ -435,7 +440,8 @@ along with this software (see the LICENSE.md file). If not, see
             <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="WeClosed" toStatusId="WeInPlanning" transitionName="Re-open"/>
             <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="WeCancelled" toStatusId="WeInPlanning" transitionName="Re-open"/>
 
-            <moqui.basic.StatusFlow statusFlowId="WorkEffortOther" description="Other, more lenient, status transitions for WorkEffort"/>
+            <moqui.basic.StatusFlow statusFlowId="WorkEffortOther" description="Other, more lenient, status transitions for WorkEffort"
+                    managedBy="mr-mantle"/>
             <moqui.basic.StatusFlowTransition statusFlowId="WorkEffortOther" statusId="WeInPlanning" toStatusId="WeClosed" transitionName="Close"/>
             <moqui.basic.StatusFlowTransition statusFlowId="WorkEffortOther" statusId="WeApproved" toStatusId="WeClosed" transitionName="Close"/>
             <moqui.basic.StatusFlowTransition statusFlowId="WorkEffortOther" statusId="WeInProgress" toStatusId="WeClosed" transitionName="Close"/>
@@ -450,7 +456,7 @@ along with this software (see the LICENSE.md file). If not, see
             <!-- for the tasks of a software project (WorkEffort.statusFlowId of the project): work in progress goes to review and
                 testing before it is complete, with the moves back when a review or a test sends it back -->
             <moqui.basic.StatusFlow statusFlowId="WorkEffortDevelopment" statusTypeId="WorkEffort"
-                    description="Development"/>
+                    description="Development" managedBy="mr-mantle"/>
             <moqui.basic.StatusFlowTransition statusFlowId="WorkEffortDevelopment" statusId="WeInPlanning" toStatusId="WeApproved" transitionName="Approve"/>
             <moqui.basic.StatusFlowTransition statusFlowId="WorkEffortDevelopment" statusId="WeInPlanning" toStatusId="WeInProgress" transitionName="Begin"/>
             <moqui.basic.StatusFlowTransition statusFlowId="WorkEffortDevelopment" statusId="WeInPlanning" toStatusId="WeCancelled" transitionName="Cancel"/>
@@ -817,6 +823,9 @@ along with this software (see the LICENSE.md file). If not, see
         <!-- hemp: mr-mantle:data-statement/Calendar#dj3m0 -->
         <field name="snoozedThruDate" type="date-time"><description>Hidden from this party's Today until this date (a snooze);
             the work effort's dates and the other parties' Today stay as they are</description></field>
+        <field name="addedByUserId" type="id" default="ec.user.userId"><description>Who put the party on it: what somebody gives by
+            name reaches a child of another household, or from one, by the rules of households alone (service/mantle/work/WorkGiven.js).
+            Empty of the system, and of a row from before this was kept, which counts as its owner's</description></field>
         <field name="invitationSentDate" type="date-time"><description>When the last invitation to the event went to this
             attendee (mantle.work.EventServices.send#EventInvitations)</description></field>
         <field name="invitationHash" type="text-short"><description>A digest of the event's name, time, place and recurrence
@@ -937,6 +946,18 @@ along with this software (see the LICENSE.md file). If not, see
             <mantle.party.RoleGroupMember roleGroupEnumId="RgpProjectVendor" roleTypeId="Watcher"/>
         </seed-data>
     </entity>
+    <!-- hemp: mr-mantle:data-statement/Calendar#dj3m0 -->
+    <entity entity-name="WorkEffortSnooze" package="mantle.work.effort" cache="never" generic-access="none">
+        <description>Work that a person put off on a home's Today without a part in it (WorkEffortParty has the date of who has one):
+            a private task that nobody is on, one that anyone can do, or an event of the household's calendar
+            (mantle.work.WorkEffortServices.snooze#UserTodayItem). It says nothing once the person has a part in it.</description>
+        <field name="workEffortId" type="id" is-pk="true"/>
+        <field name="partyId" type="id" is-pk="true"/>
+        <field name="snoozedThruDate" type="date-time" not-null="true"><description>Off this person's Today until this date</description></field>
+        <relationship type="one-nofk" related="mantle.work.effort.WorkEffort" short-alias="workEffort"/>
+        <relationship type="one-nofk" related="mantle.party.Party" short-alias="party"/>
+        <index name="WE_SNOOZE_PARTY"><index-field name="partyId"/></index>
+    </entity>
 
     <entity entity-name="WorkEffortProduct" package="mantle.work.effort" cache="never">
         <field name="workEffortProductId" type="id" is-pk="true" default="ec.entity.sequencedIdPrimary('mantle.work.effort.WorkEffortProduct')"/>
@@ -1002,8 +1023,17 @@ along with this software (see the LICENSE.md file). If not, see
             expands the rule; the older WorkEffort.recurStartCron, recurLimit and recurEndDate stay for jobs.</description>
         <field name="workEffortId" type="id" is-pk="true"/>
         <!-- hemp: mr-mantle:data-statement/Calendar#d18g5 -->
-        <field name="rrule" type="text-long"/>
-        <field name="exdates" type="text-very-long"/>
+        <!-- audited: when a date left the rule says whether it had begun by then (EventRegistrationsCalledOff.js) -->
+        <field name="rrule" type="text-long" enable-audit-log="update"/>
+        <!-- hemp: mr-mantle:data-statement/Calendar#d4kwt -->
+        <field name="cancelledRule" type="text-long"><description>The rrule that cancelling an instance "and the following" left
+            (cancel#EventOccurrence). While rrule is this one, the dates that ruleBeforeCancel gives and it does not are cancelled for
+            certain. Empty when the series ends for another reason: it was split or moved into a new one, or its repeat was changed. Any
+            other change of rrule clears both (RecurrenceCancel.eecas.xml).</description></field>
+        <!-- hemp: mr-mantle:data-statement/Calendar#d4kwt -->
+        <field name="ruleBeforeCancel" type="text-long"><description>The rrule before that cancel, or before the first of several in a
+            row</description></field>
+        <field name="exdates" type="text-very-long" enable-audit-log="true"/>
         <field name="rdates" type="text-very-long"/>
         <field name="timeZone" type="text-short"/>
         <field name="recurFromCompletion" type="text-indicator"><description>Y for a recurring task whose next dates count
@@ -1151,7 +1181,8 @@ along with this software (see the LICENSE.md file). If not, see
     <entity entity-name="WorkFlow" package="mantle.work.effort" use="configuration" cache="true">
         <description>A status flow that is the projects' own: made and changed in Projects' settings and chosen by a project. Its
             moves are for work items, so a move that only such flows have is no move of other work (a run, a work order, a
-            shipment, a project itself).</description>
+            shipment, a project itself). The same holds for a flow that no component keeps (StatusFlow.managedBy), but for
+            work that names it.</description>
         <field name="statusFlowId" type="id" is-pk="true"/>
         <field name="thruDate" type="date-time" enable-audit-log="true"><description>When the flow ended: no project takes it
             from then, and those that have it keep it.</description></field>
@@ -1399,6 +1430,7 @@ along with this software (see the LICENSE.md file). If not, see
             <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="WealRequested" toStatusId="WealRejected" transitionName="Reject"/>
             <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="WealRequested" toStatusId="WealCancelled" transitionName="Cancel"/>
             <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="WealAllocated" toStatusId="WealCancelled" transitionName="Cancel"/>
+            <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="WealAllocated" toStatusId="WealRequested" transitionName="Request again"/>
             <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="WealRejected" toStatusId="WealRequested" transitionName="Request again"/>
         </seed-data>
     </entity>

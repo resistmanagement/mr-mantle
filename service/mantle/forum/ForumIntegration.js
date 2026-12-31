@@ -111,6 +111,8 @@
             const partyId = partyByHandle(p.siteId, p.handle)
             if (partyId === me())
                 invalid('Staff cannot grant themselves access')
+            // a grant of reading asks a recent sign-in, as a change of a role does (Forum.js); ending one asks none
+            ec.resource.script('component://mr-mantle/service/mantle/public/RecentSignIn.js').required()
             const key = {
                 partyId,
                 siteId: p.siteId,
@@ -425,6 +427,14 @@
     }
     /* Internal staff who moderate the topic: the only people who see or make case links. */
     const caseStaff = (a) => a.canModerate && internalParty(me())
+    /* A linked case the caller finds (RequestScope.js visible), or null: who moderates the topic need not see the case. */
+    function seenCase(requestId) {
+        const request = one('mantle.request.Request', { requestId })
+        return request &&
+            ec.resource.script('component://mr-mantle/service/mantle/request/RequestScope.js').visible(request)
+            ? request
+            : null
+    }
     methods.getTopicLinks = (p) => {
         const { t, a } = topic(p.rootCommEventId, p.siteId, false, true)
         // A record's conversation is its record's: it has no product, article or case link, and none is made from it.
@@ -440,6 +450,7 @@
             }
         const staffView = caseStaff(a)
         const cards = []
+        let caseFound = false
         for (const link of activeLinks({
             siteId: p.siteId,
             rootCommEventId: p.rootCommEventId,
@@ -496,17 +507,19 @@
                         path: card.path,
                     })
             } else if (link.sourceKindCode === 'case' && staffView) {
-                const request = one('mantle.request.Request', {
-                    requestId: link.recordId,
+                const request = seenCase(link.recordId)
+                caseFound ||= !!request
+                cards.push({
+                    linkId: link.publicDiscussionLinkId,
+                    sourceType: 'case',
+                    ...(request
+                        ? {
+                              sourceId: link.recordId,
+                              title: request.requestName || '',
+                              statusId: request.statusId,
+                          }
+                        : { title: ec.l10n.localize('Case') }),
                 })
-                if (request)
-                    cards.push({
-                        linkId: link.publicDiscussionLinkId,
-                        sourceType: 'case',
-                        sourceId: link.recordId,
-                        title: request.requestName || '',
-                        statusId: request.statusId,
-                    })
             }
         }
         const s = one(S + 'PublicSite', { siteId: p.siteId })
@@ -514,7 +527,8 @@
             linkList: cards,
             capabilities: {
                 canCreateCase: staffView,
-                canReplyFromCase: staffView && a.canReply,
+                // a reply is taken from a linked case the caller finds (previewCaseReply)
+                canReplyFromCase: staffView && a.canReply && caseFound,
                 canLinkDiscussion: a.isOwner || isOperator(a.site),
                 canDraftArticle: staffView && !!s?.publishingWikiSpaceId,
             },
@@ -572,6 +586,22 @@
         }
         return out
     }
+    /* The queue staff name for a topic's case: one of the site's organization, or of an organization they work for. */
+    function requireQueue(siteId, requestCategoryId) {
+        const category = one('mantle.request.RequestCategory', {
+            requestCategoryId,
+        })
+        const owner = category?.ownerPartyId
+        if (category && !owner) return
+        const scope = ec.resource.script(
+            'component://mr-mantle/service/mantle/facility/FacilityScope.js',
+        )
+        const siteOwner = one('mantle.public.PublicSite', { siteId })?.ownerPartyId
+        if (!owner || (owner !== siteOwner && !scope.owns(scope.requestScope(), owner)))
+            invalid(
+                "Choose a support queue of this site's organization, or of one you work for",
+            )
+    }
     methods.createCaseFromTopic = (p) =>
         receipt(p, 'createCaseFromTopic', () => {
             const { t, event, a } = topic(p.rootCommEventId, p.siteId)
@@ -594,6 +624,8 @@
                     forumContactListId: event.contactListId,
                     posterPartyId: event.fromPartyId,
                 })
+            if (!routed.routed && p.requestCategoryId)
+                requireQueue(p.siteId, p.requestCategoryId)
             const created = serviceCall(
                 'mantle.request.RequestServices.create#Request',
                 Object.assign(
@@ -673,7 +705,8 @@
                 rootCommEventId: t.rootCommEventId,
                 sourceKindCode: 'case',
                 recordId: p.requestId,
-            }).length
+            }).length ||
+            !seenCase(p.requestId)
         )
             missing()
         // Exactly what publishing produces: sanitized, then the community's word rules.

@@ -59,6 +59,31 @@ feature("find#Party by name, email and role", {
     },
 })
 
+feature("find#Party takes % and _ in a text as those characters", {
+    when() {
+        const percentId = call("mantle.party.PartyServices.create#Person", { firstName: "Percy", lastName: "Customer_5%off" }).partyId
+        // the last name keeps other people out of the first page
+        const found = (params) => call("mantle.party.PartyServices.find#Party", { lastName: "Customer", ...params }).partyIdList
+        return {
+            percentId,
+            plain: found({ anyField: "ustom", leadingWildcard: true }),
+            percent: found({ anyField: "%", leadingWildcard: true }),
+            typed: found({ anyField: "r_5%", leadingWildcard: true }),
+            start: found({ anyField: "Customer_" }),
+            anyLetter: found({ firstName: "C_thy" }),
+        }
+    },
+    then({ percentId, plain, percent, typed, start, anyLetter }) {
+        plain.includes(customerId)
+        plain.includes(percentId)
+        percent.includes(percentId)
+        !percent.includes(customerId)
+        typed == [percentId]
+        start == [percentId]
+        anyLetter == []
+    },
+})
+
 feature("update#PartyDetail and ensure#PartyRole", {
     when() {
         call("mantle.party.PartyServices.update#PartyDetail", { partyId: customerId, firstName: "Catherine", comments: "VIP" })
@@ -109,6 +134,60 @@ feature("store and validate PartySetting", {
         valid == null
         invalid.includes("is not valid")
     },
+})
+
+// v5.0.0-1.3.12: an administrator's pattern (PartySettingType.validRegexp) runs in the linear matcher, not as a RegExp, which
+// goes back over its text for each way to match it.
+// The control: a value the pattern takes is taken, and one it does not is refused; every type loaded has a pattern that works.
+// Does not prove: a pattern another component's RegExp is given (SourceRules of mr-pass names those that are built).
+feature("v5.0.0-1.3.12: a setting's own pattern cannot backtrack, and one that cannot be used is refused by name", {
+    when() {
+        const check = (validRegexp, settingValue) => {
+            const partySettingTypeId = "TEST_PATTERN"
+            const row = ec.entity.makeValue("mantle.party.PartySettingType")
+            row.setAll({partySettingTypeId, description: "Test", validRegexp})
+            row.createOrUpdate()
+            const from = Date.now()
+            const error = errorOf("mantle.party.PartyServices.validate#PartySetting", {
+                partySettingTypeId,
+                settingValue,
+                partyId: customerId
+            })
+            return {error, slow: Date.now() - from > 1000}
+        }
+        const out = {
+            long: check("(a+)+(a+)+b", "a".repeat(200)),
+            taken: check("(a+)+(a+)+b", "aaab"),
+            whole: check("a|b", "ab"),
+            behind: check("(?<=a)b", "b"),
+            back: check("(a)\\1", "aa"),
+            broken: check("(a", "a")
+        }
+        ec.entity.find("mantle.party.PartySettingType").condition("partySettingTypeId", "TEST_PATTERN").deleteAll()
+        const loaded = ec.entity.find("mantle.party.PartySettingType").condition("validRegexp", "is-not-null", null).list()
+        const unusable = Array.from(loaded)
+            .filter(type => {
+                try {
+                    StringUtilities.regexTest("^(?:" + type.validRegexp + ")$", "x")
+                    return false
+                } catch (error) {
+                    return true
+                }
+            })
+            .map(type => type.partySettingTypeId)
+        return {out, loaded: loaded.length, unusable}
+    },
+    then({out, loaded, unusable}) {
+        !out.long.slow
+        out.long.error.includes("is not valid")
+        out.taken.error == null
+        out.whole.error.includes("is not valid")
+        out.behind.error.includes("TEST_PATTERN cannot be used")
+        out.back.error.includes("TEST_PATTERN cannot be used")
+        out.broken.error.includes("TEST_PATTERN cannot be used")
+        loaded >= 3
+        unusable == []
+    }
 })
 
 feature("convert Person to Organization and back", {

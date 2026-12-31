@@ -119,7 +119,7 @@
             <set field="appMountId" from="out.appMountId"/>
             <set field="revision" from="out.revision"/>
             <set field="generation" from="out.generation"/>
-            <set field="alreadyApplied" from="out.alreadyApplied == true"/>
+            <set field="alreadyApplied" from="out.alreadyApplied === true"/>
         </actions>
     </service>
     <!-- hemp: mr-mantle:process/PublishSitePages -->
@@ -155,7 +155,7 @@
             <set field="appMountId" from="out.appMountId"/>
             <set field="revision" from="out.revision"/>
             <set field="generation" from="out.generation"/>
-            <set field="alreadyApplied" from="out.alreadyApplied == true"/>
+            <set field="alreadyApplied" from="out.alreadyApplied === true"/>
         </actions>
     </service>
     <service verb="export" noun="ThemeRelease" allow-remote="false">
@@ -294,7 +294,8 @@
             (REVISION_STALE), a store page space without restrictUpdate (SPACE_NOT_RESTRICTED) and values out of shape
             (VALUE_INVALID, SCHEME_REFUSED). COMMERCE_THEME_EDIT and the site's store. A landing page of a site's marketing mount
             (IronStone Marketing P14; a new one with app marketing) MARKETING_CONTENT_EDIT and the mount's organization, its text a page
-            of the organization's page space, no template or policy role (TEMPLATE_UNKNOWN, ROLE_RESERVED); a page's app is its
+            of the organization's page space, no template or policy role (TEMPLATE_UNKNOWN, ROLE_RESERVED), and a new version of it
+            ends the review that waits on an earlier one, to be asked for again; a page's app is its
             mount's, so a Commerce designer cannot edit a landing page nor a Marketing author a store's.</description>
         <in-parameters>
             <parameter name="sitePageId"/>
@@ -552,7 +553,7 @@
         </actions>
     </service>
     <service verb="import" noun="Theme" allow-remote="false">
-        <description>A new theme of a store from a package: files (path to text, a binary asset's base64) or packageFile (a staged .tar.gz location the caller scanned). Draft only, never validated or published here. Refuses a Liquid or other engine (ENGINE_UNSUPPORTED), a file that is not a theme file such as a script (FILE_KIND_REFUSED), a path outside the package (INVALID_PATH), a package over its bounds (PACKAGE_TOO_LARGE) and one without theme.json (MANIFEST_REQUIRED); each image or font is checked as store#ThemeAsset checks an upload (type, size, the scanner). COMMERCE_THEME_EDIT and the store's scope.</description>
+        <description>A new theme of a store from a package: files (path to text, a binary asset's base64) or packageFile (a staged .tar.gz location the caller scanned). Draft only, never validated or published here. Refuses a Liquid or other engine (ENGINE_UNSUPPORTED), a file that is not a theme file such as a script (FILE_KIND_REFUSED), a path outside the package (INVALID_PATH), a package over its bounds (PACKAGE_TOO_LARGE) and one without theme.json (MANIFEST_REQUIRED); each image or font is checked as store#ThemeAsset checks an upload (type, size, the scanner). COMMERCE_THEME_EDIT and the store's scope, and COMMERCE_THEME_CODE for a package whose source files (theme.json, layouts, sections, blocks, snippets, schemas; not its templates, settings, translations or assets, stylesheets among them) are not those of a release of a theme in scope.</description>
         <in-parameters>
             <parameter name="productStoreId" required="true"/>
             <parameter name="name"/>

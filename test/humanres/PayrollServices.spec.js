@@ -64,6 +64,11 @@ feature("set up employees, positions, salary and time", {
                     fromDate: day(2026, 3, d) + 9 * 3600000, thruDate: day(2026, 3, d) + 17 * 3600000, hours: 8,
                     vendorRateAmountId: rateAmountId, rateTypeEnumId: "RatpStandard" })
         }
+        // what a party merge has written on two more: of another employment, and done outside one for another organization
+        for (const written of [{ partyRelationshipId: salaryRelId }, { isOutsideEmployment: "Y", vendorPartyId: salaryEmployeeId }])
+            call("create#mantle.work.time.TimeEntry", { partyId: hourlyEmployeeId, clientPartyId: organizationPartyId,
+                    fromDate: day(2026, 3, 12) + 9 * 3600000, thruDate: day(2026, 3, 12) + 17 * 3600000, hours: 8,
+                    vendorRateAmountId: rateAmountId, rateTypeEnumId: "RatpStandard", ...written })
         timePeriodId = periodFor("2026-03-15", "PayrollMonth")
         febPeriodId = periodFor("2026-02-15", "PayrollMonth")
         return { salaryPos, hourlyPos }
@@ -211,21 +216,43 @@ feature("process TimePeriodPay on a closed period reports an error", {
     then({ error }) { error.includes("already closed") },
 })
 
-feature("approve PeriodInvoices and create PeriodPayments", {
+// people of an organization with the permissions, and what they do under the grants of the general filter sets
+const { user, grants, organization, as: under } = ec.resource.script("component://mr-mantle/test/party/RecordScopeFixtures.js")("PSV", "Payroll")
+
+feature("approve PeriodInvoices and create PeriodPayments, each as the employee asked, by a payer of their employer", {
     when() {
         call("mantle.humanres.PayrollServices.approve#PeriodInvoices", { timePeriodId })
         const approved = ec.entity.find("mantle.account.invoice.InvoiceAndOrganization").condition("direction", "payable").condition("timePeriodId", timePeriodId)
                 .condition("invoiceTypeEnumId", "InvoicePayroll").condition("statusId", "InvoiceApproved").list()
-        call("mantle.humanres.PayrollServices.create#PeriodPayments", { timePeriodId, effectiveDate: effectiveTime })
+        call("create#moqui.basic.Enumeration", { enumId: "PSV_DIST", enumTypeId: "ItemType", description: "Mail room" })
+        call("update#mantle.humanres.employment.Employee", { partyId: salaryEmployeeId, distGroupEnumId: "PSV_DIST" })
+        grants()
+        const pays = ["PAYMENT_EDIT", "PAYMENT_CREATE", "PAYMENT_APPROVE", "INVOICE_APPROVE", "PEOPLE_DIRECTORY_VIEW", "PAYROLL_VIEW", "PAYROLL_EDIT"]
+        const payer = user("payer", [organizationPartyId], pays, "PSV_USER_GRANT")
+        // to a payer of another employer the period is a missing one, for each step of paying it
+        organization("PSV_OTHER_ORG", "Payroll other employer")
+        const other = user("other", ["PSV_OTHER_ORG"], pays, "PSV_USER_GRANT")
+        const steps = ["approve#PeriodInvoices", "create#PeriodPayments", "set#PeriodPaymentDates", "set#PeriodPaymentRefNums", "authorize#PeriodPayments", "deliver#PeriodPayments"]
+        const answered = steps.filter(name => !under(other, null, () => {
+            try {
+                call("mantle.humanres.PayrollServices." + name, { timePeriodId, effectiveDate: effectiveTime })
+            } catch (e) {
+                ec.message.clearErrors()
+                return String(e.message).includes("RECORD_UNAVAILABLE")
+            }
+        }))
+        under(payer, null, () => call("mantle.humanres.PayrollServices.create#PeriodPayments", { timePeriodId, effectiveDate: effectiveTime }))
         const payments = ec.entity.find("mantle.account.payment.Payment").condition("timePeriodId", timePeriodId).list()
-        return { approved, payments }
+        return { approved, payments, answered }
     },
-    then({ approved, payments }) {
+    then({ approved, payments, answered }) {
         approved.length == 2
+        answered.join() == ""
         // each approval on the one approval model (AakPayable), bound to the invoice's fingerprint
         Array.from(approved).map(i => ec.resource.script("component://mr-mantle/service/mantle/account/InvoiceApprovals.js").bookWithApproval(i))
             .every(i => i.approvedByUserId == ec.user.userId && i.approvedDate != null && i.approvalRevision && i.isSelfApproved)
         payments.length == 2
+        payments.find(payment => payment.toPartyId == salaryEmployeeId).distGroupEnumId == "PSV_DIST"
     },
 })
 
@@ -284,29 +311,38 @@ feature("process then reopen a PayrollPeriod", {
 
 feature("pay amounts are for a payroll reader of the employer, processing for its payroll editor", {
     when() {
-        const reader = "PSV_READER"
-        call("create#mantle.party.Party", { partyId: reader, partyTypeEnumId: "PtyPerson" })
-        call("create#mantle.party.Person", { partyId: reader, firstName: "Pay", lastName: "Reader" })
-        call("create#mantle.party.PartyRelationship", { fromPartyId: reader, toPartyId: organizationPartyId, relationshipTypeEnumId: "PrtAgent",
-                toRoleTypeId: "OrgInternal", fromDate: 0 })
-        call("create#moqui.security.UserGroup", { userGroupId: reader, description: "Payroll reader" })
+        const PAYROLL = "mantle.humanres.PayrollServices."
+        const otherEmployerId = call("mantle.party.PartyServices.create#Organization", { organizationName: "Other employer", roleTypeId: "OrgInternal" }).partyId
+        call("create#moqui.security.UserGroup", { userGroupId: "PSV_ALL", description: "Payroll people" })
         // as the payroll groups: pay, and the employers of who reads People's directory
-        for (const userPermissionId of ["PAYROLL_VIEW", "PEOPLE_DIRECTORY_VIEW"])
-            call("create#moqui.security.UserGroupPermission", { userGroupId: reader, userPermissionId, fromDate: 0 })
-        call("create#moqui.security.UserAccount", { userId: reader, username: reader, partyId: reader })
-        call("create#moqui.security.UserGroupMember", { userId: reader, userGroupId: reader, fromDate: 0 })
-        ec.user.internalLoginUser(reader)
-        try {
-            return {
-                pay: call("mantle.humanres.PayrollServices.get#EmploymentPayAmount", { partyRelationshipId: salaryRelId, timePeriodId }).payAmount,
-                reopen: errorOf("mantle.humanres.PayrollServices.reopen#PayrollPeriod", { timePeriodId }),
+        const reader = user("reader", [organizationPartyId], ["PAYROLL_VIEW", "PEOPLE_DIRECTORY_VIEW"], "PSV_ALL")
+        const editing = ["PAYROLL_VIEW", "PAYROLL_EDIT", "PEOPLE_DIRECTORY_VIEW"]
+        const editor = user("editor", [organizationPartyId], editing, "PSV_ALL")
+        const elsewhere = user("elsewhere", [otherEmployerId], editing, "PSV_ALL")
+        const as = (username, action) => {
+            ec.user.internalLoginUser(username)
+            try {
+                return action()
+            } finally {
+                ec.user.internalLoginUser("john.doe")
             }
-        } finally {
-            ec.user.internalLoginUser("john.doe")
+        }
+        return {
+            pay: as(reader, () => call(PAYROLL + "get#EmploymentPayAmount", { partyRelationshipId: salaryRelId, timePeriodId }).payAmount),
+            reopen: as(reader, () => errorOf(PAYROLL + "reopen#PayrollPeriod", { timePeriodId })),
+            other: as(elsewhere, () => errorOf(PAYROLL + "process#TimePeriodPay", { timePeriodId: febPeriodId })),
+            // an editor of the one employer reads, processes and opens its period again
+            total: as(editor, () => call(PAYROLL + "get#TimePeriodTotalPayAmount", { timePeriodId: febPeriodId }).payAmountByCurrencyUomId.USD),
+            paid: as(editor, () => call(PAYROLL + "process#TimePeriodPay", { timePeriodId: febPeriodId }).totalPayAmount),
+            opened: as(editor, () => errorOf(PAYROLL + "reopen#PayrollPeriod", { timePeriodId: febPeriodId })),
         }
     },
-    then({ pay, reopen }) {
+    then({ pay, reopen, other, total, paid, opened }) {
         dec(pay) == "5000"
         reopen.includes("PERMISSION_DENIED")
+        other.includes("RECORD_UNAVAILABLE")
+        dec(total) == "5000"
+        dec(paid) == "5000"
+        opened == null
     },
 })

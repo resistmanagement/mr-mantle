@@ -26,6 +26,7 @@ kit => {
     const GMR = "moqui.resource.GitMergeRequest"
     const publicApps = () => ec.resource.script("component://mr-mantle/service/mantle/public/PublicApps.js")
     const forumOps = () => ec.resource.script("component://mr-mantle/service/mantle/forum/Forum.js")
+    const {addressOf, WEB} = ec.resource.script("component://mr-mantle/service/mantle/other/WebAddress.js")
     const cf = () => ec.entity.conditionFactory
     const any = conditions => cf().makeCondition(conditions, "or")
     const equals = (field, value) => cf().makeCondition(field, "equals", value)
@@ -891,7 +892,7 @@ kit => {
         const release = readRelease(r, p.tag)
         const locked = one(WORK + "WorkEffort", {workEffortId: release.workEffortId}, true)
         if (Number(p.expectedRevision) !== Number(locked.revisionNumber || 1)) stale()
-        for (const asset of assetsOf(r.repo.repositoryId, release.workEffortId)) dropAsset(asset)
+        dropAssets(assetsOf(r.repo.repositoryId, release.workEffortId))
         update(locked, {statusId: "WeCancelled", revisionNumber: Number(locked.revisionNumber || 1) + 1})
         for (const link of Array.from(
             find(WORK + "WorkEffortGitRef", {
@@ -914,19 +915,21 @@ kit => {
         text(name)
             .replace(/[^A-Za-z0-9._+-]/g, "_")
             .slice(0, 120) || "asset"
-    /* Refuses an asset that would take a repository's assets past its namespace's Git LFS limit. */
+    /* Refuses an asset that would take the release files of its namespace's repositories past the namespace's Git LFS
+       limit, counted over the repositories that limit counts. */
     function roomFor(repo, bytes) {
-        const limit = Number(kit.quota.repositoryQuota(repo).lfsBytes || 0)
-        let used = 0
-        for (const asset of Array.from(
-            find(M + "SmithyReleaseAsset", {repositoryId: repo.repositoryId})
-                .selectField("sizeBytes")
-                .limit(10000)
-                .list()
-        ))
-            used += Number(asset.sizeBytes || 0)
+        const quota = kit.quota.repositoryQuota(repo)
+        const limit = Number(quota.lfsBytes || 0)
+        const ids = quota.lfsRepositoryIds()
+        const used = kit.quota.releaseBytesOf(ids.includes(repo.repositoryId) ? ids : ids.concat([repo.repositoryId]))
         if (used + bytes > limit)
-            invalid("quotaExceeded: The release files would pass this repository's limit of " + limit + " bytes")
+            invalid(
+                "quotaExceeded: The release files of all repositories of this " +
+                    (repo.ownerPartyId ? "account" : "group") +
+                    " would pass its limit of " +
+                    limit +
+                    " bytes"
+            )
     }
     function nameFree(repositoryId, workEffortId, name) {
         if (!ASSET_NAME.test(name)) invalid("nameInvalid[name]: A file name of letters, digits, '.', '_', '+', '-' and spaces")
@@ -1093,23 +1096,50 @@ kit => {
             }
         })
     }
-    function dropAsset(asset) {
-        // an artifact no other asset names is left to the engine's retention again
-        if (asset.gitRunArtifactId && !asset.contentLocation) {
-            const others = find(M + "SmithyReleaseAsset", {gitRunArtifactId: asset.gitRunArtifactId})
-                .condition("smithyReleaseAssetId", "not-equals", asset.smithyReleaseAssetId)
-                .count()
-            const artifact = others ? null : one("moqui.resource.GitRunArtifact", {gitRunArtifactId: asset.gitRunArtifactId})
-            if (artifact && artifact.keep === "Y") update(artifact, {keep: "N"})
-        }
-        // only a file this site keeps under the content root is removed, never another stored location (SEC-PFS-82)
-        if (asset.contentLocation && String(asset.contentLocation).startsWith(assetRoot(asset.siteId) + "/"))
-            try {
-                ec.resource.getLocationReference(asset.contentLocation).delete()
-            } catch (error) {
-                ec.logger.warn("The file of release asset " + asset.smithyReleaseAssetId + " was not removed: " + error)
+    /* Takes assets out: of one release, or of a repository that is deleted (SmithyManage.js). Their files go once that is
+       committed (removeAssetFiles), since a rollback does not bring a file back. */
+    function dropAssets(assets) {
+        const fileList = []
+        for (const asset of assets) {
+            // an artifact no other asset names is left to the engine's retention again
+            if (asset.gitRunArtifactId && !asset.contentLocation) {
+                const others = find(M + "SmithyReleaseAsset", {gitRunArtifactId: asset.gitRunArtifactId})
+                    .condition("smithyReleaseAssetId", "not-equals", asset.smithyReleaseAssetId)
+                    .count()
+                const artifact = others ? null : one("moqui.resource.GitRunArtifact", {gitRunArtifactId: asset.gitRunArtifactId})
+                if (artifact && artifact.keep === "Y") update(artifact, {keep: "N"})
             }
-        asset.delete()
+            if (asset.contentLocation) fileList.push({siteId: asset.siteId, contentLocation: asset.contentLocation})
+            asset.delete()
+        }
+        if (fileList.length)
+            ec.service
+                .special()
+                .name("mantle.smithy.SmithySiteServices.remove#ReleaseAssetFiles")
+                .parameters({fileList})
+                .runOnCommit()
+    }
+    kit.dropAssets = dropAssets
+    /* remove#ReleaseAssetFiles: the files of assets that are gone, each in a transaction of its own. One that is not removed is
+       logged, and the others go. */
+    function removeAssetFiles(fileList) {
+        for (const {siteId, contentLocation} of Array.from(fileList || [])) {
+            const location = text(contentLocation)
+            const root = assetRoot(siteId) + "/"
+            // its asset's id and its name (addReleaseAsset)
+            const assetId = location.startsWith(root) ? /^(?!\.)([^\/]+)\/[^\/.][^\/]*$/.exec(location.slice(root.length))?.[1] : null
+            try {
+                // only a file this site keeps under the content root is removed, never another stored location (SEC-PFS-82)
+                if (!assetId) throw new Error("it is not a file of the site's folder of release files")
+                ec.transaction.runRequireNew(null, "A release file was not removed", () => {
+                    if (one(M + "SmithyReleaseAsset", {smithyReleaseAssetId: assetId})) throw new Error("a release has it")
+                    ec.resource.getLocationReference(location).delete()
+                })
+            } catch (error) {
+                ec.message.clearErrors()
+                ec.logger.warn("The release file " + location + " was not removed: " + (error?.message || error))
+            }
+        }
     }
     /* An asset of a repository whose release the caller reads, or Not Found. */
     function assetOf(r, assetId) {
@@ -1121,7 +1151,7 @@ kit => {
     }
     methods.removeReleaseAsset = p => {
         const {r} = maintainer(p)
-        dropAsset(assetOf(r, p.assetId))
+        dropAssets([assetOf(r, p.assetId)])
         return {deleted: true}
     }
     methods.downloadReleaseAsset = p => {
@@ -1241,18 +1271,11 @@ kit => {
             let query = find(M + "SmithyRepository", {siteId: p.siteId}).condition("componentName", "not-equals", null)
             if (under) query = query.condition("repositoryPath", "like", under + "%")
             if (given(p.query))
-                query = query.condition(
-                    any(
-                        ["componentName", "repositoryPath"].map(field =>
-                            cf().makeCondition(field, "like", kit.likeOf(p.query)).ignoreCase()
-                        )
-                    )
-                )
+                query = query.condition(kit.contains(p.query, "componentName", "repositoryPath"))
             return kit.narrowed(query, scope, "repository").orderBy("componentName,repositoryPath")
         }
         const found = kit.scan(build, pg, row => {
             if (!text(row.repositoryPath).startsWith(under)) return null
-            if (given(p.query) && !kit.contains(p.query, row.componentName, row.repositoryPath)) return null
             return core.repositoryViewable(row, a) ? row : null
         })
         return {
@@ -1436,7 +1459,7 @@ kit => {
             const rows = Array.from(
                 find(M + "SmithyIssueTask", {siteId: place.siteId, rootStatusId: "FpsApproved"})
                     .condition("repositoryId", "in", [...byId.keys()])
-                    .condition(cf().makeCondition("workEffortName", "like", kit.likeOf(place.query)).ignoreCase())
+                    .condition(kit.contains(place.query, "workEffortName"))
                     .orderBy("-createdDate,-issueNumber")
                     .limit(500)
                     .list()
@@ -1444,7 +1467,6 @@ kit => {
             for (const row of rows) {
                 if (out.length >= place.limit) break
                 const r = byId.get(row.repositoryId)
-                if (!kit.contains(place.query, row.workEffortName)) continue
                 const access = core.issueAccess(r, row, place.a, null)
                 if (!access.canRead || seen++ < place.offset) continue
                 out.push({
@@ -1468,14 +1490,13 @@ kit => {
                 find(GMR)
                     .condition("repositoryId", "in", [...byId.keys()])
                     .condition("hiddenDate", null)
-                    .condition(cf().makeCondition("title", "like", kit.likeOf(place.query)).ignoreCase())
+                    .condition(kit.contains(place.query, "title"))
                     .orderBy("-createdDate")
                     .limit(500)
                     .list()
             )) {
                 if (out.length >= place.limit) break
                 const r = byId.get(mr.repositoryId)
-                if (!kit.contains(place.query, mr.title)) continue
                 const held = kit.reviews.heldRequest(r, mr, place.a)
                 if (!held || held.pending || seen++ < place.offset) continue
                 out.push({
@@ -1552,10 +1573,11 @@ kit => {
     function oldAddress(hostValue, pathValue) {
         let host = text(hostValue).trim().toLowerCase()
         let path = text(pathValue).trim()
-        const whole = /^https?:\/\/([^/?#\s]+)([^?#\s]*)/i.exec(path)
-        if (whole) {
-            host = whole[1].toLowerCase()
-            path = whole[2] || "/"
+        if (/^https?:/i.test(path)) {
+            const whole = addressOf(path, WEB)
+            if (!whole) invalid("oldPath: An http or https address with no user name")
+            host = whole.authority
+            path = whole.tail.startsWith("/") ? whole.tail : "/"
         }
         path = path.replace(/[?#].*$/, "")
         if (path.length > 1) path = path.replace(/\/+$/, "")
@@ -1577,10 +1599,11 @@ kit => {
         const target = text(value).trim()
         const pathOf = whole => whole.replace(/[?#].*$/, "")
         const local = PLAIN.test(target) && !target.startsWith("//") && target.length <= 1000
-        const whole = local ? null : /^https:\/\/([^/?#\s]+)(\/[^\s\\<>"'`]*)?$/i.exec(target)
-        const ownHost = !!whole && siteHosts(siteId).includes(whole[1].toLowerCase())
-        const path = local ? pathOf(target) : ownHost ? pathOf(whole[2] || "/") : null
-        if (path == null || path.split("/").some(segment => segment === "." || segment === ".."))
+        const whole = local || target.includes("'") ? null : addressOf(target)
+        const ownHost = !!whole && /^(\/|$)/.test(whole.tail) && siteHosts(siteId).includes(whole.authority)
+        const path = local ? pathOf(target) : ownHost ? pathOf(whole.tail || "/") : null
+        // a browser reads %2e as the dot
+        if (path == null || path.split("/").some(segment => /^(?:\.|%2e){1,2}$/i.test(segment)))
             invalid("targetInvalid[targetPath]: A redirect leads to a path of this site or an https address of one of its hosts")
         // not to the host's own paths (the framework's screens, git, /ci/runner...), which are no page of the site
         if (publicApps().pagePathReserved(path))
@@ -1610,13 +1633,7 @@ kit => {
         let query = find(M + "SmithyRedirect", {siteId: p.siteId})
         if (given(p.source)) query = query.condition("sourceEnumId", SOURCES[p.source])
         if (given(p.query))
-            query = query.condition(
-                any(
-                    ["oldHost", "oldPath", "targetPath"].map(field =>
-                        cf().makeCondition(field, "like", kit.likeOf(p.query)).ignoreCase()
-                    )
-                )
-            )
+            query = query.condition(kit.contains(p.query, "oldHost", "oldPath", "targetPath"))
         const found = Array.from(
             query
                 .orderBy("oldHost,oldPath")
@@ -1669,9 +1686,9 @@ kit => {
     /* A target as the site's hosts are asked for it: an https address of one of the site's own hosts as its path, without
        a query or a trailing slash; another host's address (a host the site replaces) as it is. */
     function normalTarget(siteId, target) {
-        const whole = /^https:\/\/([^/?#\s]+)(\/[^\s]*)?$/i.exec(target)
-        if (whole && !siteHosts(siteId).includes(whole[1].toLowerCase())) return target
-        let path = (whole ? whole[2] || "/" : target).replace(/[?#].*$/, "")
+        const whole = addressOf(target)
+        if (whole && !siteHosts(siteId).includes(whole.authority)) return target
+        let path = (whole ? whole.tail || "/" : target).replace(/[?#].*$/, "")
         if (path.length > 1) path = path.replace(/\/+$/, "")
         return path || "/"
     }
@@ -1934,5 +1951,5 @@ kit => {
         }
     }
 
-    return {readComponent, resolveRedirect, releaseCard, componentAt, parseComponent}
+    return {readComponent, resolveRedirect, releaseCard, removeAssetFiles, componentAt, parseComponent}
 }

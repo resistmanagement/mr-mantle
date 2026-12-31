@@ -33,9 +33,8 @@ const recordDefaults = {
     OrganizationTimeZone: () => value => zones.isZone(value)
 }
 const ms = lib.ms
-const nowMs = () => ms(ec.user.nowTimestamp)
 const iso = value => (value == null ? null : new Date(value).toISOString())
-const {text, refusal: refused} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {text, refusal: refused, nowMillis: nowMs} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const stamp = row => String(ms(row?.lastUpdatedStamp) ?? "")
 const openAt = lib.active
 const isInternal = partyId => !!partyId && !!one("mantle.party.PartyRole", {partyId, roleTypeId: "OrgInternal"})
@@ -45,12 +44,12 @@ function requirePermission(permission) {
     if (!access.has(permission)) denied("PERMISSION_DENIED", permission + " is required")
 }
 // The organizations the caller administers (the filtered find on InternalOrganization) and whether that is every internal
-// organization.
+// organization but the households, which nobody administers here.
 function scope() {
     const found = identityLib().scope()
     const ids = found.organizationIds
     const everyOrganization =
-        found.all || rows("mantle.party.PartyRole", {roleTypeId: "OrgInternal"}).every(row => ids.includes(row.partyId))
+        found.all || ec.resource.script("component://mr-mantle/service/mantle/party/Households.js").everyBusiness(ids)
     return {organizationIds: ids, everyOrganization}
 }
 function inScope(userScope, partyId) {

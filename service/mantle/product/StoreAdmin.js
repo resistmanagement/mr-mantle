@@ -147,7 +147,26 @@ function scope(need = "view") {
     }
     return {organizationPartyIds, storeLimit, systemAdmin, canEdit, partyId}
 }
-const owns = (s, partyId) => !!partyId && (!s.organizationPartyIds || s.organizationPartyIds.includes(partyId))
+// Of users of the store's organization, those who work the store: not who is limited to other stores (scope), an administrator aside.
+function staffOf(productStoreId, userIds) {
+    if (!userIds.length) return []
+    const among = (entity, fields, field, ids) => Array.from(find(entity, fields).condition(field, "in", ids).list()).filter(row => active(row))
+    const administrators = new Set(
+        among("moqui.security.UserGroupMember", {userGroupId: "ADMIN"}, "userId", userIds).map(row => row.userId)
+    )
+    const accounts = Array.from(find("moqui.security.UserAccount").condition("userId", "in", userIds).list())
+    const partyIds = accounts.map(row => row.partyId).filter(Boolean)
+    const limits = partyIds.length ? among(S + "ProductStoreParty", {roleTypeId: "StoreStaff"}, "partyId", partyIds) : []
+    return accounts
+        .filter(({userId, partyId}) => {
+            const mine = limits.filter(row => row.partyId === partyId)
+            return !mine.length || administrators.has(userId) || mine.some(row => row.productStoreId === productStoreId)
+        })
+        .map(row => row.userId)
+}
+// every organization is every business
+const owns = (s, partyId) =>
+    !!partyId && (s.organizationPartyIds ? s.organizationPartyIds.includes(partyId) : !ec.resource.script("component://mr-mantle/service/mantle/party/Households.js").foreign(partyId))
 const isInternal = partyId => !!partyId && !!one("mantle.party.PartyRole", {partyId, roleTypeId: "OrgInternal"})
 // The stores the user works, in the query.
 function storeQuery(s) {
@@ -171,7 +190,7 @@ function organizationOf(s, partyId) {
 }
 
 // ===== values =====
-const {text, enumText} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {text, enumText, nowMillis: nowMs} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const uomText = uomId => (uomId ? one("moqui.basic.Uom", {uomId})?.description || uomId : "")
 function checkEnum(enumId, enumTypeId, label) {
     if (enumId && one("moqui.basic.Enumeration", {enumId})?.enumTypeId !== enumTypeId)
@@ -193,7 +212,6 @@ function stale(p, row) {
     if (p.expectedLastUpdatedStamp && ms(p.expectedLastUpdatedStamp) !== ms(row.lastUpdatedStamp))
         denied("STALE_REVISION", "Changed by someone else since it was read (now " + dateText(row.lastUpdatedStamp) + "); reload")
 }
-const nowMs = () => ms(ec.user.nowTimestamp)
 function rowDates(row) {
     const from = ms(row.fromDate)
     const thru = ms(row.thruDate)
@@ -940,7 +958,8 @@ function storeStoreApproval(p) {
     return {productStoreId: store.productStoreId, storeApproveId: created.storeApproveId, ended: false}
 }
 // store#StoreContentBinding: a search document of a type (registered: a search-indexed DataDocument over the type's records),
-// set or removed; or a wiki space of a type and locale from a date (never a private space).
+// set or removed; or a wiki space of a type and locale from a date: one the user administers, as the store's pages are written
+// to it, or one the store has or had; never a private space.
 function storeStoreContentBinding(p) {
     const s = scope("edit")
     const store = storeOf(s, p.productStoreId)
@@ -974,6 +993,11 @@ function storeStoreContentBinding(p) {
     const space = p.wikiSpaceId ? one("moqui.resource.wiki.WikiSpace", {wikiSpaceId: p.wikiSpaceId}) : null
     if (!space) denied("VALUE_INVALID", "Choose a wiki space")
     if (space.restrictView === "Y") denied("SPACE_PRIVATE", "A private wiki space is not published through a store")
+    if (
+        !one(entity, {productStoreId: store.productStoreId, wikiSpaceId: space.wikiSpaceId}) &&
+        !lib.uncheckedCall("org.moqui.resource.WikiServices.get#WikiPageAccess", {wikiSpaceId: space.wikiSpaceId}).canAdmin
+    )
+        denied("SPACE_NOT_ADMINISTERED", "Choose a wiki space you administer: the store's pages are written to it")
     const locale = blankToNull(text(p.locale))
     if (locale) checkStoreValues({defaultLocale: locale})
     const fromDate = dateOf(p.fromDate, nowMs(), "start date")
@@ -1171,6 +1195,13 @@ function storeStoreGroup(p) {
         if (!Object.hasOwn(staffRoles, roleTypeId)) denied("ROLE_NOT_STAFF", "Only a staff role is set here")
         if (!(p.end === true || p.end === "true" || p.end === "Y") && !worksFor(p.partyId, owner))
             denied("PARTY_UNAVAILABLE", "Party " + p.partyId + " does not work for the group's organization")
+        if (
+            s.storeLimit &&
+            !rows(S + "ProductStoreGroupMember", {productStoreGroupId: group.productStoreGroupId}).some(
+                row => active(row) && s.storeLimit.includes(row.productStoreId)
+            )
+        )
+            denied("STORE_LIMITED", "Add one of your stores to the group first")
         const saved = storePeriods().save(S + "ProductStoreGroupParty", Object.assign({}, key, {partyId: p.partyId, roleTypeId}), {}, p)
         return Object.assign({productStoreGroupId: group.productStoreGroupId, created: false}, saved)
     }
@@ -1341,7 +1372,7 @@ function cloneStore(p) {
         plan.references.length &&
         !(p.approveReferences === true || p.approveReferences === "true" || p.approveReferences === "Y")
     )
-        denied("CLONE_APPROVAL_REQUIRED", "Approve the facilities, staff and gateway the clone carries")
+        denied("CLONE_APPROVAL_REQUIRED", "Approve the facilities, staff and tax gateway the clone carries")
     const cloned = call("mantle.product.StoreServices.clone#ProductStore", {
         baseProductStoreId: base.productStoreId,
         storeName,
@@ -1682,7 +1713,7 @@ const optionSources = {
         let query = find("mantle.party.PartyDetail")
             .condition("partyId", "in", Array.from(new Set(ids)))
             .condition("partyTypeEnumId", "PtyPerson")
-        if (term) query = query.condition(termCondition(["partyId", "firstName", "lastName"], term))
+        if (term) query = query.condition(lib.nameCondition(["partyId", "firstName", "lastName"], term))
         const found = Array.from(query.orderBy("firstName,lastName").limit(choiceLimit).list())
         const names = partyNames(found.map(row => row.partyId))
         return found.filter(row => names[row.partyId]).map(row => ({value: row.partyId, label: names[row.partyId]}))
@@ -1725,6 +1756,14 @@ const optionSources = {
                 "or"
             )
         )
+        // those the save takes: the ones the user administers, and the store's own
+        if (!access.systemAdmin()) {
+            const spaceIds = Array.from(find("moqui.resource.wiki.WikiSpaceUser", {userId: ec.user.userId, allowAdmin: "Y"}).list())
+                .concat(store ? rows(S + "ProductStoreWikiSpace", {productStoreId: store.productStoreId}) : [])
+                .map(row => row.wikiSpaceId)
+            if (!spaceIds.length) return []
+            query = query.condition("wikiSpaceId", "in", spaceIds)
+        }
         if (term) query = query.condition(termCondition(["wikiSpaceId", "description"], term))
         return Array.from(query.orderBy("wikiSpaceId").limit(choiceLimit).list()).map(row => ({
             value: row.wikiSpaceId,
@@ -1805,6 +1844,7 @@ const operations = {
     cloneValues,
     staffedStore,
     staffedGroup,
+    staffOf,
     // P3 (StoreMerchandising.js): the dated save, the date and reason checks and row dates, shared by the store modules
     dateOf,
     reason,

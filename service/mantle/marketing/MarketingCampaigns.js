@@ -188,11 +188,10 @@ function findCampaigns(p) {
     let query = find(CAMPAIGN).condition("organizationPartyId", "in", organizationIds)
     const searchText = text(p.text)
     if (searchText) {
-        const like = "%" + searchText.replace(/[\\%_]/g, character => "\\" + character) + "%"
         query = query.condition(
             cf.makeCondition(
                 ["marketingCampaignId", "campaignName", "campaignSummary"].map(field =>
-                    cf.makeCondition(field, "like", like).ignoreCase()
+                    cf.makeCondition(field, "contains", searchText).ignoreCase()
                 ),
                 "or"
             )
@@ -910,7 +909,9 @@ function findOwnedRoles(p) {
             organizationName(campaign.organizationPartyId),
         resourceKind: "assignment",
         transferable: true,
-        note: null
+        ofPerson: true,
+        note: null,
+        organizationPartyId: campaign.organizationPartyId ?? null
     }))
     return {resourceList}
 }

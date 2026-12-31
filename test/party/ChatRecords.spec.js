@@ -108,8 +108,7 @@ feature("the chat part of the shell counts: the unread messages from others by e
         at(2)
         settled()
         const notificationsBefore = as("Tia", () => call("mantle.party.PartyServices.count#UserNotifications", {}))
-        seq.report = send("Uri", room.ops, `<p>Hey ${mention("Tia")}, the report is due</p>`,
-                { roomUrl: `/qapps/Comms/Chat?chatRoomId=${room.ops}` }).eventSeq
+        seq.report = send("Uri", room.ops, `<p>Hey ${mention("Tia")}, the report is due</p>`).eventSeq
         settled()
         const notificationsAfter = as("Tia", () => call("mantle.party.PartyServices.count#UserNotifications", {}))
         const tia = counts("Tia")
@@ -366,6 +365,45 @@ feature("the same message is one communication event; a room the user may not re
         chatEvents == 1
         notMember.includes(`Chat room ${room.direct} not found`)
         kind.includes("task, request or event")
+    },
+})
+
+feature("a message from another network goes on a record under the name everyone has for its sender, a text member's under the room's", {
+    when() {
+        at(40)
+        const domain = "xmpp-server@domain"
+        setConf(domain, "moqui.local")
+        const filed = (chatRoomId, eventSeq) => {
+            const made = as("Tia", () => call(`${COMM}.create#RecordFromChatMessage`, { chatRoomId, eventSeq, recordKind: "request" }))
+            return { name: as("Tia", () => call(`${COMM}.findOrCreate#ChatCommunicationEvent`, { chatRoomId, eventSeq })).chatMessage.senderName,
+                requestId: made.requestId }
+        }
+        let remote, shown
+        try {
+            as("Tia", () => call("org.moqui.chat.XmppServices.store#RosterItem", { jid: "pal@remote.test", name: "My name for them" }))
+            const came = call("org.moqui.chat.XmppServices.receive#RemoteStanza", { domain: "remote.test", from: "pal@remote.test/phone",
+                to: "ch.tia@moqui.local", username: "ch.tia", stanza: "message", type: "chat", id: "ch-m1", body: "Hello there" })
+            const event = as("Tia", () => call(`${CHAT}.get#Timeline`, { chatRoomId: came.chatRoomId })).eventList.find((row) => row.type == "message")
+            shown = event.senderName
+            remote = filed(came.chatRoomId, event.eventSeq)
+        } finally { setConf(domain, null) }
+        // a text member of a room, as SmsRoom.js keeps one
+        const make = (entity, fields) => ec.entity.makeValue(entity).setAll(fields).create()
+        make("moqui.chat.ChatBridge", { chatBridgeId: "CH_SPEC_TEXT", typeEnumId: "CbtXmpp", name: "Texts", statusId: "CbsNotConnected" })
+        make("moqui.chat.ChatExternalUser", { chatExternalUserId: "CH_SPEC_TEXT", chatBridgeId: "CH_SPEC_TEXT", externalUserId: "+15550100077" })
+        make("moqui.chat.ChatActor", { chatActorId: "CH_SPEC_TEXT", chatExternalUserId: "CH_SPEC_TEXT" })
+        make("moqui.chat.ChatRoomBridge", { chatRoomBridgeId: "CH_SPEC_TEXT", chatRoomId: room.ops, chatBridgeId: "CH_SPEC_TEXT",
+            externalRoomId: "text:ch-spec", memberChatActorId: "CH_SPEC_TEXT", memberName: "Pat of the crew", fromDate: ec.user.nowTimestamp })
+        const textSeq = send("Tia", room.ops, "<p>On my way</p>").eventSeq
+        ec.entity.find("moqui.chat.ChatEvent").condition({ chatRoomId: room.ops, eventSeq: textSeq })
+            .updateAll({ senderUserId: null, senderActorId: "CH_SPEC_TEXT" })
+        return { shown, remote, text: filed(room.ops, textSeq) }
+    },
+    then({ shown, remote, text }) {
+        shown == "My name for them"
+        remote.name == "pal@remote.test"
+        remote.requestId != null
+        text.name == "Pat of the crew"
     },
 })
 

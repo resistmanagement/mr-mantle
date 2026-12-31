@@ -141,6 +141,9 @@
         confirmation link of each attempt -->
     <moqui.basic.Enumeration enumId="MdsrcSubscriptionVerify" description="Subscription verification" sequenceNum="40"
             enumTypeId="MessageDeliverySource" enumCode="mantle.marketing.MarketingPortalServices.build#VerificationDelivery"/>
+    <!-- and of the notice to who joins or leaves a list whose policy names a template for it (SubscriptionMessages.js) -->
+    <moqui.basic.Enumeration enumId="MdsrcSubscriptionNotice" description="List subscription notice" sequenceNum="41"
+            enumTypeId="MessageDeliverySource" enumCode="mantle.marketing.AudienceServices.build#MembershipNotice"/>
     <!-- ===== end of Marketing P7 ===== -->
 
     <!-- ===== Marketing P8: sends and the composer (impl-marketing P8; design-marketing §5 Compose TestSend, §18 Test message) ===== -->
@@ -227,12 +230,12 @@
 
     <!-- ===== Marketing P15: tracking links and capture; a landing page's optional review (impl-marketing P15, §4 Nov 14) ===== -->
     <!-- A landing page's review (MarketingApprovals.js, the page kind): asked by a content author of the page, sent to the holders of
-        MARKETING_APPROVE who work for the mount's organization, decided at the text version the notice names; publishing stays the
-        content grant's act with or without it. The BOSS link is Marketing's setup. -->
+        MARKETING_APPROVE who work for the mount's organization, decided at the text version the notice names, and approved only on the page the link
+        opens, beside what the version changes (approveAtLink); publishing stays the content grant's act with or without it. The BOSS link is Marketing's setup. -->
     <moqui.security.user.NotificationTopic topic="MarketingPageReview" inboxEnumId="NinNotifications"
             description="Marketing landing page to review" typeString="info" showAlert="Y" persistOnSend="Y" receiveNotifications="Y"
             isPrivate="Y" emailTemplateId="NOTIFICATION"
-            approveServiceName="mantle.marketing.CampaignServices.approve#MarketingTarget"
+            approveServiceName="mantle.marketing.CampaignServices.approve#MarketingTarget" approveAtLink="Y"
             refuseServiceName="mantle.marketing.CampaignServices.refuse#MarketingTarget" refuseReasonRequired="Y"
             titleTemplate="Review landing page ${targetName}"/>
     <moqui.server.TopicRegistration topic="MarketingPageReview" ownerApp="Marketing" purpose="A landing page waiting for the user's review"

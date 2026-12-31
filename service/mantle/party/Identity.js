@@ -34,17 +34,14 @@ const GLOBAL = "ADMIN_IDENTITY_GLOBAL"
 // them), and the representative a membership may also be
 const staffRelationships = ["PrtAgent", "PrtEmployee", "PrtMember"]
 const membershipRelationships = staffRelationships.concat(["PrtRepresentative"])
-const ms = value =>
-    value == null || value === ""
-        ? null
-        : value instanceof Date
-          ? value.getTime()
-          : /^-?\d+$/.test(String(value))
-            ? Number(value)
-            : Date.parse(String(value))
-const nowMs = () => ms(ec.user.nowTimestamp)
 const iso = value => (value == null ? null : new Date(value).toISOString())
-const {text, refusal: refused} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {
+    blank,
+    text,
+    refusal: refused,
+    nowMillis: nowMs,
+    toMillis: ms
+} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const stamp = row => String(ms(row?.lastUpdatedStamp) ?? "")
 const openAt = lib.active
 // a framework service called with authorization on, so the EECAs of the security records decide each write
@@ -144,16 +141,20 @@ function scopedOrganizations(userIds) {
 const inScope = userId => scopedOrganizations([userId]).get(text(userId)) || []
 // a party's name, another user's personal contact by its ID (EntityLib partyName)
 const partyName = partyId => lib.partyName(partyId)
-// The internal organizations a party works for now, from its own relationships.
-function partyOrganizations(partyId) {
+// The internal organizations a party works for now, from its own relationships; with later, those where its work starts later
+// too, for a question about the whole account, which those people get as it is.
+function partyOrganizations(partyId, later = false) {
     if (!partyId) return []
     const at = nowMs()
+    const counts = row => {
+        if (!later) return openAt(row, at)
+        const thruDate = ms(row.thruDate) ?? Infinity
+        return thruDate > at && thruDate > (ms(row.fromDate) ?? -Infinity)
+    }
     return Array.from(
         new Set(
             rows(RELATIONSHIP, {fromPartyId: partyId})
-                .filter(
-                    row => staffRelationships.includes(row.relationshipTypeEnumId) && openAt(row, at) && isInternal(row.toPartyId)
-                )
+                .filter(row => staffRelationships.includes(row.relationshipTypeEnumId) && counts(row) && isInternal(row.toPartyId))
                 .map(row => row.toPartyId)
         )
     )
@@ -163,6 +164,7 @@ function partyOrganizations(partyId) {
 // other organization does, it has a relationship with the person of any kind and date, the person applied to it, or the person
 // is a contact of a company it owns or has a relationship with; or the instance has no other organization. A user's personal
 // contact is known: the callers refuse another user's before they ask.
+const households = () => ec.resource.script("component://mr-mantle/service/mantle/party/Households.js")
 function knownTo(partyId, organizationIds) {
     const ids = Array.from(organizationIds || [])
     if (!ids.length) return false
@@ -186,10 +188,12 @@ function knownTo(partyId, organizationIds) {
     if (applied) return true
     const companyIds = new Set(rows(RELATIONSHIP, {fromPartyId: partyId}).map(row => row.toPartyId))
     if (Array.from(companyIds).some(id => !isInternal(id) && (ids.includes(ownerOf(id)) || relatedTo(id)))) return true
-    return !rows("mantle.party.PartyRole", {roleTypeId: "OrgInternal"}).some(row => !ids.includes(row.partyId))
+    // a household is no other organization: who is in one works for it, and is not asked about here
+    return households().everyBusiness(ids)
 }
 // The identity userId as the caller may administer it: its account, all of its internal organizations (owners, read without
-// filters), those in scope (the filtered find) and whether it works for another; refused alike when missing or out of scope.
+// filters), those in scope (the filtered find) and whether it works for another (shared), or is to start at one (startsBeyond,
+// shared too); refused alike when missing or out of scope.
 // An identity of no organization is in scope for an instance administrator only.
 function identity(userId, userScope = null) {
     const account = text(userId) ? one(ACCOUNT, {userId: text(userId)}) : null
@@ -198,8 +202,20 @@ function identity(userId, userScope = null) {
     const scoped = inScope(account.userId).filter(id => owners.includes(id))
     if (!(scoped.length || (!owners.length && (userScope ? userScope.all : access.systemAdmin()))))
         denied("RECORD_UNAVAILABLE", "User " + text(userId) + " is not available")
-    return {account, owners, inScope: scoped, shared: scoped.length < owners.length}
+    const startsBeyond = startsOutside(account.partyId, owners, () => (userScope || scope()).organizationIds)
+    return {account, owners, inScope: scoped, startsBeyond, shared: scoped.length < owners.length || startsBeyond}
 }
+// Whether the party's work starts later at an internal organization that is none of owners (where it works now) and none of those
+// administered (a function, asked only when there is one).
+function startsOutside(partyId, owners, administeredIds) {
+    const starting = partyOrganizations(partyId, true).filter(id => !owners.includes(id))
+    if (!starting.length) return false
+    const mine = administeredIds()
+    return starting.some(id => !mine.includes(id))
+}
+// how a refusal says that an identity is shared
+const sharedText = found =>
+    (found.inScope.length < found.owners.length ? " also works for" : " starts later at") + " an organization you do not administer"
 // An account-wide change of the identity: refused (a reason) when it is shared beyond the caller's scope and the caller
 // lacks ADMIN_IDENTITY_GLOBAL.
 function accountWideRefusal(found) {
@@ -207,16 +223,17 @@ function accountWideRefusal(found) {
         return refused(
             "IDENTITY_GLOBAL",
             (found.account.userFullName || found.account.username) +
-                " also works for an organization you do not administer: an account-wide change needs " +
+                sharedText(found) +
+                ": an account-wide change needs " +
                 GLOBAL
         )
     return null
 }
 // Whether a person's change of another's account outside the identity services (its sign-in fields, its enabling and disabling, a
 // group given or ended: Marble's party pages, PartyServices update#PartyUserAccount and update#Account) is refused, for the reason
-// answered, or null: one of a person who works for an organization the caller does not administer needs ADMIN_IDENTITY_GLOBAL, as a
-// hire's groups do (Lifecycle.js grants). With accountWide false (a reset password mailed to the person) working for one the caller
-// administers is enough. An account whose person works for none, as a customer's, is not limited here. One's own account, a caller
+// answered, or null: one of a person who works, or starts later, for an organization the caller does not administer needs ADMIN_IDENTITY_GLOBAL, as a
+// hire's groups do (Lifecycle.js grants). With accountWide false (a reset password mailed to the person) working now for one the
+// caller administers is enough, and work that starts later counts only for a person who works for none yet. An account whose person works for none, as a customer's, is not limited here. One's own account, a caller
 // whose authorization limits them to no organization (administered: null) or who is an instance administrator, and work with
 // authorization disabled are not asked. The permission of the change, and an account holding access the caller lacks, are the
 // changing service's to check.
@@ -225,10 +242,11 @@ function accountChangeRefusal(userId, accountWide = true) {
     const mine = administered()
     if (!mine || ec.user.hasPermission(GLOBAL)) return null
     const account = text(userId) ? one(ACCOUNT, {userId: text(userId)}) : null
-    const owners = partyOrganizations(account?.partyId)
+    const present = accountWide ? [] : partyOrganizations(account?.partyId)
+    const owners = present.length ? present : partyOrganizations(account?.partyId, true)
     const outside = owners.filter(id => !mine.includes(id))
     if (!outside.length || (!accountWide && outside.length < owners.length)) return null
-    return refused("IDENTITY_GLOBAL", "This person works for an organization you do not administer: changing their access needs " + GLOBAL)
+    return refused("IDENTITY_GLOBAL", "This person works, or starts later, for an organization you do not administer: changing their access needs " + GLOBAL)
 }
 // Refuses such a change, first without the permission named.
 function requireAccountChange(userId, permission = null, accountWide = true) {
@@ -325,6 +343,7 @@ function findUsers(p) {
         .filter(row => (row.site ? includePublic : row.organizations.length > 0))
         .filter(row => !organizationPartyId || row.organizations.includes(organizationPartyId))
         .filter(row => !state || row.state === state)
+    const administeredIds = scope().organizationIds
     const page = all.slice(offset, offset + limit).map(row => ({
         userId: row.account.userId,
         username: row.account.username || "",
@@ -334,7 +353,9 @@ function findUsers(p) {
         organizations: row.organizations.map(partyName).join(", "),
         organizationPartyIds: row.organizations,
         otherOrganizationCount: row.owners.length - row.organizations.length,
-        sharedBeyondScope: row.organizations.length < row.owners.length,
+        sharedBeyondScope:
+            row.organizations.length < row.owners.length ||
+            startsOutside(row.account.partyId, row.owners, () => administeredIds),
         relationshipKind: row.account.displayAccount === "Y" ? "display" : row.site ? "site" : "staff",
         relationshipText: row.account.displayAccount === "Y" ? "Display account" : row.site ? "Site relationship" : "Staff",
         state: row.state,
@@ -447,7 +468,7 @@ function getAccount(p) {
         canRecoverFactor: canChangeAccount && !!recovery.canRequest,
         accountChangeReason:
             manage && found.shared && !global
-                ? "This identity also works for an organization you do not administer: account-wide changes need " + GLOBAL
+                ? "This identity" + sharedText(found) + ": account-wide changes need " + GLOBAL
                 : held
                   ? held.reason
                   : null
@@ -508,16 +529,14 @@ function getAccountHistory(p) {
                 pkPrimaryValue: relationship.partyRelationshipId
             })
         )
-    // a date's audit text is its millis: shown as a time
+    // a date's audit text is its millis, or the text it was written with: shown as a time of the user's
     const dateFields = ["fromDate", "thruDate", "terminateDate"]
-    const shown = (name, value) =>
-        value == null || value === ""
-            ? ""
-            : dateFields.includes(name) && /^-?\d+$/.test(String(value))
-              ? Number(value) === 0
-                  ? "the start"
-                  : new Date(Number(value)).toISOString().slice(0, 16).replace("T", " ")
-              : String(value)
+    const shown = (name, value) => {
+        const words = String(value ?? "")
+        if (!words || !dateFields.includes(name)) return words
+        const time = /^-?\d+$/.test(words) ? Number(words) : Date.parse(words)
+        return time === 0 ? "the start" : Number.isFinite(time) ? ec.l10n.format(time, "yyyy-MM-dd HH:mm") : words
+    }
     for (const row of audits) {
         const field = fieldNames[row.changedFieldName] || row.changedFieldName
         const subject =
@@ -589,7 +608,7 @@ function storeOrganizationMembership(p, newPerson = false) {
         }
         if ((ms(row.thruDate) ?? Infinity) <= now) return refused("MEMBERSHIP_ENDED", "The membership has already ended")
         const thruDate = p.thruDate != null && p.thruDate !== "" ? ms(p.thruDate) : now
-        if (!Number.isFinite(thruDate) || thruDate < now - 60000) throw new Error("A membership ends now or later")
+        if (thruDate == null || thruDate < now - 60000) throw new Error("A membership ends now or later")
         if (reason) ec.context.putAll({thruDate_changeReason: reason})
         const value = ec.entity.makeValue(RELATIONSHIP)
         value.setFields(
@@ -633,8 +652,8 @@ function storeOrganizationMembership(p, newPerson = false) {
     if (!membershipRelationships.includes(relationshipTypeEnumId))
         throw new Error("A membership is an employee, agent, member or representative relationship")
     const fromDate = p.fromDate != null && p.fromDate !== "" ? ms(p.fromDate) : now
-    const thruDate = p.thruDate != null && p.thruDate !== "" ? ms(p.thruDate) : null
-    if (!Number.isFinite(fromDate) || (thruDate != null && thruDate <= fromDate))
+    const thruDate = ms(p.thruDate)
+    if (fromDate == null || (thruDate == null ? !blank(p.thruDate) : thruDate <= fromDate))
         throw new Error("The membership must end after it starts")
     const overlapping = rows(RELATIONSHIP, {fromPartyId: partyId, toPartyId: organizationPartyId, relationshipTypeEnumId}).some(
         row => (ms(row.fromDate) ?? -Infinity) < (thruDate ?? Infinity) && (ms(row.thruDate) ?? Infinity) > fromDate
@@ -727,6 +746,8 @@ function createStaffAccount(p) {
         throw new Error("Give the person's first and last name, or choose a person")
     if (find(ACCOUNT).condition("username", username).count() > 0)
         return refused("USERNAME_EXISTS", "Username " + username + " is already in use")
+    const outside = ec.resource.script("component://mr-mantle/service/mantle/party/CustomerAccounts.js").againstStaff(bundleGroupIdList)
+    if (outside) return refused("OUTSIDE_GROUP", outside)
     const proposal = callAuthorized("org.moqui.admin.AccessServices.check#GrantProposal", {bundleGroupIdList})
     if (!proposal.allowed) return refused(proposal.reasonCode, proposal.reason, {bundleList: proposal.bundleList})
     const reason = text(p.reason).slice(0, 255) || null
@@ -794,14 +815,10 @@ function storeAccount(p) {
             .ipAllowedRefusal(account.userId, fields.ipAllowed)
         if (refusal) return refused(refusal.reasonCode, refusal.reason)
     }
-    const reason = text(p.reason).slice(0, 255)
-    if (reason) ec.context.putAll(Object.fromEntries(Object.keys(fields).map(name => [name + "_changeReason", reason])))
+    const changes = Object.assign({userId: account.userId, changeReason: text(p.reason) || null}, fields)
     if (account.partyId)
-        callAuthorized(
-            "mantle.party.PartyServices.update#PartyUserAccount",
-            Object.assign({userId: account.userId, partyId: account.partyId}, fields)
-        )
-    else callAuthorized("org.moqui.impl.UserServices.update#UserAccount", Object.assign({userId: account.userId}, fields))
+        callAuthorized("mantle.party.PartyServices.update#PartyUserAccount", Object.assign({partyId: account.partyId}, changes))
+    else callAuthorized("org.moqui.impl.UserServices.update#UserAccount", changes)
     return {
         applied: true,
         reasonCode: null,
@@ -920,11 +937,13 @@ function recoverFactor(p) {
 // filter#AdministratorsInReach (user-facade/factor-recovery@approver-scope-service): of these administrators, those whose own
 // pages reach the account for an account-wide change. The rule of identity() and accountWideRefusal above, for other users than
 // the caller: an administrator of the instance reaches every account; one of the ADMIN area every account of an organization;
-// another the accounts of the organizations they belong to (what MANTLE_USER_ORG filters by), and an account that also works for
-// one beyond those only with ADMIN_IDENTITY_GLOBAL.
+// another the accounts of the organizations they belong to (what MANTLE_USER_ORG filters by), and an account that also works, or
+// starts later, for one beyond those only with ADMIN_IDENTITY_GLOBAL.
 function administratorsInReach(p) {
     const ids = Array.from(p.administratorIds || []).map(text)
-    const owners = partyOrganizations(one(ACCOUNT, {userId: text(p.userId)})?.partyId)
+    const ownPartyId = one(ACCOUNT, {userId: text(p.userId)})?.partyId
+    const owners = partyOrganizations(ownPartyId)
+    const all = partyOrganizations(ownPartyId, true)
     const instance = new Set(rows(MEMBER, {userGroupId: "ADMIN"}).filter(row => openAt(row, nowMs())).map(row => row.userId))
     const global = new Set(access.heldBy(ids, [GLOBAL]))
     const reaches = userId => {
@@ -934,8 +953,8 @@ function administratorsInReach(p) {
         const partyId = one(ACCOUNT, {userId})?.partyId
         if (!partyId) return false
         const own = ec.service.sync().name("mantle.party.PartyServices.get#PartyInternalOrgIds").parameters({partyId}).disableAuthz().call()
-        const within = owners.filter(id => Array.from(own?.userOrgIds || []).includes(id))
-        return within.length > 0 && (within.length === owners.length || global.has(userId))
+        const within = id => Array.from(own?.userOrgIds || []).includes(id)
+        return owners.some(within) && (all.every(within) || global.has(userId))
     }
     return {administratorIds: ids.filter(reaches)}
 }

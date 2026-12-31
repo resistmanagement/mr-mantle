@@ -293,7 +293,28 @@ feature("two drafts cannot together return more than was shipped and invoiced", 
         })
         const evaluated = run(users.agent, P + "evaluate#ReturnPolicy", {orderId: ids.orderId})
         ids.draftReturn = first.returnId
+        // a line of an order shipped two months ago, on the same return, is judged by that order's days
+        const oldOrderId = sale([
+            [productA, 1, 20],
+            [productB, 1, 20]
+        ])
+        for (const issuance of rows("mantle.product.issuance.AssetIssuance", {orderId: oldOrderId}))
+            issuance.set("issuedDate", Number(ec.user.nowTimestamp) - 60 * 86400000).update()
+        const mixed = run(users.agent, P + "submit#CustomerReturn", {
+            operationKey: key(),
+            returnId: first.returnId,
+            draft: true,
+            lineList: [{...line(oldOrderId, productB, 1), orderId: oldOrderId}]
+        })
+        const oldLine = items(first.returnId).find(row => row.orderId === oldOrderId)
+        run(users.agent, P + "save#ReturnItem", {
+            returnId: first.returnId,
+            returnItemSeqId: oldLine?.returnItemSeqId,
+            returnQuantity: 0
+        })
         return {
+            mixed,
+            oldOrderId,
             first,
             second,
             raise,
@@ -302,7 +323,9 @@ feature("two drafts cannot together return more than was shipped and invoiced", 
             firstStatus: one("mantle.order.return.ReturnHeader", {returnId: first.returnId}).statusId
         }
     },
-    then({first, second, raise, evaluated, returnable, firstStatus}) {
+    then({mixed, oldOrderId, first, second, raise, evaluated, returnable, firstStatus}) {
+        mixed.error == ""
+        mixed.lineRows.map(row => (row.orderId == oldOrderId ? "old:" : "new:") + row.exceptions.join()).sort().join(" ") == "new: old:OUTSIDE_WINDOW"
         first.error == ""
         firstStatus == "ReturnCreated"
         code(second) == "QUANTITY_EXCEEDS_ELIGIBLE"
@@ -451,7 +474,7 @@ feature(
     }
 )
 
-feature("an exception: the reason the policy does not allow, approved through the topic at the message's revision", {
+feature("v5.0.0-2.3.1: an exception: the reason the policy does not allow, approved through the topic at the message's revision", {
     when() {
         // the manual-review draft of feature 1 is cancelled so its unit is free again
         run(users.agent, P + "cancel#CustomerReturn", {returnId: ids.manualReturn})
@@ -468,6 +491,10 @@ feature("an exception: the reason the policy does not allow, approved through th
             recordId: submitted.returnId,
             message: {}
         })
+        // nor does a direct decision that names none
+        const blind = ["approve", "refuse"].map(decision =>
+            run(users.manager, P + "decide#ReturnException", {returnId: submitted.returnId, decision, reason: "Spec"})
+        )
         const staleMessage = run(users.manager, P + "approve#ReturnException", {
             recordEntityName: "mantle.order.return.ReturnHeader",
             recordId: submitted.returnId,
@@ -551,6 +578,7 @@ feature("an exception: the reason the policy does not allow, approved through th
             submitted,
             blocked,
             noRevision,
+            blind,
             staleMessage,
             refuseNoReason,
             selfApproved,
@@ -568,6 +596,7 @@ feature("an exception: the reason the policy does not allow, approved through th
     },
     then(r) {
         const {submitted, blocked, noRevision, staleMessage, refuseNoReason, selfApproved, selfAllowed, approved, authorized} = r
+        r.blind.every(out => code(out) == "REVISION_REQUIRED")
         code(selfApproved) == "SELF_APPROVAL"
         code(selfAllowed) == ""
         // one approval of the exception, asked by the agent at submit and approved by them under the policy, marked
@@ -718,6 +747,52 @@ feature("closing a return remainder keeps only handled shipment quantities and c
         partial.source.quantity == 1 && partial.source.quantityNotHandled == 0
         partial.item.returnQuantity == 1 && partial.item.receivedQuantity == 1
         partial.receipts.length == 1 && partial.receipts[0].quantityAccepted == 1
+    }
+})
+
+feature("the rest of a return received in part is still expected: no other return takes it until it is closed", {
+    when() {
+        const orderId = sale([[productA, 3, 20]])
+        const submit = (quantity, response) =>
+            run(users.agent, P + "submit#CustomerReturn", {
+                operationKey: key(),
+                orderId,
+                draft: quantity < 3,
+                lineList: [line(orderId, productA, quantity, "RrsnDefective", response)]
+            })
+        const {returnId} = submit(3, "RrspManual")
+        run(users.authorizer, P + "authorize#Return", {operationKey: key(), returnId, reason: "Three come back"})
+        const shipmentId = shipmentOf(returnId)
+        svc("mantle.shipment.ShipmentServices.receive#ShipmentProduct", {
+            ...{shipmentId, productId: productA, facilityId: facility, quantityAccepted: 1, statusId: "AstOnHold"}
+        })
+        svc("mantle.shipment.ShipmentServices.deliver#Shipment", {shipmentId})
+        const part = items(returnId)[0]
+        const left = () =>
+            toDecimal(
+                svc("mantle.order.ReturnServices.calculate#OrderItemReturnable", {orderId, orderItemSeqId: part.orderItemSeqId})
+                    .returnableQuantity
+            ).toNumber()
+        const expected = left()
+        // of an item completed as it is, no more comes
+        const {receivableOf} = ec.resource.script("component://mr-mantle/service/mantle/order/ReturnHeaders.js")
+        const receivable = [part.statusId, "ReturnCompleted"].map(statusId => receivableOf(Object.assign({}, part, {statusId})).toNumber())
+        const found = run(users.agent, P + "find#ServiceReturns", {view: "manual", orderId}).returnRows
+        const early = submit(2, "RrspCredit")
+        const closed = run(users.authorizer, P + "close#ReturnRemainder", {returnId, reason: "Two stay out"})
+        const [item] = items(returnId)
+        return {part, expected, receivable, row: found[0], early, closed, item, left: left(), later: submit(2, "RrspCredit")}
+    },
+    then({part, expected, receivable, row, early, closed, item, left, later}) {
+        part.statusId == "ReturnManResp" && part.returnQuantity == 1 && part.receivedQuantity == 1
+        expected == 0
+        receivable == [3, 1]
+        row.authorizedQuantity == "3"
+        code(early) == "QUANTITY_EXCEEDS_ELIGIBLE"
+        closed.error == "" && closed.statusId == "ReturnManResp" && closed.closedItems[0].closedQuantity == "2"
+        item.statusId == "ReturnManResp" && item.returnQuantity == 1
+        left == 2
+        later.error == ""
     }
 })
 
@@ -969,7 +1044,7 @@ feature(
     }
 )
 
-feature("a returned charge's quantity is raised up to the charge billed", {
+feature("a returned charge's quantity is raised up to the charge billed, less what another return takes", {
     when() {
         login("john.doe")
         const O = "mantle.order.OrderServices."
@@ -986,26 +1061,33 @@ feature("a returned charge's quantity is raised up to the charge billed", {
         svc(O + "place#Order", {orderId})
         svc(O + "approve#Order", {orderId})
         svc("mantle.shipment.ShipmentServices.ship#OrderPart", {orderId, orderPartSeqId})
-        const {returnId} = svc("mantle.order.ReturnServices.create#Return", {
-            vendorPartyId: org,
-            customerPartyId: customer,
-            facilityId: facility
+        const [first, second] = [1, 2].map(() => {
+            const {returnId} = svc("mantle.order.ReturnServices.create#Return", {
+                vendorPartyId: org,
+                customerPartyId: customer,
+                facilityId: facility
+            })
+            const {returnItemSeqId} = svc("mantle.order.ReturnServices.add#OrderItemToReturn", {
+                returnId,
+                orderId,
+                orderItemSeqId,
+                returnQuantity: 1,
+                returnPrice: 5,
+                returnReasonEnumId: "RrsnDefective",
+                returnResponseEnumId: "RrspCredit"
+            })
+            return {returnId, returnItemSeqId}
         })
-        const {returnItemSeqId} = svc("mantle.order.ReturnServices.add#OrderItemToReturn", {
-            returnId,
-            orderId,
-            orderItemSeqId,
-            returnQuantity: 1,
-            returnPrice: 5,
-            returnReasonEnumId: "RrsnDefective",
-            returnResponseEnumId: "RrspCredit"
-        })
-        svc("mantle.order.ReturnServices.update#ReturnItem", {returnId, returnItemSeqId, returnQuantity: 2})
-        const item = one("mantle.order.return.ReturnItem", {returnId, returnItemSeqId})
-        return {quantity: toDecimal(item.returnQuantity).toNumber(), price: toDecimal(item.returnPrice).toNumber()}
+        const raise = values => run("john.doe", "mantle.order.ReturnServices.update#ReturnItem", {...first, ...values})
+        const held = [{returnQuantity: 2}, {returnPrice: 6}, {returnPrice: 4}].map(values => code(raise(values)))
+        svc("mantle.order.ReturnServices.delete#ReturnItem", second)
+        const raised = code(raise({returnQuantity: 2, returnPrice: 5}))
+        const item = one("mantle.order.return.ReturnItem", first)
+        return {held, raised, quantity: toDecimal(item.returnQuantity).toNumber(), price: toDecimal(item.returnPrice).toNumber()}
     },
-    then({quantity, price}) {
-        quantity == 2 && price == 5
+    then({held, raised, quantity, price}) {
+        held == ["PRICE_ABOVE_BILLED", "PRICE_ABOVE_BILLED", ""]
+        raised == "" && quantity == 2 && price == 5
     }
 })
 

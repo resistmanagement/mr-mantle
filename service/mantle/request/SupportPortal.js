@@ -9,7 +9,7 @@
 // its status, its outward messages (no note, internal message, status update or call logged as internal; a staff mail only once
 // sent), its files of the customer-shared type, the customer's template values, its customer-visible order and return links,
 // its revision and what the page may do; help is the published pages of the Support mount's customer and public knowledge
-// sources (an anonymous reader only public ones). Nothing internal is accepted from a page: the queue and type are among the
+// sources (an anonymous reader only public ones), searched by title and text. Nothing internal is accepted from a page: the queue and type are among the
 // mount's offers, the priority, assignee and SLA are the queue's, and the template values are checked for the customer
 // audience. Refusals are PASS error kinds (NotFound, AuthenticationRequired, Unprocessable, Conflict, Tarpit), saying nothing
 // of a record the asker may not reach. CC0 1.0 Universal plus Grant of Patent License.
@@ -33,7 +33,7 @@ const REQUEST = "mantle.request.Request",
     PAGE = "moqui.resource.wiki.WikiPage",
     FEEDBACK = "mantle.request.support.ArticleFeedback"
 const SHARED = "RqCntCustomerShared"
-const openStatuses = ["ReqSubmitted", "ReqReviewed", "ReqInProgress", "ReqWaitingCustomer", "ReqOnHold"]
+const {openStatuses} = ec.resource.script("component://mr-mantle/service/mantle/request/CaseStatuses.js")
 // the customer's words for a case's status when its workflow's mapping has no customer label
 const customerTexts = {
     ReqSubmitted: "Received",
@@ -46,20 +46,21 @@ const customerTexts = {
 }
 // message kinds that are never the customer's: a note, an internal message, a status update
 // RATE_SITE_LIMIT: a site's article ratings an hour, whoever sends them (SEC-PSS-25), as Marketing's anonymous writes are
+// SEARCH_LIMIT: a requester's searches of the help in ten minutes, as the Shop's, for each reads the words of all its articles
 // CODE_LIMIT, CODE_ORDER_LIMIT: an order link's emailed codes (SEC-PSS-23), a requester's in ten minutes and an order's an hour
 const POST_LIMIT = 30,
     RATE_LIMIT = 30,
     RATE_SITE_LIMIT = 500,
+    SEARCH_LIMIT = 120,
     CODE_LIMIT = 5,
     CODE_ORDER_LIMIT = 5
 const dayMs = 86400000
 
-const {blank, textOrNull: text, enumText} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {blank, textOrNull: text, enumText, dayText} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const now = () => ec.user.nowTimestamp
 const nowMs = () => Number(ms(now()))
 const L = words => ec.l10n.localize(words)
 const dateText = value => (value == null || value === "" ? "" : ec.l10n.format(new Date(Number(ms(value))), "d MMM yyyy HH:mm"))
-const dayText = value => (value == null || value === "" ? "" : ec.l10n.format(new Date(Number(ms(value))), "d MMM yyyy"))
 const plain = value =>
     StringUtilities.stripTags(String(value ?? ""), " ")
         .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "")
@@ -107,17 +108,19 @@ function refused(error) {
     if (["RECORD_UNAVAILABLE", "PERMISSION_DENIED", "CUSTOMER_UNAVAILABLE"].includes(code)) unavailable()
     fail("Unprocessable", message)
 }
-// A post counts against its requester's limit first (the framework's sign-in limits, as a token lookup does).
-function throttle(kind, limit = POST_LIMIT) {
-    const key = ec.resource.script("component://framework/service/org/moqui/public/Account.js").requesterKey()
-    const allowed = ec.service
+// Counts something of a requester, and whether it is within the limit (the framework's sign-in limits, as a token lookup does).
+const requester = () => ec.resource.script("component://framework/service/org/moqui/public/Account.js").requesterKey()
+const isWithin = (kind, limit, key = requester()) =>
+    ec.service
         .sync()
         .throwOnError(true)
         .name("org.moqui.public.AccountServices.record#Attempt")
         .parameters({input: {key: kind + ":" + key, limit, windowMillis: 600000}})
         .requireNewTransaction(true)
         .call().result.allowed
-    if (!allowed) fail("Tarpit", "Too many attempts. Wait a few minutes and try again.")
+// A post counts against its requester's limit first.
+function throttle(kind, limit = POST_LIMIT) {
+    if (!isWithin(kind, limit)) fail("Tarpit", "Too many attempts. Wait a few minutes and try again.")
 }
 // What a page sends as a map or list: the value, or its JSON text (a form post through a remote frontend).
 function jsonOf(value, fallback) {
@@ -177,7 +180,8 @@ function askers(p, organizationPartyId, options = {}) {
 // An order link's write with its emailed code (SEC-PSS-23): none, a wrong one (its try counted) or one used, ended or expired is
 // refused.
 function requireChangeCode(link, changeCode) {
-    if (blank(changeCode)) fail("Unprocessable", "Enter the code we email to the order's address. Ask for it with Email me a code")
+    if (blank(changeCode))
+        fail("Unprocessable", "Enter the code we email to the order's address. Ask for it with Email me a code")
     const used = access().useChangeCode(link.capabilityId, changeCode)
     if (used === "expired") fail("Unprocessable", "This code has expired or was used. Ask for a new one")
     if (used !== "ok") fail("Unprocessable", "This code is not right. Check the email we sent and try again")
@@ -440,8 +444,8 @@ function helpSources(organizationPartyId, customer) {
 function articleRow(page) {
     return {wikiPageId: page.wikiPageId, title: String(page.pagePath).split("/").pop(), pagePath: page.pagePath}
 }
-// The published help a query finds (KnowledgeServices' customer-visible suggestions, F59), or with no query the sources' first
-// published pages; only pages of the asker's sources.
+// The published help a query finds by title and text (KnowledgeServices' customer-visible suggestions, F59; helpSearch), or with no query
+// the sources' first published pages; only pages of the asker's sources.
 function helpArticles(organizationPartyId, customer, query, limit = 10) {
     const sources = helpSources(organizationPartyId, customer)
     if (!sources.length) return []
@@ -449,14 +453,15 @@ function helpArticles(organizationPartyId, customer, query, limit = 10) {
     if (!blank(query)) {
         const found = knowledge().execute("suggestions", {
             organizationPartyId,
-            text: String(query).slice(0, 200),
+            text: String(query).slice(0, 300),
             customerVisible: true,
-            limit: 50
+            askerSourceIds: Array.from(ids),
+            limit
         })
         return Array.from(found.articleList || [])
             .filter(row => ids.has(row.serviceKnowledgeSourceId) && row.published)
             .slice(0, limit)
-            .map(row => ({wikiPageId: row.wikiPageId, title: row.title, pagePath: row.pagePath}))
+            .map(({wikiPageId, title, pagePath, localeLanguage}) => ({wikiPageId, title, pagePath, localeLanguage}))
     }
     const out = []
     for (const spaceId of Array.from(new Set(sources.map(source => source.wikiSpaceId)))) {
@@ -472,6 +477,21 @@ function helpArticles(organizationPartyId, customer, query, limit = 10) {
     }
     return out
 }
+// The articles of a page's search, which counts against who asks: an account by itself, so that people behind one address do not use up each
+// other's searches, anybody else by the address. Over the limit nothing is searched and isLimited says so; the page stands, as a search never
+// comes between a customer and a case.
+function searched(organizationPartyId, customer, query, limit) {
+    const {userId} = ec.user,
+        isLimited = !blank(query) && !isWithin("support-search", SEARCH_LIMIT, userId ? "user:" + userId : requester())
+    return {articleList: isLimited ? [] : helpArticles(organizationPartyId, customer, query, limit), searchLimited: isLimited}
+}
+// find#HelpArticles: the same articles for server code that limits its askers itself (the questions to Grok, OutsideServices.ask#Question).
+function findHelpArticles(p) {
+    const organizationPartyId = served(p.siteId)
+    return {
+        articleList: blank(p.query) ? [] : helpArticles(organizationPartyId, actingFor(organizationPartyId).length > 0, p.query)
+    }
+}
 function getSupportHome(p) {
     const organizationPartyId = served(p.siteId)
     const customers = actingFor(organizationPartyId)
@@ -481,7 +501,7 @@ function getSupportHome(p) {
         signedIn: !!ec.user.userId,
         customers: customers.map(row => ({partyId: row.partyId, name: row.name})),
         query: text(p.query) || "",
-        articleList: helpArticles(organizationPartyId, customers.length > 0, p.query),
+        ...searched(organizationPartyId, customers.length > 0, p.query),
         hoursNotice: queues.length ? hoursNotice(organizationPartyId, queues[0].requestCategoryId) : null,
         capabilities: {canSeeCases: customers.length > 0, canCreateCase: queues.length > 0, canSeeReturns: customers.length > 0}
     }
@@ -638,12 +658,12 @@ function findCustomerCases(p) {
     const query = text(p.query)?.toLowerCase() || null
     const state = ["open", "resolved", "all"].includes(p.statusCategory) ? p.statusCategory : "all"
     const pg = listPage(p, ["cases", query, state, blank(p.customerPartyId) ? null : String(p.customerPartyId)])
-    const userPartyId = ec.user.userAccount?.partyId
-    // each case of the chosen customers, with the customer it is listed for
+    // each case the account reads for the chosen customers, with the customer it is listed for
+    const listed = openedCases(organizationPartyId, casesOf(organizationPartyId, chosen))
     const customerOf = new Map()
     for (const customer of chosen)
-        for (const link of rows("mantle.request.RequestParty", {partyId: customer.partyId, roleTypeId: "Customer"}))
-            if (!customerOf.has(link.requestId) && lib.active(link)) customerOf.set(link.requestId, customer)
+        for (const row of listed)
+            if (row.partyId === customer.partyId && !customerOf.has(row.requestId)) customerOf.set(row.requestId, customer)
     const caseList = []
     let nextCursor = null
     if (customerOf.size) {
@@ -658,17 +678,7 @@ function findCustomerCases(p) {
             if (!pg.isAfter(updatedMs, request.requestId)) continue
             const profile = one(PROFILE, {requestId: request.requestId})
             if (!profile) continue
-            const parties = cases.partiesOf(request.requestId)
-            if (request.organizationPartyId !== organizationPartyId) continue
-            // a public form's case waits for its address to confirm it (SEC-PSS-87, caseFor)
-            if (request.senderVerified === "N") continue
             const customer = customerOf.get(request.requestId)
-            // a contact sees a colleague's case only as a customer administrator (the self account is the customer)
-            const own =
-                customer.administrator ||
-                request.filedByPartyId === userPartyId ||
-                parties.some(row => row.partyId === userPartyId && ["Reporter", "Customer"].includes(row.roleTypeId))
-            if (!own) continue
             if (state === "open" && !openStatuses.includes(request.statusId)) continue
             if (state === "resolved" && openStatuses.includes(request.statusId)) continue
             if (
@@ -759,7 +769,8 @@ function queueView(organizationPartyId, offered) {
 // cancel (CustomerOrders.js) and the published help a subject finds.
 function getCaseIntake(p) {
     const organizationPartyId = served(p.siteId)
-    const suggestions = blank(p.query) ? [] : null
+    const suggestions = customer =>
+        blank(p.query) ? {articleList: [], searchLimited: false} : searched(organizationPartyId, customer, p.query, 5)
     if (!blank(p.token)) {
         const target = ec.resource.script("component://mr-mantle/service/mantle/request/Channels.js").formTarget(p.token)
         if (!target || target.organizationPartyId !== organizationPartyId) unavailable()
@@ -779,7 +790,7 @@ function getCaseIntake(p) {
                 }
             ],
             customers: [],
-            articleList: suggestions || helpArticles(organizationPartyId, false, p.query, 5),
+            ...suggestions(false),
             capabilities: {canSubmit: true, takesFiles: true, needsSender: true}
         }
     }
@@ -810,7 +821,7 @@ function getCaseIntake(p) {
         queues: queues.map(offered => queueView(organizationPartyId, offered)),
         order,
         article,
-        articleList: suggestions || helpArticles(organizationPartyId, true, p.query, 5),
+        ...suggestions(true),
         capabilities: {canSubmit: queues.length > 0, takesFiles: true, needsSender: false}
     }
 }
@@ -818,7 +829,9 @@ function getCaseIntake(p) {
 function keepCaseFile(requestId, staged, description, contentTypeEnumId = SHARED) {
     if (!staged) return null
     const recordContentId = attachments.create("mantle.request.Request", requestId, {
-        contentTypeEnumId, description: description || staged.filename, contentDate: now(),
+        contentTypeEnumId,
+        description: description || staged.filename,
+        contentDate: now(),
         contentFile: {
             getName: () => staged.filename,
             getInputStream: () => ec.resource.getLocationReference(staged.location).openStream()
@@ -853,15 +866,25 @@ function createCustomerCase(p) {
 }
 // Whether an address is one the signed-in account verified (it answered the mail sent there).
 function accountVerified(address) {
-    const typed = String(address || "").trim().toLowerCase()
+    const typed = String(address || "")
+        .trim()
+        .toLowerCase()
     if (!ec.user.userId || !typed) return false
     return Array.from(
         ec.entity.find("moqui.security.public.VerifiedAddress").condition("userId", ec.user.userId).disableAuthz().list()
-    ).some(row => !!row.verifiedDate && String(row.emailAddress || "").trim().toLowerCase() === typed)
+    ).some(
+        row =>
+            !!row.verifiedDate &&
+            String(row.emailAddress || "")
+                .trim()
+                .toLowerCase() === typed
+    )
 }
 function intakeCase(p, organizationPartyId, key, stage) {
     // the site's organization goes to the token check itself (SEC-PSS-66), and to create#IntakeRequest's
-    const target = ec.resource.script("component://mr-mantle/service/mantle/request/Channels.js").formTarget(p.token, organizationPartyId)
+    const target = ec.resource
+        .script("component://mr-mantle/service/mantle/request/Channels.js")
+        .formTarget(p.token, organizationPartyId)
     if (!target || target.organizationPartyId !== organizationPartyId) unavailable()
     const operation = lib.operation({operationKey: key}, "SupportCaseIntake", organizationPartyId, {
         token: ec.user.singleUseCodeHash(String(p.token)),
@@ -1173,11 +1196,7 @@ function saveSetting(p) {
         queueIds: settingQueueIds(current).join(","),
         wikiSpaceIds: settingSpaceIds(current).join(",")
     }
-    p = lib.keepUnsent(p, currentLists, [
-        "queueIds",
-        "typeEnumIds",
-        "wikiSpaceIds"
-    ])
+    p = lib.keepUnsent(p, currentLists, ["queueIds", "typeEnumIds", "wikiSpaceIds"])
     const queueIds = Array.from(new Set(cases.listOf(p.queueIds)))
     for (const requestCategoryId of queueIds) {
         const queue = cases.queueOf(requestCategoryId)
@@ -1215,7 +1234,11 @@ function getSetting(p) {
     return {
         // the lists as the setting's readers take them, comma separated
         setting: row
-            ? {...lib.map(row), queueIds: settingQueueIds(row).join(",") || null, wikiSpaceIds: settingSpaceIds(row).join(",") || null}
+            ? {
+                  ...lib.map(row),
+                  queueIds: settingQueueIds(row).join(",") || null,
+                  wikiSpaceIds: settingSpaceIds(row).join(",") || null
+              }
             : null,
         sites: apps().sitesFor("support", organizationPartyId)
     }
@@ -1231,38 +1254,88 @@ function caseLink(p) {
         .caseLink(p.requestId, p.validDays || 60)
 }
 
+// The cases the account reads for the customers it acts for, in one join (null for no customer): the organization's, by their current
+// Customer party, less a public form's case its sender has not confirmed (SEC-PSS-87, caseFor), and no request that is no case, as
+// one for a quote. A contact reads every case of a customer as its administrator (as the customer's own account does), else those
+// they filed or are on. The one filter of the list and of every count beside it, with openedCases.
+function casesOf(organizationPartyId, acting) {
+    if (!acting.length) return null
+    const cf = ec.entity.conditionFactory,
+        partyId = ec.user.userAccount?.partyId,
+        ids = list => list.map(row => row.partyId)
+    const administered = acting.filter(row => row.administrator)
+    const seen = administered.length ? [cf.makeCondition("partyId", "in", ids(administered))] : []
+    if (administered.length < acting.length && partyId) {
+        const on = Array.from(rows("mantle.request.RequestParty", {partyId}))
+            .filter(row => ["Reporter", "Customer"].includes(row.roleTypeId) && lib.active(row))
+            .map(row => row.requestId)
+        seen.push(cf.makeCondition("reqFiledByPartyId", "equals", partyId))
+        if (on.length) seen.push(cf.makeCondition("requestId", "in", on))
+    }
+    if (!seen.length) return null
+    return find("mantle.request.support.CaseRequestParty")
+        .condition({reqOrganizationPartyId: organizationPartyId, roleTypeId: "Customer"})
+        .condition("partyId", "in", ids(acting))
+        .conditionDate("fromDate", "thruDate", now())
+        .condition(
+            cf.makeCondition(
+                [cf.makeCondition("senderVerified", "equals", null), cf.makeCondition("senderVerified", "not-equals", "N")],
+                "or"
+            )
+        )
+        .condition(cf.makeCondition(seen, "or"))
+}
+// Those of the cases found (casesOf) that caseFor opens for the account, each with its customer: {requestId, partyId}. A case with
+// several current customers opens through one of them alone (ExternalAccess.js), so each of these is asked.
+function openedCases(organizationPartyId, found) {
+    const listed = found ? Array.from(found.selectField("requestId").selectField("partyId").distinct(true).list()) : []
+    if (!listed.length) return []
+    const customers = new Map()
+    for (const row of find("mantle.request.RequestParty")
+        .condition({roleTypeId: "Customer"})
+        .condition("requestId", "in", [...new Set(listed.map(row => row.requestId))])
+        .conditionDate("fromDate", "thruDate", now())
+        .list())
+        customers.set(row.requestId, (customers.get(row.requestId) || new Set()).add(row.partyId))
+    const closed = new Set(
+        [...customers.keys()].filter(
+            requestId =>
+                customers.get(requestId).size > 1 &&
+                !access().opens({scope: "CaseView", recordType: "Request", recordId: requestId, organizationPartyId})
+        )
+    )
+    return listed.filter(row => !closed.has(row.requestId))
+}
+// How many of them are open, as the list's open ones.
+function openCaseCount(organizationPartyId, acting) {
+    const found = casesOf(organizationPartyId, acting)?.condition("statusId", "in", openStatuses)
+    return new Set(openedCases(organizationPartyId, found).map(row => row.requestId)).size
+}
+// The returns of these customers to the organization, less one still being written: the one filter of CustomerReturns'
+// findCustomerReturns and of every count beside it. Open is one not completed or cancelled.
+const returnsOf = (organizationPartyId, customers) =>
+    find("mantle.order.return.ReturnHeader")
+        .condition("vendorPartyId", organizationPartyId)
+        .condition("customerPartyId", "in", customers)
+        .condition("statusId", "not-equals", "ReturnCreated")
+const openReturnCount = (organizationPartyId, customers) =>
+    customers.length
+        ? Number(
+              returnsOf(organizationPartyId, customers)
+                  .condition("statusId", "not-in", ["ReturnCompleted", "ReturnCancelled"])
+                  .count()
+          )
+        : 0
+
 // The PASS Account hub's Support card (Shop P6, F6): the signed-in account's open cases and returns with the organization
 // the site's Support app serves.
 function accountCard(p) {
     const organizationPartyId = served(p.siteId)
     if (!ec.user.userId) signInRequired()
-    const customers = actingFor(organizationPartyId).map(row => row.partyId)
-    // the customers' open cases, by their current Customer party as find#CustomerCases reads them, counted in one join, less
-    // a public form's case its sender has not confirmed, which is no case of the account's yet (SEC-PSS-87)
-    const cf = ec.entity.conditionFactory
-    const openCases = customers.length
-        ? find("mantle.request.RequestAndParty")
-              .condition("partyId", "in", customers)
-              .condition("roleTypeId", "Customer")
-              .conditionDate("fromDate", "thruDate", now())
-              .condition("statusId", "in", openStatuses)
-              .condition(
-                  cf.makeCondition(
-                      [cf.makeCondition("senderVerified", "equals", null), cf.makeCondition("senderVerified", "not-equals", "N")],
-                      "or"
-                  )
-              )
-              .selectField("requestId")
-              .distinct(true)
-              .count()
-        : 0
-    const returns = customers.length
-        ? find("mantle.order.return.ReturnHeader")
-              .condition("customerPartyId", "in", customers)
-              .condition("vendorPartyId", organizationPartyId)
-              .condition("statusId", "not-in", ["ReturnCompleted", "ReturnCancelled"])
-              .count()
-        : 0
+    const acting = actingFor(organizationPartyId),
+        customers = acting.map(row => row.partyId)
+    const openCases = openCaseCount(organizationPartyId, acting)
+    const returns = openReturnCount(organizationPartyId, customers)
     return {
         title: "Support",
         lines: [
@@ -1277,9 +1350,29 @@ function accountCard(p) {
     }
 }
 
+// get#PortalCounts: how many cases and returns are open of the customers the account acts for; null for an account that acts for
+// none.
+function portalCounts(p) {
+    const organizationPartyId = served(p.siteId)
+    if (!ec.user.userId) signInRequired()
+    const acting = actingFor(organizationPartyId)
+    if (!acting.length) return {counts: null}
+    return {
+        counts: {
+            cases: openCaseCount(organizationPartyId, acting),
+            returns: openReturnCount(
+                organizationPartyId,
+                acting.map(row => row.partyId)
+            )
+        }
+    }
+}
+
 const operations = {
     accountCard,
+    portalCounts,
     getSupportHome,
+    findHelpArticles,
     getCustomerArticle,
     rateArticle,
     findCustomerCases,
@@ -1305,6 +1398,7 @@ const internalOperations = new Set(["saveSetting", "getSetting", "caseLink"])
     customerValues,
     served,
     actingFor,
+    returnsOf,
     // Shop P6 (F27): a guest's order link beside the account's customers
     askers,
     offeredQueues,

@@ -46,8 +46,7 @@ const estimateReaders = [
 ]
 
 const zero = () => toDecimal(0)
-const dec = value => toDecimal(value ?? 0)
-const {blank} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {blank, dec} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const text = value => (value == null ? null : dec(value).compare(0) === 0 ? "0" : String(dec(value).toNumber()))
 const enumText = enumId => (enumId ? one("moqui.basic.Enumeration", {enumId})?.description || enumId : null)
 const statusText = statusId => (statusId ? one("moqui.basic.StatusItem", {statusId})?.description || statusId : null)
@@ -436,7 +435,7 @@ function periodWarnings(organizationPartyId, accountingDate) {
 function get(p) {
     posting.requirePermission(["PRODUCTION_VIEW", "PRODUCTION_COST_REVIEW", "ACCOUNTING_VIEW"])
     const production = ec.resource.script("component://mr-mantle/service/mantle/work/Production.js")
-    const run = production.runOf(posting.scope(), p.workEffortId)
+    const run = production.runOf(posting.scope("MANUFACTURING"), p.workEffortId)
     const financial = access.has("ACCOUNTING_VIEW")
     const estimateRead = estimateReaders.some(access.has)
     const canReview = access.has("PRODUCTION_COST_REVIEW")

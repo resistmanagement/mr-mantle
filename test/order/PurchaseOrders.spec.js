@@ -123,6 +123,15 @@ function policy(values) {
     )
 }
 
+// an order, or its part, sent as the system does (send#PurchaseOrder's own work)
+function sent(key) {
+    logout()
+    ec.artifactExecution.disableAuthz()
+    call("mantle.order.OrderServices.update#OrderStatus", {...key, statusId: "OrderSent"})
+    login("john.doe")
+    ec.artifactExecution.disableAuthz()
+}
+
 spec({
     setupSpec() {
         login("john.doe")
@@ -348,7 +357,7 @@ feature(
             const placed = statusOf(orderId)
             const orderApprove = run(state.orderApprover, O + "approve#Order", {orderId})
             const undecided = run(state.approver, O + "approve#Order", {orderId})
-            const self = run(state.buyerApprover, P + "decide#PurchaseApproval", {orderId})
+            const self = run(state.buyerApprover, P + "decide#PurchaseApproval", {orderId, orderRevision: revisionOf(orderId)})
             const stale = run(state.approver, P + "decide#PurchaseApproval", {orderId, orderRevision: revisionOf(orderId) + 1})
             const decided = run(state.approver, P + "decide#PurchaseApproval", {
                 orderId,
@@ -379,7 +388,7 @@ feature(
     {
         when() {
             const orderId = state.approvedId
-            call(O + "update#OrderStatus", {orderId, statusId: "OrderSent"})
+            sent({orderId})
             // a part received in full, which the hold leaves as it is (made as it stands: no person adds a part to an approved order)
             const {orderPartSeqId} = call("create#mantle.order.OrderPart", {orderId, vendorPartyId: supplier, customerPartyId: org, statusId: "OrderCompleted"})
             const partStatuses = () =>
@@ -418,6 +427,10 @@ feature(
             const parts = partStatuses()
             // the features after this one send the order, which has one part
             find("mantle.order.OrderPart", {orderId, orderPartSeqId}).deleteAll()
+            // an approval of an order on hold names the hold
+            const last = run(state.buyer, O + "hold#Order", {orderId, holdTypeEnumId: "OhtPurchase"})
+            const decidedHeld = run(state.approver, P + "decide#PurchaseApproval", {orderId, orderRevision: 1}).error
+            run(state.approver, O + "release#OrderHold", {orderHoldReasonId: last.orderHoldReasonId, releaseComment: "Done"})
             return {
                 change,
                 changeRefused,
@@ -430,12 +443,14 @@ feature(
                 other: one("mantle.order.OrderHoldReason", {orderHoldReasonId: otherHold}),
                 manual,
                 heldParts,
+                decidedHeld,
                 parts
             }
         },
         then(r) {
             const {held, heldStatus, buyerRelease, released, status, other, manual, change, changeRefused, changeReleased} = r
             r.heldParts == "01OrderHold,02OrderCompleted"
+            r.decidedHeld.includes("is on hold")
             r.parts == "01OrderApproved,02OrderCompleted"
             change.error == "" && changeRefused.error.includes("ORDER_CHANGE_HOLD_RELEASE")
             changeReleased.error == "" && changeReleased.statusId == "OrderApproved"
@@ -535,6 +550,53 @@ feature(
 )
 
 feature(
+    "a buyer chooses whom an order goes to among the addresses of the supplier and its current contacts; another one is named and nothing is sent (SEC-BAP-271)",
+    {
+        when() {
+            const orderId = state.approvedId
+            const contact = prefix + "_CONTACT"
+            call("create#mantle.party.Party", {partyId: contact, partyTypeEnumId: "PtyPerson"})
+            call("create#mantle.party.Person", {partyId: contact, firstName: "Rosa", lastName: "Supply"})
+            call("create#mantle.party.PartyRelationship", {
+                relationshipTypeEnumId: "PrtContact",
+                fromPartyId: contact,
+                toPartyId: supplier,
+                fromDate: since
+            })
+            email(contact, "rosa@order-spec.example.com", "EmailPrimary")
+            const send = toAddresses => {
+                capture.clear()
+                const out = run(state.buyer, O + "send#PurchaseOrder", {
+                    orderId,
+                    operationKey: key(),
+                    emailTemplateId: template,
+                    toAddresses
+                })
+                const count = capture.count()
+                return {out, count, to: count ? Array.from(capture.last().toList) : []}
+            }
+            const documents = ec.resource.script("component://mr-mantle/service/mantle/order/PurchaseOrderDocuments.js")
+            return {
+                options: documents
+                    .recipientOptions(supplier)
+                    .map(option => option.value)
+                    .sort(),
+                other: send("rosa@order-spec.example.com, someone@elsewhere.example.com"),
+                chosen: send("Rosa@order-spec.example.com")
+            }
+        },
+        then({options, other, chosen}) {
+            options == ["info@order-spec.example.com", "orders@order-spec.example.com", "rosa@order-spec.example.com"]
+            other.out.error.includes("someone@elsewhere.example.com is not an address of Order Spec Supplier")
+            other.count == 0
+            chosen.out.error == ""
+            chosen.out.successCount == 1
+            chosen.to == ["rosa@order-spec.example.com"]
+        }
+    }
+)
+
+feature(
     "the commercial revision: a note keeps the revision where the flag is on and moves it where it is off (Mantle's default), while the issued PDF and Approved to Sent never move it; a send's retry still answers its first result",
     {
         when() {
@@ -557,7 +619,7 @@ feature(
             const partSeqId = rows("mantle.order.OrderPart", {orderId})[0].orderPartSeqId
             call("mantle.order.OrderServices.update#OrderStatus", {orderId, orderPartSeqId: partSeqId, statusId: "OrderApproved"})
             const unsent = revisionOf(orderId)
-            call("mantle.order.OrderServices.update#OrderStatus", {orderId, orderPartSeqId: partSeqId, statusId: "OrderSent"})
+            sent({orderId, orderPartSeqId: partSeqId})
             const resent = revisionOf(orderId)
             // a retry of the first send answers its result, though the revision it named has moved on since
             capture.clear()

@@ -154,6 +154,8 @@ along with this software (see the LICENSE.md file). If not, see
                 <parameter name="partShipmentItemSourceList" type="List"><parameter name="partSis" type="Map">
                     <auto-parameters entity-name="mantle.shipment.ShipmentItemSource"/></parameter></parameter>
                 <parameter name="partShipmentIdSet" type="Set"><parameter name="partShipmentId"/></parameter>
+                <parameter name="partOtherShipments" type="Boolean"><description>Whether shipments that the user does not find have some
+                    of the part's lines: they count in the quantities, and are not listed.</description></parameter>
             </parameter></parameter>
 
             <parameter name="templateLocation"><description>Looked up from ProductStoreSetting and if no setting found for store or
@@ -277,12 +279,20 @@ along with this software (see the LICENSE.md file). If not, see
                 ec.resource.script('component://mr-mantle/service/mantle/order/OrderGroups.js')
                     .displayPayments(orderId).filter(p =&gt; p.isGroupPayment === 'Y'))</script>
 
-            <!-- get ShipmentItemSource list and derived data -->
+            <!-- get ShipmentItemSource list and derived data: the shipments listed are those the user finds; what has shipped of the
+                found lines is counted whole, a sister company's warehouse may have sent a part -->
             <entity-find entity-name="mantle.shipment.ShipmentAndItemSource" list="shipmentItemSourceList">
                 <econdition field-name="orderId"/>
                 <econdition field-name="shipmentStatusId" operator="not-in" value="ShipRejected,ShipCancelled"/>
                 <econdition field-name="statusId" operator="not-equals" value="SisCancelled"/>
             </entity-find>
+            <entity-find entity-name="mantle.shipment.ShipmentAndItemSource" list="wholeItemSourceList" disable-authz="true">
+                <econdition field-name="orderId"/>
+                <econdition field-name="shipmentStatusId" operator="not-in" value="ShipRejected,ShipCancelled"/>
+                <econdition field-name="statusId" operator="not-equals" value="SisCancelled"/>
+                <select-field field-name="shipmentId,orderItemSeqId,quantity"/>
+            </entity-find>
+            <set field="productReads" from="ec.resource.script('component://mr-mantle/service/mantle/product/ProductReads.js')"/>
             <set field="shipmentIdSet" from="[]"/>
             <set field="quantityNotShippedByItem" from="{}"/>
             <set field="quantityNotShippedByPart" from="{}"/>
@@ -290,7 +300,7 @@ along with this software (see the LICENSE.md file). If not, see
                 const addToMap = (key, value, map) => { if (value != null) map[key] = toDecimal(map[key] ?? 0).add(value) }
                 for (const orderItem of orderItemList) {
                     if (!productItemTypes.includes(orderItem.itemTypeEnumId)) continue
-                    if (!(['PtAsset', 'PtDigitalAsset', 'PtAssetUse', 'PtPickAssembly'].includes(orderItem.product?.productTypeEnumId))) continue
+                    if (!(['PtAsset', 'PtDigitalAsset', 'PtAssetUse', 'PtPickAssembly'].includes(productReads.held(orderItem.productId, true)?.productTypeEnumId))) continue
                     const selectedAmount = (orderItem.selectedAmount == null || toDecimal(orderItem.selectedAmount).isZero()) ? 1 : orderItem.selectedAmount
                     const orderItemQuantity = toDecimal(orderItem.quantity ?? 1).multiply(selectedAmount)
                     addToMap(orderItem.orderItemSeqId, orderItemQuantity, quantityNotShippedByItem)
@@ -299,11 +309,9 @@ along with this software (see the LICENSE.md file). If not, see
             ]]></script>
             <script><![CDATA[
                 const shippedByItem = {}
-                for (const shipmentItemSource of shipmentItemSourceList) {
-                    if (!shipmentIdSet.includes(shipmentItemSource.shipmentId)) shipmentIdSet.push(shipmentItemSource.shipmentId)
-                    addToMap(shipmentItemSource.orderItemSeqId, shipmentItemSource.quantity, shippedByItem)
-                }
+                for (const {shipmentId} of shipmentItemSourceList) if (!shipmentIdSet.includes(shipmentId)) shipmentIdSet.push(shipmentId)
                 shipmentIdSet.sort()
+                for (const {orderItemSeqId, quantity} of wholeItemSourceList) addToMap(orderItemSeqId, quantity, shippedByItem)
                 // shipped in the product's stock unit, ordered in the line's
                 const lineUnits = ec.resource.script('component://mr-mantle/service/mantle/order/LineUnits.js')
                 for (const orderItem of orderItemList) {
@@ -403,6 +411,7 @@ along with this software (see the LICENSE.md file). If not, see
             <!-- get order info by part for more detailed display -->
             <script><![CDATA[
             const {withoutAccessCode} = ec.resource.script("component://mr-mantle/service/mantle/party/PartyContacts.js")
+            const facilityContacts = ec.resource.script("component://mr-mantle/service/mantle/facility/FacilityContacts.js")
             orderPartInfoList = []
             for (const orderPart of orderPartList) {
                 const partStatusItem = orderPart.status
@@ -438,7 +447,7 @@ along with this software (see the LICENSE.md file). If not, see
                             .parameter("defaultToPrimaryPurpose", true).call()?.emailAddress
                 }
 
-                const hasShippableItems = orderItemList.some((it) => ['PtAsset', 'PtDigitalAsset', 'PtAssetUse', 'PtPickAssembly'].includes(it.product?.productTypeEnumId))
+                const hasShippableItems = orderItemList.some((it) => ['PtAsset', 'PtDigitalAsset', 'PtAssetUse', 'PtPickAssembly'].includes(productReads.held(it.productId, true)?.productTypeEnumId))
                 let singleLot = false
                 let newerInventory = false
                 if (hasShippableItems && orderPart.customerPartyId) {
@@ -449,7 +458,7 @@ along with this software (see the LICENSE.md file). If not, see
                 }
 
                 let carrierPartyDetail = null
-                if (orderPart.carrierPartyId && orderPart.carrierPartyId != "_NA_")
+                if (orderPart.carrierPartyId && orderPart.carrierPartyId !== "_NA_")
                     carrierPartyDetail = ec.entity.find("mantle.party.PartyDetail").condition("partyId", orderPart.carrierPartyId).one()
 
                 const partPaymentList = Array.from(paymentList).filter((it) => it.orderPartSeqId === orderPart.orderPartSeqId)
@@ -495,6 +504,8 @@ along with this software (see the LICENSE.md file). If not, see
                     placeWarnings.push(ec.resource.expand('OrderPlacePartNoShippingMethod', null, {orderPart:orderPart}))
 
                 const orderItemSeqIdList = partOrderItemList.map((it) => it.orderItemSeqId)
+                const partOtherShipments = wholeItemSourceList.some(sis => orderItemSeqIdList.includes(sis.orderItemSeqId) &&
+                        !shipmentIdSet.includes(sis.shipmentId))
                 const partShipmentItemSourceList = []
                 const partShipmentIdSet = []
                 for (const sis of shipmentItemSourceList) if (orderItemSeqIdList.includes(sis.orderItemSeqId)) {
@@ -506,7 +517,8 @@ along with this software (see the LICENSE.md file). If not, see
                 const telecomNumber = orderPart['mantle.party.contact.TelecomNumber']
                 const postalAddress = withoutAccessCode(orderPart['mantle.party.contact.PostalAddress'])
                 const postalAddressStateGeo = postalAddress?.["StateProvince#moqui.basic.Geo"]
-                const facility = orderPart['mantle.facility.Facility']
+                // the warehouse the found part names, a sister company's too
+                const facility = facilityContacts.named(orderPart.facilityId)
                 let facilityContactInfo = null
                 if (facility) {
                     const facShipOut = ec.service.sync().name("mantle.facility.ContactServices.get#FacilityDefaultShipDest")
@@ -543,7 +555,7 @@ along with this software (see the LICENSE.md file). If not, see
                         vendorDetail:vendorDetail, isCustomerInternalOrg:isCustomerInternalOrg, isVendorInternalOrg:isVendorInternalOrg,
                         orderPartPartyList:orderPartPartyList, customerShipToDetail:customerShipToDetail,
                         customerBillToDetail:customerBillToDetail, partShipmentItemSourceList:partShipmentItemSourceList,
-                        partShipmentIdSet:partShipmentIdSet, duplicateOrderPartList:duplicateOrderPartList,
+                        partShipmentIdSet:partShipmentIdSet, partOtherShipments:partOtherShipments, duplicateOrderPartList:duplicateOrderPartList,
                         openReturnList:openReturnsResult.openReturnList})
             }
             ]]></script>
@@ -596,7 +608,7 @@ along with this software (see the LICENSE.md file). If not, see
         <out-parameters>
             <parameter name="orderItem" type="EntityValue"/>
             <parameter name="orderPart" type="EntityValue"/>
-            <parameter name="product" type="EntityValue"/>
+            <parameter name="product" type="Map"/>
             <parameter name="isProductItemType" type="Boolean"/>
             <parameter name="isShippable" type="Boolean"/>
             <parameter name="partEditable" type="Boolean"/>
@@ -651,7 +663,8 @@ along with this software (see the LICENSE.md file). If not, see
             <if condition="orderItem == null"><entity-find-one entity-name="mantle.order.OrderItem" value-field="orderItem"/></if>
             <if condition="orderPart == null"><set field="orderPart" from="orderItem.part"/></if>
 
-            <set field="product" from="orderItem.product"/>
+            <!-- the line's own product, whichever organization has it -->
+            <set field="product" from="orderItem.productId ? ec.resource.script('component://mr-mantle/service/mantle/product/ProductReads.js').shown(orderItem.productId) : null"/>
             <set field="isProductItemType" from="productItemTypes.includes(orderItem.itemTypeEnumId)"/>
             <set field="isShippable" from="isProductItemType &amp;&amp; product != null ? ['PtAsset', 'PtDigitalAsset', 'PtAssetUse', 'PtPickAssembly'].includes(product.productTypeEnumId) : false"/>
             <set field="partEditable" from="editableStatusIds.includes(orderPart.statusId)"/>
@@ -673,9 +686,9 @@ along with this software (see the LICENSE.md file). If not, see
                     <field-map field-name="userId" from="auditLog.changedByUserId"/></entity-find-one>
                 <entity-find-one entity-name="moqui.basic.Enumeration" value-field="changeReasonEnum">
                     <field-map field-name="enumId" from="auditLog.changeReason"/></entity-find-one>
-                <if condition="auditLog.changedFieldName == 'quantity'"><then>
+                <if condition="auditLog.changedFieldName === 'quantity'"><then>
                     <script>itemQuantityAuditList.push({auditLog:auditLog, userAccount:userAccount, changeReasonEnum:changeReasonEnum})</script>
-                </then><else-if condition="auditLog.changedFieldName != 'unitAmount'">
+                </then><else-if condition="auditLog.changedFieldName !== 'unitAmount'">
                     <script>itemOtherAuditList.push({auditLog:auditLog, userAccount:userAccount})</script>
                 </else-if><else>
                     <script>itemUnitAmountAuditList.push({auditLog:auditLog, userAccount:userAccount, changeReasonEnum:changeReasonEnum})</script>
@@ -688,13 +701,13 @@ along with this software (see the LICENSE.md file). If not, see
             <set field="orderItemQuantity" from="orderItemTotalOut.combinedQuantity"/>
             <set field="orderItemTotal" from="orderItemTotalOut.itemTotal"/>
 
-            <entity-find entity-name="mantle.shipment.ShipmentAndItemSource" list="shipmentItemSourceList">
+            <entity-find entity-name="mantle.shipment.ShipmentAndItemSource" list="shipmentItemSourceList" disable-authz="true">
                 <econdition field-name="orderId"/>
                 <econdition field-name="orderItemSeqId"/>
                 <econdition field-name="shipmentStatusId" operator="not-in" value="ShipRejected,ShipCancelled"/>
                 <econdition field-name="statusId" operator="not-equals" value="SisCancelled"/>
             </entity-find>
-            <!-- shipped in the product's stock unit, ordered in the line's -->
+            <!-- shipped in the product's stock unit, ordered in the line's; whole, whoever sent it -->
             <set field="itemQuantityShipped" from="ec.resource.script('component://mr-mantle/service/mantle/order/LineUnits.js').of(orderItem)
                     .line(Array.from(shipmentItemSourceList).reduce((sum, it) =&gt; sum.add(it.quantity ?? 0), toDecimal(0)))"/>
             <set field="itemQuantityNotShipped" from="toDecimal(orderItemQuantity ?? 0).subtract(itemQuantityShipped)"/>
@@ -767,7 +780,7 @@ along with this software (see the LICENSE.md file). If not, see
                     in-map="{orderId:orderItem.orderId, orderItemSeqId:orderItem.orderItemSeqId}"/>
             <set field="returnIdSet" from="[]"/>
             <iterate list="returnItemList" entry="returnItem">
-                <if condition="returnItem.orderItemSeqId != orderItemSeqId"><continue/></if>
+                <if condition="returnItem.orderItemSeqId !== orderItemSeqId"><continue/></if>
                 <script>if (!returnIdSet.includes(returnItem.returnId)) returnIdSet.push(returnItem.returnId)</script>
             </iterate>
             <script>returnIdSet.sort()</script>
@@ -817,7 +830,7 @@ along with this software (see the LICENSE.md file). If not, see
             <if condition="(opcmList?.length > 0)"><script>for (const opcm of opcmList) postalContactMechIdList.push(opcm.contactMechId)</script></if>
 
             <!-- Payment/PaymentMethod -->
-            <if condition="postalContactMechIdList.length == 0">
+            <if condition="postalContactMechIdList.length === 0">
                 <entity-find entity-name="mantle.account.payment.Payment" list="paymentList">
                     <econdition field-name="orderId"/><econdition field-name="orderPartSeqId"/>
                     <econdition field-name="paymentMethodId" operator="is-not-null"/>
@@ -832,7 +845,7 @@ along with this software (see the LICENSE.md file). If not, see
             </if>
 
             <!-- if none found get billing address for CustomerBillTo or customerPartyId -->
-            <if condition="postalContactMechIdList.length == 0">
+            <if condition="postalContactMechIdList.length === 0">
                 <if condition="useCustomerBillTo">
                     <entity-find entity-name="mantle.order.OrderPartParty" list="oppList">
                         <econdition field-name="orderId"/><econdition field-name="orderPartSeqId"/>
@@ -928,12 +941,12 @@ along with this software (see the LICENSE.md file). If not, see
                 <if condition="['PmntAuthorized', 'PmntDelivered', 'PmntConfirmed'].includes(payment.statusId)"><then>
                     <set field="totalPromised" from="toDecimal(totalPromised).add(payment.amount ?? 0)"/>
                     <set field="totalAuthorized" from="toDecimal(totalAuthorized).add(payment.amount ?? 0)"/>
-                </then><else-if condition="payment.statusId == 'PmntPromised'">
+                </then><else-if condition="payment.statusId === 'PmntPromised'">
                     <set field="totalPromised" from="toDecimal(totalPromised).add(payment.amount ?? 0)"/>
                 </else-if></if>
                 <if condition="payment.paymentMethodId &amp;&amp; !(['PmntCancelled', 'PmntVoid', 'PmntDeclined'].includes(payment.statusId))">
                     <script>if (!paymentMethodIdSet.includes(payment.paymentMethodId)) paymentMethodIdSet.push(payment.paymentMethodId)</script></if>
-                <if condition="payment.amountUomId != orderHeader.currencyUomId">
+                <if condition="payment.amountUomId !== orderHeader.currencyUomId">
                     <script>approveWarnings.push(ec.resource.expand('OrderApproveCurrencyDifferent', null))</script></if>
             </iterate>
             <if condition="orderHeader.grandTotal != null &amp;&amp; toDecimal(totalPromised).compare(orderHeader.grandTotal) &lt; 0">
@@ -1020,9 +1033,9 @@ along with this software (see the LICENSE.md file). If not, see
                     and no store's settings apply, so the new-customer and shipping-address checks, which guard a first order's goods
                     and their delivery, do not stop it; its part's address is where its tax is worked out (X1). A store ticket order
                     keeps its store's settings, and every warning another service adds (Sales' rules) still applies. -->
-                <set field="ticketOrder" from="!productStoreId &amp;&amp; orderHeader.orderPurposeEnumId == 'OrpEventRegistration'"/>
+                <set field="ticketOrder" from="!productStoreId &amp;&amp; orderHeader.orderPurposeEnumId === 'OrpEventRegistration'"/>
                 <!-- check new customer (no other orders; see also PromotionServices.apply#NewCustomerDiscount) -->
-                <if condition="!ticketOrder &amp;&amp; otherPartCount == 0 &amp;&amp; !('false' === storeSettingList.find((it) =&gt; it.settingTypeEnumId === 'PsstOrdApproveNewCust')?.settingValue)">
+                <if condition="!ticketOrder &amp;&amp; otherPartCount === 0 &amp;&amp; !('false' === storeSettingList.find((it) =&gt; it.settingTypeEnumId === 'PsstOrdApproveNewCust')?.settingValue)">
                     <script>approveWarnings.push(ec.resource.expand('OrderApproveNewCustomer', null))</script>
                 </if>
 
@@ -1058,13 +1071,13 @@ along with this software (see the LICENSE.md file). If not, see
                                 if (billingAddress.contactMechId === shippingAddress.contactMechId) { foundCurMatch = true; break }
 
                                 // if key fields not equal (or present and not equal) continue because it's not a match
-                                if (billingAddress.postalCode != shippingAddress.postalCode) continue
+                                if (billingAddress.postalCode !== shippingAddress.postalCode) continue
                                 if (billingAddress.countryGeoId && shippingAddress.countryGeoId &&
-                                        billingAddress.countryGeoId != shippingAddress.countryGeoId) continue
+                                        billingAddress.countryGeoId !== shippingAddress.countryGeoId) continue
                                 if (billingAddress.unitNumber && shippingAddress.unitNumber &&
-                                        removeNonAlphaNumeric(billingAddress.unitNumber) != removeNonAlphaNumeric(shippingAddress.unitNumber)) continue
+                                        removeNonAlphaNumeric(billingAddress.unitNumber) !== removeNonAlphaNumeric(shippingAddress.unitNumber)) continue
                                 // last check tougher, match first number found in address1
-                                if (findFirstNumber(billingAddress.address1) != findFirstNumber(shippingAddress.address1)) continue
+                                if (findFirstNumber(billingAddress.address1) !== findFirstNumber(shippingAddress.address1)) continue
 
                                 // if we get here all matched so we're done
                                 foundCurMatch = true
@@ -1084,15 +1097,15 @@ along with this software (see the LICENSE.md file). If not, see
                         <set field="combinedCustName" value="${customerParty.organizationName?.trim()||''}${customerParty.firstName?.trim()||''}${customerParty.middleName ? ' ' + customerParty.middleName.trim() : ''}${customerParty.lastName ? ' ' + customerParty.lastName.trim() : ''}"/>
                         <set field="combinedPmPersonName" value="${paymentMethod.firstNameOnAccount?.trim()||''}${paymentMethod.middleNameOnAccount ? ' ' + paymentMethod.middleNameOnAccount.trim() : ''}${paymentMethod.lastNameOnAccount ? ' ' + paymentMethod.lastNameOnAccount.trim() : ''}"/>
                         <if condition="customerParty.organizationName"><then>
-                            <if condition="customerParty.organizationName.trim().toLowerCase() != paymentMethod.companyNameOnAccount?.trim()?.toLowerCase() &amp;&amp;
-                                    customerParty.organizationName != combinedPmPersonName?.toLowerCase()">
+                            <if condition="customerParty.organizationName.trim().toLowerCase() !== (paymentMethod.companyNameOnAccount?.trim()?.toLowerCase() ?? null) &amp;&amp;
+                                    customerParty.organizationName !== (combinedPmPersonName?.toLowerCase() ?? null)">
                                 <script>approveWarnings.push(ec.resource.expand(
                                         'Name on payment method ${paymentMethod.companyNameOnAccount || combinedPmPersonName} does not match customer name ${combinedCustName}', null))</script>
                             </if>
                         </then><else>
-                            <if condition="combinedCustName?.trim()?.toLowerCase() != combinedPmPersonName?.trim()?.toLowerCase() &amp;&amp;
-                                    (paymentMethod.firstNameOnAccount?.trim()?.toLowerCase() != customerParty.firstName?.trim()?.toLowerCase() ||
-                                        paymentMethod.lastNameOnAccount?.trim()?.toLowerCase() != customerParty.lastName?.trim()?.toLowerCase())">
+                            <if condition="combinedCustName?.trim()?.toLowerCase() !== combinedPmPersonName?.trim()?.toLowerCase() &amp;&amp;
+                                    (paymentMethod.firstNameOnAccount?.trim()?.toLowerCase() !== customerParty.firstName?.trim()?.toLowerCase() ||
+                                        paymentMethod.lastNameOnAccount?.trim()?.toLowerCase() !== customerParty.lastName?.trim()?.toLowerCase())">
                                 <script>approveWarnings.push(ec.resource.expand(
                                         'Name on payment method ${combinedPmPersonName} does not match customer name ${combinedCustName}', null))</script>
                             </if>
@@ -1135,11 +1148,11 @@ along with this software (see the LICENSE.md file). If not, see
                     <iterate list="billingAddressList" entry="addr">
                         <!-- skip billing addresses that are also shipping addresses, already checked above -->
                         <if condition="shippingAddressIdSet.includes(addr.contactMechId)"><continue/></if>
-                        <if condition="'CmtlBlacklisted' == addr.trustLevelEnumId">
+                        <if condition="'CmtlBlacklisted' === addr.trustLevelEnumId">
                             <script>approveWarnings.push(ec.resource.expand('Billing address ${addr.address1}, ${addr.postalCode} is BLACKLISTED', null))</script>
                             <continue/>
                         </if>
-                        <if condition="'CmtlGreylisted' == addr.trustLevelEnumId">
+                        <if condition="'CmtlGreylisted' === addr.trustLevelEnumId">
                             <script>approveWarnings.push(ec.resource.expand('Billing address ${addr.address1}, ${addr.postalCode} is Greylisted', null))</script>
                             <continue/>
                         </if>
@@ -1262,7 +1275,7 @@ along with this software (see the LICENSE.md file). If not, see
                 <if condition="singleLot">
                     <iterate list="lotIdSetByItemSeqId" entry="lotIdSet" key="orderItemSeqId">
                         <if condition="lotIdSet != null &amp;&amp; lotIdSet.length &gt; 1"><script>approveWarnings.push(ec.resource.expand(
-                            'Item ${orderItemSeqId} has inventory in more than one lot: [${lotIdSet.join(', ')}]', null))</script></if>
+                            "Item ${orderItemSeqId} has inventory in more than one lot: [${lotIdSet.join(', ')}]", null))</script></if>
                     </iterate>
                 </if>
                 <if condition="newerInventory">
@@ -1466,7 +1479,7 @@ along with this software (see the LICENSE.md file). If not, see
                     <!-- a Shop order's receipt carries the link that confirms the buyer's checkout opt-ins waiting for it
                         (impl-commerce P9 follow-up; StoreTopics.js), sent to the checkout's own address when one is given; any
                         other order gets none and this changes nothing -->
-                    <if condition="emailTypeEnumId == 'PsetOrderPlaced'">
+                    <if condition="emailTypeEnumId === 'PsetOrderPlaced'">
                         <service-call name="mantle.public.AccountHubServices.make#OptInConfirmLink" in-map="{orderId:orderId, toAddress:givenAddresses}"
                                 out-map="optInLink" transaction="force-new" ignore-error="true" disable-authz="true"/>
                         <if condition="optInLink?.confirmUrl"><set field="bodyParameters" from="Object.assign({}, bodyParameters, {optInConfirmUrl: optInLink.confirmUrl})"/></if>

@@ -54,7 +54,8 @@ along with this software (see the LICENSE.md file). If not, see
             calendar it is in), partyStatusId and availabilityEnumId (the user's, else the first asked party's
             WorkEffortParty), bookingStatusId (of an asked facility or asset), recurring, recurringEventId (the series),
             instanceStart (the start of the instance it is, for a recurring event), startMillis and endMillis, freeBusyOnly,
-            location, ownerPartyId and ownerName (the organizer; none of the three for a free/busy event), homeZone (the zone the
+            location, ownerPartyId and ownerName (the organizer; none of the three for a free/busy event, which for a person and
+            for a publish link has no type, status or answer either), homeZone (the zone the
             event's times are local to: its recurrence's, its room's, its calendar's, else its organizer's for a viewer in one of
             the organizer's internal organizations, else the organizer's organization's; none for a free/busy event).
 
@@ -118,6 +119,7 @@ along with this software (see the LICENSE.md file). If not, see
                     <parameter name="freeBusyOnly" type="Boolean"/>
                     <parameter name="location"/>
                     <parameter name="ownerPartyId"/>
+                    <parameter name="organizationPartyId"/>
                     <parameter name="ownerName"/>
                 </parameter>
             </parameter>
@@ -135,15 +137,7 @@ along with this software (see the LICENSE.md file). If not, see
             unavailableList = []
             const cf = ec.entity.conditionFactory
             const levels = {CalpFreeBusy: 1, CalpView: 2, CalpEdit: 3, CalpManage: 4}
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const text = String(value)
-                if (/^-?\d+$/.test(text)) return Number(text)
-                const parsed = Date.parse(text)
-                return Number.isNaN(parsed) ? null : parsed
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             // start and end are days in the user's time zone (FullCalendar may add a time: only the day counts); a time
             // stamp (epoch millis) is taken as its day
             const pattern = 'yyyy-MM-dd HH:mm:ss.SSS'
@@ -174,10 +168,9 @@ along with this software (see the LICENSE.md file). If not, see
             const calendarLevel = new Map()
             const calendarOrder = []
             if (publishToken) {
-                const share = ec.entity.find('mantle.work.calendar.CalendarShare').condition('publishToken', String(publishToken))
-                        .condition(cf.makeConditionDate('fromDate', 'thruDate', null)).disableAuthz().one()
+                const share = ec.resource.script('component://mr-mantle/service/mantle/work/CalendarLinks.js').openShare(publishToken)
                 // a link with a password takes the grant its open gave (open#PublishedCalendar counts the wrong tries), never a password
-                const valid = share != null && !share.userId && !share.userGroupId && !share.partyId && (!share.passwordHash
+                const valid = share != null && (!share.passwordHash
                         || (publishGrant && ec.resource.checkGrant(`${share.calendarShareId}\n${share.passwordHash}`, `calendar:${share.calendarShareId}`, String(publishGrant))))
                 if (!valid) { ec.message.addError('This calendar link is not valid'); return }
                 calendarLevel.set(share.calendarId, Math.min(levels[share.permissionEnumId] || 1, 2))
@@ -378,6 +371,7 @@ along with this software (see the LICENSE.md file). If not, see
             // an event in only because another asked party owns it or is on it (a contact's calendar tab, a REST caller's partyId)
             // is Busy unless the user may open it (check#EventAccess), so naming a party shows no titles, places or organizers
             // of its events (SEC-BOS-108/112, the review of Nov 19, 2026)
+            // In a household's request it is left out: that a person has a thing of their own is told to nobody there.
             const viaOtherParty = (member, workEffort, id) => !member.calendarIds.length && !member.allUsers && !member.resource && !member.project
                     && (member.owner || member.partyRows.length > 0) && !(userPartyId && (workEffort.ownerPartyId === userPartyId
                         || member.partyRows.some((row) => row.partyId === userPartyId))) && !canOpen(id)
@@ -421,9 +415,11 @@ along with this software (see the LICENSE.md file). If not, see
                     calendarZone: calendarId ? calendarRows.get(calendarId)?.timeZone : null, ownerPartyId: workEffort.ownerPartyId,
                     viewerPartyId: userPartyId})
             }
+            const inHousehold = !!ec.resource.script('component://mr-mantle/service/mantle/party/Households.js').mode()
             for (const instance of instances) {
                 const workEffort = instance.workEffort
                 const member = members.get(instance.workEffortId) || members.get(instance.seriesWorkEffortId) || memberOf(instance.workEffortId)
+                if (inHousehold && viaOtherParty(member, workEffort, instance.seriesWorkEffortId || instance.workEffortId)) continue
                 const calendarId = calendarOrder.find((id) => member.calendarIds.includes(id)) || null
                 const freeBusyOnly = (member.calendarIds.length > 0 && member.calendarIds.every((id) => calendarLevel.get(id) === 1)
                         && !member.partyRows.length && !member.owner && !member.allUsers && !member.resource && !member.project)
@@ -432,8 +428,8 @@ along with this software (see the LICENSE.md file). If not, see
                         || viaOtherParty(member, workEffort, instance.seriesWorkEffortId || instance.workEffortId)
                 const partyRow = member.partyRows.find((row) => row.partyId === userPartyId) || member.partyRows[0] || null
                 const url = freeBusyOnly ? '' : calendarText.link(urlGString, workEffort)
-                // a Busy event tells a person its times alone, not its kind, its status or the party's answer
-                const timesOnly = freeBusyOnly && person
+                // a Busy event tells a person, and whoever has a publish link, its times alone, not its kind, its status or the party's answer
+                const timesOnly = freeBusyOnly && (person || !!publishToken)
                 eventList.push({id: instance.workEffortId, title: freeBusyOnly ? 'Busy' : calendarText.title(titleGString, workEffort),
                     start: instance.allDay ? instance.startDay : formatOf(instance.start),
                     end: instance.allDay ? instance.endDay : formatOf(instance.end), allDay: !!instance.allDay, url: url,
@@ -446,6 +442,7 @@ along with this software (see the LICENSE.md file). If not, see
                         : formatOf(instance.recurrenceStart)),
                     startMillis: instance.start, endMillis: instance.end ?? null, freeBusyOnly: freeBusyOnly,
                     location: freeBusyOnly ? null : (workEffort.location ?? null), ownerPartyId: freeBusyOnly ? null : (workEffort.ownerPartyId ?? null),
+                    organizationPartyId: freeBusyOnly ? null : (workEffort.organizationPartyId ?? null),
                     ownerName: freeBusyOnly || !workEffort.ownerPartyId ? null : (ownerNames.get(workEffort.ownerPartyId) ?? null),
                     homeZone: freeBusyOnly ? null : homeZoneOf(instance, workEffort, calendarId)})
             }
@@ -490,19 +487,10 @@ along with this software (see the LICENSE.md file). If not, see
             instanceList = []
             toolMissing = false
             const cf = ec.entity.conditionFactory
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const text = String(value)
-                if (/^-?\d+$/.test(text)) return Number(text)
-                const parsed = Date.parse(text)
-                return Number.isNaN(parsed) ? null : parsed
-            }
+            const {toMillis, dayKey: dayText} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const rangeStartMs = toMillis(rangeStart)
             const rangeEndMs = toMillis(rangeEnd)
             const pattern = 'yyyy-MM-dd HH:mm:ss.SSS'
-            const dayText = (millis) => ec.l10n.format(String(millis), 'yyyy-MM-dd')
             const dayStartMs = (text) => toMillis(ec.l10n.parseTimestamp(text + ' 00:00:00.000', pattern))
             // a date field has no time zone: it reaches a script as yyyy-MM-dd text or the epoch millis of its UTC midnight
             const dayTextOf = (value) => {
@@ -717,7 +705,7 @@ along with this software (see the LICENSE.md file). If not, see
                     ec.service.sync().name('mantle.work.EventServices.book#Resource').parameters({workEffortId: workEffortId, assetId: assetId}).call()
                 } else {
                     const span = ec.service.sync().name('mantle.work.WorkEffortServices.get#WorkEffortStartEnd').parameters({workEffortId: workEffortId}).disableAuthz().call()
-                    const millis = (value) => value == null || value === '' ? null : (/^-?\d+$/.test(String(value)) ? Number(value) : Date.parse(String(value)))
+                    const {toMillis: millis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
                     const startMs = millis(span?.startDate)
                     const guarded = startMs == null ? null : policies.guard({assetId: assetId, workEffortId: workEffortId, startMs: startMs,
                         endMs: millis(span?.endDate) ?? startMs + 3600000, conflicts: [], lock: true})
@@ -739,7 +727,7 @@ along with this software (see the LICENSE.md file). If not, see
             WorkEffort.ownerPartyId, is the user's party) or with edit permission on a calendar it is in (not a
             subscription calendar, whose events come from the feed, and not a calendar it was only put in to be seen,
             CalendarWorkEffort.viewOnly: an attendee who adds an invitation to a calendar of their own sees it there and changes
-            nothing, nor do that calendar's editors); view as well as an attendee (a current WorkEffortParty), with view
+            nothing, nor do that calendar's editors); view as well as an attendee (a current WorkEffortParty that reaches them: WorkGiven.js), with view
             permission on a calendar it is in, or when it is visible to all users (WevAllUsers, as WorkScope.js allUsers says). An event only the people on it see
             (WevRestricted or WevConfidential) is viewed through a calendar only with edit or manage permission on it: a viewer of
             the calendar who is not on it sees it as Busy (get#FullCalendarData, get#EventIcsMaps; SEC-BOS-107). An event an application keeps
@@ -897,11 +885,7 @@ along with this software (see the LICENSE.md file). If not, see
             const cf = ec.entity.conditionFactory
             const ids = Array.from(new Set(Array.from(workEffortIdList || []).filter((id) => id)))
             if (!ids.length) return
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                const text = String(value)
-                return /^-?\d+$/.test(text) ? Number(text) : Date.parse(text)
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const dayTextOf = (value) => {
                 if (value == null || value === '') return null
                 const text = String(value)
@@ -1063,7 +1047,7 @@ along with this software (see the LICENSE.md file). If not, see
             A change of time checks the bookings of the event it lands on (check#ResourceBookings): a clash with another
             booking refuses the change unless allowConflicts (for a managed resource, only with its policy's override, the
             permission and overrideReason), an outage or a blackout always refuses it, and a booking of a resource with approvers is
-            requested again.
+            requested again. Equipment the user could no longer book keeps its booking, and a new time says so in warningList.
             With notify Y the attendees are told (send#EventInvitations, to the changed ones, of the event changed and, when
             the series was split, of the series that ended to those outside only; one that fails is logged).
             targetWorkEffortId is the work effort the change landed on, seriesWorkEffortId its series (null for a single
@@ -1096,6 +1080,7 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="skippedList" type="List"><parameter name="skipped" type="Map"><description>partyId, reason</description></parameter></parameter>
             <parameter name="bookingList" type="List"/>
             <parameter name="conflictList" type="List"/>
+            <parameter name="warningList" type="List"><description>For a new time: the texts of check#ResourceBookings' warningList</description></parameter>
         </out-parameters>
         <actions><script><![CDATA[
             // the event's rows past the user's filters, once check#EventAccess below has answered (WorkRows.js)
@@ -1108,19 +1093,11 @@ along with this software (see the LICENSE.md file). If not, see
             skippedList = []
             bookingList = []
             conflictList = []
+            warningList = []
             seriesWorkEffortId = null
             ec.service.sync().name('mantle.work.EventServices.check#EventAccess').parameters({workEffortId: workEffortId, permission: 'edit'}).call()
             if (ec.message.hasError()) return
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const text = String(value)
-                if (/^-?\d+$/.test(text)) return Number(text)
-                const parsed = Date.parse(text)
-                return Number.isNaN(parsed) ? null : parsed
-            }
-            const {yes} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
+            const {yes, toMillis, dayNumber} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const wall = (text) => {
                 const match = /^(\d{4}-\d{2}-\d{2})(?:[ T](\d{2}):(\d{2}))?/.exec(String(text || '').trim())
                 return match ? {day: match[1], time: match[2] ? match[2] + ':' + match[3] : null} : null
@@ -1132,7 +1109,6 @@ along with this software (see the LICENSE.md file). If not, see
                 if (/^\d{4}-\d{2}-\d{2}/.test(text)) return text.substring(0, 10)
                 return new Date(toMillis(value)).toISOString().substring(0, 10)
             }
-            const dayNumber = (text) => { const [y, m, d] = text.split('-').map(Number); return Date.UTC(y, m - 1, d) / 86400000 }
             const addDays = (text, days) => { const [y, m, d] = text.split('-').map(Number); return new Date(Date.UTC(y, m - 1, d + days)).toISOString().substring(0, 10) }
             const userDay = (millis) => ec.l10n.format(String(millis), 'yyyy-MM-dd')
             // the keys of the instances changed on their own: here the starts the rule gives them, stored by the series' kind
@@ -1149,6 +1125,14 @@ along with this software (see the LICENSE.md file). If not, see
             const seriesAllDay = toMillis(series.actualStartDate || series.estimatedStartDate) == null && series.allDayStart != null
             const seriesStartMs = seriesAllDay ? millisOf(dayTextOf(series.allDayStart), '00:00') : toMillis(series.actualStartDate || series.estimatedStartDate)
 
+            const spanOf = (fields) => {
+                const span = ec.service.sync().name('mantle.work.WorkEffortServices.get#WorkEffortStartEnd').parameters({workEffortId, workEffort: fields})
+                        .disableAuthz().call()
+                const startMs = toMillis(span?.startDate)
+                return startMs + ' ' + (toMillis(span?.endDate) ?? startMs + 3600000)
+            }
+            // whether the event, or the instance the change is given for, gets another time: a form sends the one it has too
+            let isMoved = false
             // the new fields of the work effort that gets the change
             const fieldsFor = (base) => {
                 const fields = {}
@@ -1173,6 +1157,8 @@ along with this software (see the LICENSE.md file). If not, see
                         Object.assign(fields, {estimatedStartDate: new Date(startMs), estimatedCompletionDate: new Date(endMs), allDayStart: null, allDayEnd: null,
                             actualStartDate: null, actualCompletionDate: null, estimatedWorkDuration: (endMs - startMs) / 3600000, timeUomId: 'TF_hr'})
                     }
+                    const before = Object.assign({}, base.getMap ? base.getMap() : base)
+                    isMoved = spanOf(before) !== spanOf(Object.assign({}, before, fields))
                 }
                 return fields
             }
@@ -1189,6 +1175,17 @@ along with this software (see the LICENSE.md file). If not, see
                     return seriesStartMs
                 }
                 return millisOf(instanceWall.day, instanceWall.time || '00:00')
+            }
+            // the time the rule gives the instance that starts at keyMs
+            const instanceTime = (keyMs) => {
+                if (seriesAllDay) {
+                    const span = series.allDayEnd ? dayNumber(dayTextOf(series.allDayEnd)) - dayNumber(dayTextOf(series.allDayStart)) : 0
+                    const first = userDay(keyMs)
+                    return {allDayStart: first, allDayEnd: span > 0 ? addDays(first, span) : null, estimatedStartDate: null, estimatedCompletionDate: null}
+                }
+                const endMs = toMillis(series.actualCompletionDate || series.estimatedCompletionDate)
+                const duration = endMs != null && seriesStartMs != null ? endMs - seriesStartMs : 3600000
+                return {estimatedStartDate: new Date(keyMs), estimatedCompletionDate: new Date(keyMs + duration)}
             }
             const ruleParts = (rule) => {
                 const out = []
@@ -1272,17 +1269,8 @@ along with this software (see the LICENSE.md file). If not, see
                         targetWorkEffortId = target.workEffortId
                     } else {
                         // the instance as the rule makes it, then the change
-                        const instanceFields = {}
-                        if (seriesAllDay) {
-                            const span = series.allDayEnd ? dayNumber(dayTextOf(series.allDayEnd)) - dayNumber(dayTextOf(series.allDayStart)) : 0
-                            const first = userDay(keyMs)
-                            Object.assign(instanceFields, {allDayStart: first, allDayEnd: span > 0 ? addDays(first, span) : null, estimatedStartDate: null, estimatedCompletionDate: null})
-                        } else {
-                            const endMs = toMillis(series.actualCompletionDate || series.estimatedCompletionDate)
-                            const duration = endMs != null && seriesStartMs != null ? endMs - seriesStartMs : 3600000
-                            Object.assign(instanceFields, {estimatedStartDate: new Date(keyMs), estimatedCompletionDate: new Date(keyMs + duration)})
-                        }
-                        const base = Object.assign(series.getMap(), instanceFields)
+                        const instanceFields = instanceTime(keyMs)
+                        const base = Object.assign(series.getMap(), instanceFields, {actualStartDate: null, actualCompletionDate: null})
                         const overrideId = newWorkEffort(series.getMap(), Object.assign(instanceFields, fieldsFor(base)))
                         rowCall('create#mantle.work.effort.WorkEffortRecurrenceInstance', {workEffortId: overrideId,
                             seriesWorkEffortId: series.workEffortId, recurrenceDate: keys.storedKey(keyMs, seriesAllDay)})
@@ -1296,7 +1284,7 @@ along with this software (see the LICENSE.md file). If not, see
                 } else {
                     // following or all: the series, by the change of the instance
                     const keyMs = instanceMillis()
-                    const fields = fieldsFor(Object.assign(series.getMap(), seriesAllDay ? {allDayStart: userDay(keyMs)} : {estimatedStartDate: new Date(keyMs)}))
+                    const fields = fieldsFor(Object.assign(series.getMap(), instanceTime(keyMs), {actualStartDate: null, actualCompletionDate: null}))
                     // the move by the wall clock, so one across a change of clocks keeps its hour at every instance: the rule's days
                     // and hours are those of the series' zone, and the days of an all-day series the user's, as they see them
                     const userZone = ec.user.timeZone || null
@@ -1516,6 +1504,7 @@ along with this software (see the LICENSE.md file). If not, see
                 if (ec.message.hasError()) return
                 bookingList = Array.from(booked?.bookingList ?? [])
                 conflictList = Array.from(booked?.conflictList ?? [])
+                if (isMoved) warningList = Array.from(booked?.warningList ?? [])
             }
 
             message = ec.resource.expand('Event changed: ${name}', '', {name: workEffortName || row?.workEffortName || workEffortId})
@@ -1523,7 +1512,8 @@ along with this software (see the LICENSE.md file). If not, see
                 const told = new Set()
                 // an instance's start is by the clock of who moved it, and the one a split begins with is of another series now
                 const noticeUrl = eventUrl ? String(eventUrl).replace(/([?&])instanceStart=[^&#]*&?/, '$1').replace(/[?&](?=#|$)/, '')
-                        .replace('workEffortId=' + encodeURIComponent(workEffortId), 'workEffortId=' + encodeURIComponent(targetWorkEffortId)) : null
+                        .replace(/([?&](?:workEffortId|id)=)([^&#]*)/g, (whole, name, id) => id === encodeURIComponent(workEffortId)
+                            ? name + encodeURIComponent(targetWorkEffortId) : whole) : null
                 for (const id of [targetWorkEffortId, splitSeriesId].filter((id) => id)) {
                     ec.message.pushErrors()
                     try {
@@ -1553,7 +1543,8 @@ along with this software (see the LICENSE.md file). If not, see
             update#EventOccurrence, for the instance that starts at instanceStart:
             - this: the instance only, an EXDATE of the series' rule (an instance changed on its own is cancelled as well);
             - following: the series ends before it (UNTIL), and the instances changed after it are cancelled (the first
-              instance's following is all);
+              instance's following is all). The series keeps that its later dates were cancelled (WorkEffortRecurrence.cancelledRule),
+              not split off, until its rule is changed again;
             - all (the default): the series and its changed instances.
             With notify Y the attendees are told (send#EventInvitations to every attendee of the series, or of the event: a
             cancel when it is cancelled, the update otherwise; one that fails is logged). cancelledWorkEffortIds are the
@@ -1584,15 +1575,7 @@ along with this software (see the LICENSE.md file). If not, see
             ec.service.sync().name('mantle.work.EventServices.check#EventAccess').parameters({workEffortId: workEffortId, permission: 'edit'}).call()
             if (ec.message.hasError()) return
             const pattern = 'yyyy-MM-dd HH:mm:ss.SSS'
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const text = String(value)
-                if (/^-?\d+$/.test(text)) return Number(text)
-                const parsed = Date.parse(text)
-                return Number.isNaN(parsed) ? null : parsed
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const row = eventRows.find('mantle.work.effort.WorkEffort').condition('workEffortId', workEffortId).one()
             const link = eventRows.find('mantle.work.effort.WorkEffortRecurrenceInstance').condition('workEffortId', workEffortId).one()
             const seriesId = link ? link.seriesWorkEffortId : workEffortId
@@ -1605,7 +1588,8 @@ along with this software (see the LICENSE.md file). If not, see
             const overrides = () => Array.from(eventRows.find('mantle.work.effort.WorkEffortRecurrenceInstance').condition('seriesWorkEffortId', seriesId).list())
             const workEffortOf = (id) => eventRows.find('mantle.work.effort.WorkEffort').condition('workEffortId', id).one()
             const seriesAllDay = toMillis(series.actualStartDate || series.estimatedStartDate) == null && series.allDayStart != null
-            const seriesStartMs = seriesAllDay ? toMillis(ec.l10n.parseTimestamp(String(series.allDayStart).substring(0, 10) + ' 00:00:00.000', pattern))
+            const {calendarDateText} = ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js')
+            const seriesStartMs = seriesAllDay ? toMillis(ec.l10n.parseTimestamp(calendarDateText(series.allDayStart) + ' 00:00:00.000', pattern))
                     : toMillis(series.actualStartDate || series.estimatedStartDate)
             // the instance's start as the rule gives it, and its day (the keys of the instances changed on their own: RecurrenceKeys.js)
             const keys = ec.resource.script('component://mr-mantle/service/mantle/work/RecurrenceKeys.js')
@@ -1648,7 +1632,12 @@ along with this software (see the LICENSE.md file). If not, see
                 } else {
                     const parts = String(recurrence.rrule).replace(/^RRULE:/i, '').split(';').filter((piece) => piece && !/^(COUNT|UNTIL)=/i.test(piece))
                     const until = seriesAllDay ? ec.l10n.format(String(key.keyMs - 43200000), 'yyyyMMdd') : new Date(key.keyMs - 1000).toISOString().replace(/[-:]/g, '').replace(/\.\d{3}/, '')
-                    recurrence.set('rrule', parts.concat(['UNTIL=' + until]).join(';'))
+                    const rule = parts.concat(['UNTIL=' + until]).join(';')
+                    // that the dates after it are cancelled, and not in a series of their own (EventRegistrations.js calledOff); a
+                    // cancel before keeps the dates it cancelled
+                    if (!recurrence.cancelledRule || recurrence.cancelledRule !== recurrence.rrule) recurrence.set('ruleBeforeCancel', recurrence.rrule)
+                    recurrence.set('cancelledRule', rule)
+                    recurrence.set('rrule', rule)
                     eventRows.save(recurrence)
                     for (const assoc of overrides()) {
                         if (keys.startOf(assoc.recurrenceDate, seriesAllDay) < key.keyMs) continue
@@ -1695,9 +1684,12 @@ along with this software (see the LICENSE.md file). If not, see
             is taken off the series' rule and the changed instance, if it is one and cancelled, is restored; a cancelled
             single event, or a cancelled series (from any of its instances), is restored with the changed instances that were
             cancelled with it (cancelled without an EXDATE of their own). A restored work effort takes back the status it had
-            before it was cancelled (the statusId audit log), else WeInPlanning. An instance or event that is not cancelled
+            before it was cancelled (the statusId audit log), else WeInPlanning, and its rooms and equipment are checked again
+            (check#ResourceBookings): where one was taken meanwhile the restore is refused. An instance or event that is not cancelled
             is refused. A series ended by a cancel of this and following (its UNTIL) is not restored here: change its
-            repeat. With notify Y the attendees are told as cancel#EventOccurrence tells them (send#EventInvitations, one that
+            repeat. Registrations that were cancelled with it (EventRegistrationServices cancel#EventRegistrations) stay cancelled
+            and their refunds stay made, which the message says. With notify Y the attendees are told as
+            cancel#EventOccurrence tells them (send#EventInvitations, one that
             fails is logged). restoredWorkEffortIds are the work efforts restored; exdate is the EXDATE taken off.
         </description>
         <in-parameters>
@@ -1724,15 +1716,7 @@ along with this software (see the LICENSE.md file). If not, see
             ec.service.sync().name('mantle.work.EventServices.check#EventAccess').parameters({workEffortId: workEffortId, permission: 'edit'}).call()
             if (ec.message.hasError()) return
             const pattern = 'yyyy-MM-dd HH:mm:ss.SSS'
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const text = String(value)
-                if (/^-?\d+$/.test(text)) return Number(text)
-                const parsed = Date.parse(text)
-                return Number.isNaN(parsed) ? null : parsed
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const workEffortOf = (id) => eventRows.find('mantle.work.effort.WorkEffort').condition('workEffortId', id).one()
             const row = workEffortOf(workEffortId)
             const link = eventRows.find('mantle.work.effort.WorkEffortRecurrenceInstance').condition('workEffortId', workEffortId).one()
@@ -1761,9 +1745,12 @@ along with this software (see the LICENSE.md file). If not, see
                 eventRows.save(target)
                 restoredWorkEffortIds.push(target.workEffortId)
             }
+            // what comes back holds its rooms and equipment again, unless one was taken meanwhile
+            const checkAgain = (parameters) => ec.service.sync().name('mantle.work.EventServices.check#ResourceBookings').parameters(parameters).call()
             let notifyIds = [workEffortId]
             let resendAll = true
             const isRecurring = !!(recurrence?.rrule || link)
+            let restoredKeyMs = null
             if (isRecurring && (link || instanceStart) && series.statusId !== 'WeCancelled') {
                 // one instance: its EXDATE off the rule, the changed instance restored
                 let key = null
@@ -1785,6 +1772,13 @@ along with this software (see the LICENSE.md file). If not, see
                     eventRows.save(recurrence)
                 }
                 if (target) restore(target)
+                else {
+                    // the instance as the rule makes it holds what the series books, at its own time
+                    const {startDate, endDate} = ec.service.sync().name('mantle.work.WorkEffortServices.get#WorkEffortStartEnd').parameters({workEffortId: seriesId}).disableAuthz().call()
+                    const length = endDate == null ? 3600000 : toMillis(endDate) - toMillis(startDate)
+                    checkAgain({workEffortId: seriesId, startDate: new Date(key.keyMs), endDate: new Date(key.keyMs + length), reapprove: false})
+                }
+                restoredKeyMs = key.keyMs
                 notifyIds = [seriesId]
                 resendAll = false
             } else {
@@ -1800,8 +1794,12 @@ along with this software (see the LICENSE.md file). If not, see
                 }
                 notifyIds = [seriesId]
             }
+            for (const id of restoredWorkEffortIds) if (!ec.message.hasError()) checkAgain({workEffortId: id})
             if (ec.message.hasError()) return
             message = ec.resource.expand('Event restored: ${name}', '', {name: row.workEffortName || workEffortId})
+            // registrations cancelled with it do not come back (EventRegistrationsCalledOff.js)
+            if (ec.resource.script('component://mr-mantle/service/mantle/work/EventRegistrationsCalledOff.js').keptCancelled(seriesId, restoredKeyMs))
+                message += ' · ' + L('Registrations cancelled with it stay cancelled, and their refunds stay made')
             if (notify === 'Y' || notify === 'true' || notify === true) {
                 const told = new Set()
                 for (const id of notifyIds.concat(restoredWorkEffortIds.filter((id) => !notifyIds.includes(id)))) {
@@ -1885,7 +1883,8 @@ along with this software (see the LICENSE.md file). If not, see
                         workEffortId: workEffortId, workEffortName: event.workEffortName || workEffortId, responderPartyId: partyId,
                         responderName: responderName, response: String(response).toLowerCase(), responseText: wordsOf[String(response).toLowerCase()],
                         statusId: statusId, message: message || null, recordEntityName: 'mantle.work.effort.WorkEffort', recordId: workEffortId})
-                    if (eventUrl) nm.link(eventUrl)
+                    if (eventUrl) nm.link(ec.resource.script('component://mr-mantle/service/mantle/record/RecordRoutes.js')
+                            .noticeLinks(eventUrl, 'mantle.work.effort.WorkEffort', workEffortId))
                     if (typeof nm.recordEntityName === 'function') nm.record('mantle.work.effort.WorkEffort', workEffortId)
                     nm.send()
                     notifiedUserIds = Array.from(nm.getNotifyUserIds() ?? [])
@@ -1949,11 +1948,7 @@ along with this software (see the LICENSE.md file). If not, see
                 if (ec.message.hasError()) return
             }
             const cf = ec.entity.conditionFactory
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                const text = String(value)
-                return /^-?\d+$/.test(text) ? Number(text) : Date.parse(text)
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const dayTextOf = (value) => {
                 if (value == null || value === '') return null
                 const text = String(value)
@@ -2037,11 +2032,7 @@ along with this software (see the LICENSE.md file). If not, see
             if (ec.message.hasError()) return
             const cf = ec.entity.conditionFactory
             const event = eventRows.find('mantle.work.effort.WorkEffort').condition('workEffortId', workEffortId).one()
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                const text = String(value)
-                return /^-?\d+$/.test(text) ? Number(text) : Date.parse(text)
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const dayTextOf = (value) => {
                 if (value == null || value === '') return null
                 const text = String(value)
@@ -2113,6 +2104,8 @@ along with this software (see the LICENSE.md file). If not, see
                 return ec.factory.getTool('ICalendar').write({method: method, events: events})
             }
             const now = ec.user.nowTimestamp
+            const reaches = (partyId) => ec.resource.script('component://mr-mantle/service/mantle/party/HouseholdReach.js').reaches(partyId)
+                && !ec.resource.script('component://mr-mantle/service/mantle/work/WorkGiven.js').isApart(workEffortId, partyId)
             for (const [partyId, rows] of rowsByParty) {
                 const sentBefore = rows.some((row) => row.invitationSentDate != null)
                 const current = rows.every((row) => row.invitationSentDate != null && row.invitationHash === digest)
@@ -2127,12 +2120,17 @@ along with this software (see the LICENSE.md file). If not, see
                         for (const row of rows) { row.set('invitationSentDate', now); row.set('invitationHash', digest); eventRows.save(row) }
                         continue
                     }
-                    if (userIds.length) {
+                    // whom neither the event nor the sender's words reach by name is not told, and nobody is told that (WorkGiven.js)
+                    if (userIds.length && !reaches(partyId)) {
+                        for (const userId of userIds) if (!notifiedUserIds.includes(userId)) notifiedUserIds.push(userId)
+                        sent = true
+                    } else if (userIds.length) {
                         const nm = ec.makeNotificationMessage().topic('EventInvitation').userIds(userIds).message({workEffortId: workEffortId,
                             workEffortName: event.workEffortName || workEffortId, organizerName: organizerName, whenText: whenText,
                             whereText: whereText || null, update: sentBefore, cancelled: cancelled, removed: removal, message: message || null,
                             recordEntityName: 'mantle.work.effort.WorkEffort', recordId: workEffortId})
-                        if (eventUrl) nm.link(eventUrl)
+                        if (eventUrl) nm.link(ec.resource.script('component://mr-mantle/service/mantle/record/RecordRoutes.js')
+                            .noticeLinks(eventUrl, 'mantle.work.effort.WorkEffort', workEffortId))
                         if (typeof nm.recordEntityName === 'function') nm.record('mantle.work.effort.WorkEffort', workEffortId)
                         nm.send()
                         for (const userId of Array.from(nm.getNotifyUserIds() ?? [])) if (!notifiedUserIds.includes(userId)) notifiedUserIds.push(userId)
@@ -2281,19 +2279,11 @@ along with this software (see the LICENSE.md file). If not, see
             freeBusyList = []
             suggestedSlotList = []
             const cf = ec.entity.conditionFactory
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const text = String(value)
-                return /^-?\d+$/.test(text) ? Number(text) : Date.parse(text)
-            }
+            const {toMillis, dayKey: dayText, unique} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const fromMs = toMillis(fromDate)
             const thruMs = toMillis(thruDate)
             if (!(thruMs > fromMs)) { ec.message.addError('Free/busy needs thruDate after fromDate'); return }
             if (thruMs - fromMs > 92 * 86400000) { ec.message.addError('Free/busy covers at most 92 days'); return }
-            const dayText = (millis) => ec.l10n.format(String(millis), 'yyyy-MM-dd')
-            const unique = (list) => Array.from(new Set(Array.from(list || []).filter((id) => id)))
             const intervalsOf = (params, statusOf) => {
                 const out = ec.service.sync().name('mantle.work.EventServices.get#FullCalendarData').parameters(Object.assign({
                     start: dayText(fromMs), end: dayText(thruMs), includeAllUsers: false, excludeCancelled: true, titleGString: '-'}, params)).call()
@@ -2469,14 +2459,13 @@ along with this software (see the LICENSE.md file). If not, see
             approverPartyIdList = []
             conflictList = []
             if (!facilityId === !assetId) { ec.message.addError('Book one meeting room (facilityId) or one piece of equipment (assetId)'); return }
+            // an employer's rooms and equipment, of which a household's request knows nothing
+            if (ec.resource.script('component://mr-mantle/service/mantle/party/Households.js').mode()) {
+                ec.message.addError(ec.l10n.localize('A household has no rooms or equipment to book')); return }
             ec.service.sync().name('mantle.work.EventServices.check#EventAccess').parameters({workEffortId: workEffortId, permission: 'book'}).call()
             if (ec.message.hasError()) return
             const cf = ec.entity.conditionFactory
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                const text = String(value)
-                return /^-?\d+$/.test(text) ? Number(text) : Date.parse(text)
-            }
+            const {toMillis, dayKey: dayText} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             // the resource locked for the write: two bookings of it are decided one after the other (impl-maintenance P15), the work
             // centers above a facility first, as Manufacturing's offline time locks its center (P16, F171)
             const policies = ec.resource.script('component://mr-mantle/service/mantle/work/ResourcePolicy.js')
@@ -2505,7 +2494,6 @@ along with this software (see the LICENSE.md file). If not, see
             const startMs = toMillis(span?.startDate)
             if (startMs == null) { ec.message.addError('Set the event\'s time before booking a room or equipment for it'); return }
             const endMs = toMillis(span?.endDate) ?? startMs + 3600000
-            const dayText = (millis) => ec.l10n.format(String(millis), 'yyyy-MM-dd')
             const events = ec.service.sync().name('mantle.work.EventServices.get#FullCalendarData').parameters({facilityId: facilityId, assetId: assetId,
                 start: dayText(startMs), end: dayText(endMs), excludeCancelled: true, maxRangeDays: 0,
                 titleGString: '${workEffort.workEffortName || workEffort.workEffortId}'}).call()?.eventList || []
@@ -2617,8 +2605,10 @@ along with this software (see the LICENSE.md file). If not, see
             resource and the events it clashes with) unless allowConflicts, which keeps the booking and lists the clash in
             conflictList. By book#Resource's booking policy, with reapprove (the default) a booking that was assigned for a
             resource with approvers the user is not one of is requested again (WefRequested, WeaaRequested): the approval
-            was for the old time. bookingList has each booking {facilityId or assetId, resourceName, statusId,
-            previousStatusId, conflictList}. Book access to the event (check#EventAccess, F356; an error without it).
+            was for the old time. A cancelled event holds nothing, so it is not checked (but with checkOnly). bookingList has each booking {facilityId or assetId, resourceName, statusId,
+            previousStatusId, conflictList}. Equipment that the user could not book any more (ResourcePolicy.js assetReachRefusal:
+            not bookable now, or of an organization that is not theirs) keeps its booking, and warningList says so, by its name
+            where the user sees the equipment. Book access to the event (check#EventAccess, F356; an error without it).
 
             For a time not stored yet (a calendar program's change, CalendarDavServices.put#DavObject), startDate and endDate
             give the time to check instead of the event's own; with checkOnly the service only answers: a clash is in
@@ -2645,20 +2635,17 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="bookingList" type="List"><parameter name="booking" type="Map"/></parameter>
             <parameter name="conflictList" type="List"><parameter name="conflict" type="Map"><description>facilityId or assetId,
                 resourceName, workEffortId, workEffortName, fromDate, thruDate, bookingStatusId</description></parameter></parameter>
+            <parameter name="warningList" type="List"><description>Texts for the user: the equipment they could not book any more</description></parameter>
             <parameter name="rerequestedCount" type="Integer"/>
         </out-parameters>
         <actions><script><![CDATA[
             // the event's rows past the user's filters, once check#EventAccess below has answered (WorkRows.js)
             const eventRows = ec.resource.script('component://mr-mantle/service/mantle/work/WorkRows.js')
-            bookingList = []; conflictList = []; rerequestedCount = 0
-            ec.service.sync().name('mantle.work.EventServices.check#EventAccess').parameters({workEffortId: workEffortId, permission: 'book'}).call()
-            if (ec.message.hasError()) return
+            bookingList = []; conflictList = []; warningList = []; rerequestedCount = 0
+            const access = ec.service.sync().name('mantle.work.EventServices.check#EventAccess').parameters({workEffortId: workEffortId, permission: 'book'}).call()
+            if (ec.message.hasError() || (!checkOnly && access?.workEffort?.statusId === 'WeCancelled')) return
             const cf = ec.entity.conditionFactory
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                const text = String(value)
-                return /^-?\d+$/.test(text) ? Number(text) : Date.parse(text)
-            }
+            const {toMillis, dayKey: dayText} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const rooms = Array.from(eventRows.find('mantle.work.effort.WorkEffortFacility').condition('workEffortId', workEffortId).list())
                     .filter((row) => row.statusId && row.statusId !== 'WefRequestDenied')
             const assets = Array.from(eventRows.find('mantle.work.effort.WorkEffortAssetAssign').condition('workEffortId', workEffortId)
@@ -2672,7 +2659,6 @@ along with this software (see the LICENSE.md file). If not, see
             // the series the event is of, or is: its other instances are the same meeting
             const link = eventRows.find('mantle.work.effort.WorkEffortRecurrenceInstance').condition('workEffortId', workEffortId).one()
             const own = new Set([workEffortId, link?.seriesWorkEffortId].filter((id) => id))
-            const dayText = (millis) => ec.l10n.format(String(millis), 'yyyy-MM-dd')
             const userPartyId = ec.user.userAccount?.partyId || null
             const changes = []
             const check = (kind, row) => {
@@ -2730,6 +2716,16 @@ along with this software (see the LICENSE.md file). If not, see
             }
             for (const row of rooms) { check('facility', row); if (ec.message.hasError()) return }
             for (const row of assets) { check('asset', row); if (ec.message.hasError()) return }
+            // equipment the user could not book any more: the event keeps it, and they are told, by its name where they see it
+            const {assetReachRefusal} = ec.resource.script('component://mr-mantle/service/mantle/work/ResourcePolicy.js')
+            const outOfReach = assets.map((row) => ec.entity.find('mantle.product.asset.Asset').condition('assetId', row.assetId).disableAuthz().one())
+                    .filter((asset) => assetReachRefusal(asset))
+            const seenIds = outOfReach.length ? Array.from(ec.entity.find('mantle.product.asset.Asset')
+                    .condition('assetId', 'in', outOfReach.map((asset) => asset?.assetId)).list()).map((asset) => asset.assetId) : []
+            const names = outOfReach.filter((asset) => seenIds.includes(asset?.assetId)).map((asset) => asset.assetName || asset.assetId)
+            if (names.length) warningList.push(ec.resource.expand('No longer available to book: ${names}. The event keeps the booking.', '',
+                    {names: names.join(', ')}))
+            if (names.length < outOfReach.length) warningList.push(ec.l10n.localize('Equipment of this event is no longer available to book. The event keeps the booking.'))
             if (checkOnly) return
             if (conflictList.length && !allowConflicts) {
                 const byResource = new Map()
@@ -2835,13 +2831,7 @@ along with this software (see the LICENSE.md file). If not, see
             sentCount = 0
             failedCount = 0
             const cf = ec.entity.conditionFactory
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const text = String(value)
-                return /^-?\d+$/.test(text) ? Number(text) : Date.parse(text)
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const day = 86400000
             const now = ec.user.nowTimestamp
             const nowMs = toMillis(now)
@@ -2926,11 +2916,7 @@ along with this software (see the LICENSE.md file). If not, see
                     .condition('partyId', partyId).condition('reminderSeqId', reminderSeqId).one()
             if (reminder == null) return
             const workEffort = ec.entity.find('mantle.work.effort.WorkEffort').condition('workEffortId', workEffortId).one()
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                const text = String(value)
-                return /^-?\d+$/.test(text) ? Number(text) : Date.parse(text)
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const startMs = toMillis(instanceStart)
             const minutes = Math.round((startMs - toMillis(ec.user.nowTimestamp)) / 60000)
             const isTask = workEffort.workEffortTypeEnumId === 'WetTask'
@@ -2943,11 +2929,13 @@ along with this software (see the LICENSE.md file). If not, see
                     .disableAuthz().list()).map((account) => account.userId)
             // a confidential issue's task reminds only the users who may see it, its repository's Owners; a party none of whose
             // users may (or with no user, reached by email) is not reminded, and the reminder is marked sent (design-smithy §8.3)
-            const hiddenFrom = (userId) => isTask && Array.from(ec.service.sync().name('mantle.smithy.SmithyIssueServices.get#HiddenTaskIds')
+            // nor one who is on it by a part that does not reach them (WorkGiven.js)
+            const isApart = ec.resource.script('component://mr-mantle/service/mantle/work/WorkGiven.js').isApart(workEffortId, partyId)
+            const hiddenFrom = (userId) => isApart || isTask && Array.from(ec.service.sync().name('mantle.smithy.SmithyIssueServices.get#HiddenTaskIds')
                     .parameters({userId: userId, workEffortIdList: [workEffortId]}).disableAuthz().call()?.workEffortIdList || []).includes(workEffortId)
             const userIds = accountIds.filter((userId) => !hiddenFrom(userId))
             if (accountIds.length ? !userIds.length : hiddenFrom(null)) {
-                ec.logger.info(`Reminder ${reminderSeqId} of ${workEffortId} for party ${partyId}: not sent, a confidential issue's task the party may not see`)
+                ec.logger.info(`Reminder ${reminderSeqId} of ${workEffortId} for party ${partyId}: not sent, work the party may not see`)
             } else if (reminder.methodEnumId !== 'WermEmail' && userIds.length) {
                 const nm = ec.makeNotificationMessage().topic('WorkEffortReminder').userIds(userIds).message({workEffortId: workEffortId,
                     workEffortName: name, whenText: whenText, startDate: startMs, reminderSeqId: reminderSeqId,

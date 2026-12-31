@@ -108,7 +108,7 @@ function sentOrder(vendorPartyId, quantity) {
     run(state.buyer, P + "store#PurchaseOrderItem", {orderId: created.orderId, productId: product, quantity})
     run(state.buyer, P + "place#PurchaseOrder", {orderId: created.orderId})
     call(O + "update#OrderStatus", {orderId: created.orderId, statusId: "OrderApproved"})
-    call(O + "update#OrderStatus", {orderId: created.orderId, statusId: "OrderSent"})
+    sent({orderId: created.orderId})
     return created.orderId
 }
 const statusOf = orderId => one("mantle.order.OrderHeader", {orderId}).statusId
@@ -132,6 +132,15 @@ function receive(orderId, quantity) {
     }
     for (const [field, input] of Object.entries(fields)) value.set(field, input)
     ec.transaction.runUseOrBegin(null, "Record delivery", () => value.create())
+}
+
+// an order, or its part, sent as the system does (send#PurchaseOrder's own work)
+function sent(key) {
+    logout()
+    ec.artifactExecution.disableAuthz()
+    call("mantle.order.OrderServices.update#OrderStatus", {...key, statusId: "OrderSent"})
+    login("john.doe")
+    ec.artifactExecution.disableAuthz()
 }
 
 spec({
@@ -623,7 +632,7 @@ feature(
 )
 
 feature(
-    "a draft's delivery date, payment term and incoterm are edited on it, logged for its print as of a time; an unknown term is refused",
+    "a draft's delivery date, payment term and incoterm are edited on it, logged for its print as of a time; one that is not given stays; an unknown term is refused",
     {
         when() {
             const orderId = run(state.buyer, P + "create#PurchaseOrder", {
@@ -639,16 +648,23 @@ feature(
                 tradeTermEnumId: incoterm.enumId
             })
             const unknown = run(state.buyer, P + "update#PurchaseOrder", {orderId, settlementTermId: "NO_SUCH_TERM"})
+            const renamed = run(state.buyer, P + "update#PurchaseOrder", {orderId, orderName: "Spring order"})
+            const line = fields => run(state.buyer, P + "store#PurchaseOrderItem", {orderId, ...fields})
+            const {orderItemSeqId} = line({productId: product, quantity: 1, unitAmount: 2, requiredByDate: "2099-03-01 00:00:00"})
+            const recounted = line({orderItemSeqId, quantity: 3})
+            const item = one("mantle.order.OrderItem", {orderId, orderItemSeqId})
             const part = one("mantle.order.OrderPart", {orderId, orderPartSeqId: "01"})
             const logged = rows("moqui.entity.EntityAuditLog", {
                 changedEntityName: "mantle.order.OrderPart",
                 changedFieldName: "settlementTermId",
                 pkPrimaryValue: orderId
             })
-            return {edited, unknown, part, logged, term, incoterm}
+            return {edited, unknown, renamed, recounted, item, part, logged, term, incoterm}
         },
-        then({edited, unknown, part, logged, term, incoterm}) {
+        then({edited, unknown, renamed, recounted, item, part, logged, term, incoterm}) {
             edited.error == ""
+            renamed.error == "" && recounted.error == ""
+            item.quantity == 3 && item.requiredByDate != null
             part.settlementTermId == term.settlementTermId
             part.tradeTermEnumId == incoterm.enumId
             part.estimatedDeliveryDate != null

@@ -77,6 +77,8 @@
        review is an account that asks to join. */
     const reviewView = (r, fields) => ({
         ...pick(r, fields),
+        // why the reader does not decide it (ownPostReason), said in place of the forms that would
+        ...((reason) => (reason ? { ownPost: true, ownPostReason: reason } : {}))(ownPostReason(r)),
         targetType: r.targetPartyId ? 'account' : targetKind(r),
         targetId: targetIdOf(r),
         reasonFamily: core.wordOf('reviewReason', r.reasonEnumId),
@@ -163,8 +165,18 @@
                     .map((m) => m.siteId),
             ]),
         ]
+        const opens = (siteId) => {
+            try {
+                return !!site(siteId)
+            } catch (e) {
+                ec.message.clearErrors()
+                return false
+            }
+        }
         for (const siteId of siteIds) {
             try {
+                // one they can open, as every page of it asks
+                site(siteId)
                 staff(siteId, null)
                 out.push({
                     siteId,
@@ -189,7 +201,7 @@
                 contactListId: lp.contactListId,
             })
             if (!c || siteIds.includes(c.siteId)) continue
-            if (!categoryAccess(c.contactListId, partyId)?.canModerate) continue
+            if (!opens(c.siteId) || !categoryAccess(c.contactListId, partyId)?.canModerate) continue
             out.push({
                 siteId: c.siteId,
                 siteName: siteName(c.siteId),
@@ -448,8 +460,39 @@
             )
             return { noteId }
         })
+    /* Whether a post is the caller's own: another moderator decides what is reported or held of it. */
+    const ownPost = (postId) =>
+        isAuthor(one(E + 'CommunicationEvent', { communicationEventId: postId }))
+    /* The review items that ask about what a post says: a report, a word rule's and an appeal. */
+    const ABOUT_POST = ['FrrFlag', 'FrrRule', 'FrrAppeal']
+    /* Why the caller does not decide a review item on a post of their own, with who does, or null when they may: what is
+       reported, held by a rule or appealed is another's to decide, and while such an item waits so is every other of that
+       post; a post that only waits (their own mail that the gateway marked) they release themselves. */
+    function ownPostReason(r) {
+        if (targetKind(r) !== 'post' || !ownPost(r.targetRecordId)) return null
+        const held =
+            one(F + 'ForumPostState', { communicationEventId: r.targetRecordId })
+                ?.statusId === 'FpsPending'
+        const asked =
+            ABOUT_POST.includes(r.reasonEnumId) ||
+            find(F + 'ForumReviewItem', {
+                siteId: r.siteId,
+                ...targetOf('post', r.targetRecordId),
+            })
+                .condition('reasonEnumId', 'in', ABOUT_POST)
+                .condition('statusId', 'in', ['FriPending', 'FriClaimed'])
+                .count() > 0
+        if (held && !asked) return null
+        if (!core.othersModerate(r))
+            return isOperator(r.siteId)
+                ? 'This is your own post, and nobody else moderates it here: another operator of the site decides on it'
+                : "This is your own post, and nobody else moderates it here: the site's operator decides on it"
+        return core.confidentialRecord(r)
+            ? 'This is your own post: another Owner decides on it'
+            : "This is your own post: another moderator, or the site's staff, decides on it"
+    }
     /* A review item to claim or decide, locked after its site's row: the caller's right is asked first, on a read without
-       a lock, and again on the row as it is once locked. */
+       a lock, and again on the row as it is once locked. Nobody decides what is asked of a post of their own. */
     function reviewForDecision(p) {
         requireUser()
         site(p.siteId)
@@ -461,6 +504,8 @@
             )
             if (!r) missing()
             core.reviewStaff(p.siteId, r)
+            const own = ownPostReason(r)
+            if (own) fail('Conflict', own)
             return r
         }
         read(false)
@@ -485,6 +530,123 @@
             revision: Number(r.revision) + 1,
         })
         return { revision: Number(r.revision) }
+    }
+    /* The caller's access as one who removes or restores a post by a decision: that of its category; in the conversation of
+       a record (an issue), whether they moderate it only as its Owner and not as staff; staff in a private one. */
+    function deciderAccess(t, event) {
+        if (t.kindCode === 'category')
+            return categoryAccess(event.contactListId)
+        const a =
+            t.kindCode === 'record' && t.contactListId
+                ? categoryAccess(t.contactListId)
+                : null
+        return {
+            canModerate: true,
+            scopeOwnerOnly:
+                t.kindCode === 'record' &&
+                !core.isSiteStaff(t.siteId) &&
+                !(a?.canModerate && !a.scopeOwnerOnly),
+        }
+    }
+    /* What Restore asks of a removed post, wherever it is restored from (a topic's Restore, an appeal granted): the caller,
+       with their access a, may bring it back. */
+    function checkRestore(st, a) {
+        if (!['FpsDeleted', 'FpsHidden', 'FpsRejected'].includes(st.statusId))
+            fail('Conflict', 'Post is not removed')
+        // An Owner of the scope moderates others' posts in it, and does not undo what staff removed.
+        if (st.removedByCode === 'staff' && a?.scopeOwnerOnly)
+            fail(
+                'Conflict',
+                "The site's staff removed this post: ask them to restore it",
+            )
+        if (st.statusId !== 'FpsDeleted' && ownPost(st.communicationEventId))
+            fail(
+                'Conflict',
+                "This is your own post: another moderator, or the site's staff, restores it",
+            )
+        // Retention replaced its text with a tombstone: there is nothing left to restore.
+        if (st.textRemovedDate)
+            fail('Conflict', 'Retention removed this post\'s text; it cannot be restored')
+    }
+    /* A removed post shown again, by the rules of checkRestore; the caller counts it (recount, or firstShown). */
+    function restorePost(st, a) {
+        checkRestore(st, a)
+        update(st, {
+            statusId: 'FpsApproved',
+            approvedRevision: st.revision,
+            deletedDate: null,
+            deletedByPartyId: null,
+            deleteReason: null,
+            removedByCode: null,
+        })
+    }
+    /* What the first showing of a post brings, one that waited in the queue until now: it counts in its topic, which
+       moves up, and as a contribution of its author, and those who follow it are told. */
+    function firstShown(siteId, st, t, event) {
+        update(t, {
+            visiblePostCount: Number(t.visiblePostCount) + 1,
+            lastActivity: now(),
+            revision: Number(t.revision) + 1,
+        })
+        const m = one(
+            F + 'ForumMemberState',
+            { siteId, partyId: event.fromPartyId },
+            true,
+        )
+        if (m)
+            update(m, {
+                approvedContributions: Number(m.approvedContributions) + 1,
+            })
+        // A record's post has no category of its own and no internal mailbox.
+        if (t.kindCode !== 'record')
+            allocateInternal(
+                st.communicationEventId,
+                event.contactListId,
+                event.fromPartyId,
+            )
+        create(F + 'ForumOutbox', {
+            forumOutboxId: seqId(F + 'ForumOutbox'),
+            siteId,
+            communicationEventId: st.communicationEventId,
+            eventTypeCode: 'post',
+            statusId: 'FobPending',
+            createdDate: now(),
+        })
+    }
+    /* Whether readers saw a post before it was removed: it has a revision that was approved, which an edit of the removed post
+       keeps, or its followers were told of it (one edited while removed before that was so has only the event). */
+    const wasShown = (st) =>
+        st.approvedRevision != null ||
+        find(F + 'ForumOutbox', {
+            communicationEventId: st.communicationEventId,
+            eventTypeCode: 'post',
+        }).count() > 0
+    /* An appeal granted restores the post, by Restore's rules; where they refuse, so is the approval. A post that was held
+       and refused, so never shown, is shown as one approved from the queue is; one that readers saw comes back as Restore
+       brings it, counted, with nobody told twice. */
+    function grantAppeal(siteId, st, t, event) {
+        if (!t || !event) missing()
+        // restored since, in its topic: the approval only records that the author was right
+        if (st.statusId === 'FpsApproved') return
+        // its author withdrew it, or staff deleted it for a reason of its own: not the decision that is appealed
+        // (only a topic of a category has a Restore for staff)
+        if (st.statusId === 'FpsDeleted')
+            fail(
+                'Conflict',
+                t.kindCode === 'category'
+                    ? 'This post was deleted since: restore it in its topic first, or dismiss the appeal'
+                    : 'This post was deleted since: dismiss the appeal',
+            )
+        const shown = wasShown(st)
+        // a private message that was held and refused reached nobody; only its conversation's participants release one
+        if (t.kindCode === 'private' && !shown)
+            fail(
+                'Conflict',
+                'This private message was never delivered, and staff deliver none: its author can send it again',
+            )
+        restorePost(st, deciderAccess(t, event))
+        if (shown) recount(t)
+        else firstShown(siteId, st, t, event)
     }
     methods.decideReview = (p) => {
         const r = reviewForDecision(p)
@@ -518,7 +680,11 @@
                     { rootCommEventId: st.rootCommEventId },
                     true,
                 )
-            if (st.statusId === 'FpsHidden' && p.decision !== 'rejected') {
+            if (r.reasonEnumId === 'FrrAppeal') {
+                // Granted, it restores the post; refused or dismissed, it changes nothing of it.
+                if (p.decision === 'approved')
+                    grantAppeal(p.siteId, st, t, event)
+            } else if (st.statusId === 'FpsHidden' && p.decision !== 'rejected') {
                 // A post hidden by reports returns when staff dismiss the reports or approve the post.
                 update(st, { statusId: 'FpsApproved' })
                 if (st.communicationEventId !== t.rootCommEventId)
@@ -537,36 +703,7 @@
                     statusId: 'FpsApproved',
                     approvedRevision: st.revision,
                 })
-                update(t, {
-                    visiblePostCount: Number(t.visiblePostCount) + 1,
-                    lastActivity: now(),
-                    revision: Number(t.revision) + 1,
-                })
-                const m = one(
-                    F + 'ForumMemberState',
-                    { siteId: p.siteId, partyId: event.fromPartyId },
-                    true,
-                )
-                if (m)
-                    update(m, {
-                        approvedContributions:
-                            Number(m.approvedContributions) + 1,
-                    })
-                // A record's post has no category of its own and no internal mailbox.
-                if (t.kindCode !== 'record')
-                    allocateInternal(
-                        r.targetRecordId,
-                        event.contactListId,
-                        event.fromPartyId,
-                    )
-                create(F + 'ForumOutbox', {
-                    forumOutboxId: seqId(F + 'ForumOutbox'),
-                    siteId: p.siteId,
-                    communicationEventId: r.targetRecordId,
-                    eventTypeCode: 'post',
-                    statusId: 'FobPending',
-                    createdDate: now(),
-                })
+                firstShown(p.siteId, st, t, event)
             } else if (p.decision === 'rejected') {
                 if (st.statusId === 'FpsApproved')
                     update(t, {
@@ -576,7 +713,10 @@
                         ),
                         revision: Number(t.revision) + 1,
                     })
-                update(st, { statusId: 'FpsRejected' })
+                update(st, {
+                    statusId: 'FpsRejected',
+                    removedByCode: core.removedBy(st, deciderAccess(t, event)),
+                })
                 clearAnswer(
                     t,
                     { category: { contactListId: r.contactListId } },
@@ -803,6 +943,7 @@
                         deletedDate: now(),
                         deletedByPartyId: me(),
                         deleteReason: p.reason,
+                        removedByCode: core.removedBy(st, a),
                     })
                 else
                     softDelete(
@@ -815,19 +956,9 @@
                         p.reason,
                     )
             } else {
-                if (!['FpsDeleted', 'FpsHidden', 'FpsRejected'].includes(st.statusId))
-                    fail('Conflict', 'Post is not removed')
-                // Retention replaced its text with a tombstone: there is nothing left to restore.
-                if (st.textRemovedDate)
-                    fail('Conflict', 'Retention removed this post\'s text; it cannot be restored')
-                update(st, {
-                    statusId: 'FpsApproved',
-                    approvedRevision: st.revision,
-                    deletedDate: null,
-                    deletedByPartyId: null,
-                    deleteReason: null,
-                })
-                if (!isRoot) recount(t)
+                restorePost(st, a)
+                // a deleted first post kept its place in the count, a rejected one lost it
+                recount(t)
             }
         } else if (p.action === 'wiki') {
             // Wiki mode opens one post to versioned edits by eligible members; every edit stays in its history.
@@ -1840,12 +1971,17 @@
                 invalid(
                     'An appeal reason of at most 2000 characters is required',
                 )
+            const st = one(F + 'ForumPostState', {
+                communicationEventId: r.targetRecordId,
+            })
+            if (!st) missing()
+            // The appeal is of the post as it is now: its author may have changed it since the decision.
             const appeal = review(
                 p.siteId,
                 r.contactListId,
                 'post',
                 r.targetRecordId,
-                r.targetRevision,
+                st.revision,
                 'appeal',
             )
             update(appeal, { linkedReviewId: r.forumReviewItemId, detail: p.reason })
@@ -1854,7 +1990,8 @@
                 state: core.wordOf('reviewStatus', appeal.statusId),
             }
         })
-    /* The actor's own removed posts with the safe staff reason, so an author can understand and appeal a decision. */
+    /* The actor's own removed posts with the safe staff reason, so an author can understand and appeal a decision, and
+       those that an appeal brought back (restored), so the author reads its outcome. */
     methods.findMyReviews = (p) => {
         site(p.siteId)
         const partyId = requireUser()
@@ -1891,6 +2028,29 @@
                 title: st.subject,
                 decisionReason: rejected.decisionReason,
                 appealState: appeal ? core.wordOf('reviewStatus', appeal.statusId) : null,
+                restored: false,
+            })
+        }
+        for (const appeal of Array.from(
+            find(F + 'ForumPostAppeal', {
+                siteId: p.siteId,
+                fromPartyId: partyId,
+                statusId: 'FriApproved',
+                postStatusId: 'FpsApproved',
+            })
+                .orderBy('-createdDate')
+                .limit(50)
+                .list(),
+        )) {
+            if (list.some((row) => row.postId === appeal.communicationEventId))
+                continue
+            list.push({
+                reviewId: appeal.linkedReviewId,
+                postId: appeal.communicationEventId,
+                title: appeal.subject,
+                decisionReason: appeal.decisionReason,
+                appealState: core.wordOf('reviewStatus', appeal.statusId),
+                restored: true,
             })
         }
         return { reviewList: list }
@@ -2011,7 +2171,8 @@
         )) {
             // a staff post (an approved post whose event is internal) is not counted, as before the split (#32)
             if (core.postVisibility(st, st) !== 'approved') continue
-            visible++
+            // nor is a state change of an issue or a merge request, which is no comment
+            if (st.postKindCode !== 'event') visible++
             reactions += Number(st.reactionCount || 0)
             if (!last || millis(st.entryDate) > millis(last))
                 last = st.entryDate
@@ -2082,6 +2243,12 @@
             fail('Conflict', 'Audience changed; preview the move again')
     }
     function restructure(p, t, event, a) {
+        const root = one(F + 'ForumPostState', { communicationEventId: t.rootCommEventId })
+        if (a.scopeOwnerOnly && root?.removedByCode === 'staff')
+            fail(
+                'Conflict',
+                "The site's staff removed this topic: ask them to move, split or merge it",
+            )
         const dest = destination(p, a)
         checkAudience(p, a, dest.a)
         const destListId = dest.a.category.contactListId

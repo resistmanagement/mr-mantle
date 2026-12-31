@@ -31,7 +31,8 @@ const standards = [
     "methodMachineRunTime",
     "methodBatchQuantity",
     "methodQuantityUomId",
-    "methodWorkCenterId"
+    "methodWorkCenterId",
+    "methodWorkCenterNotNeeded"
 ]
 const qualityFields = ["methodRequiredEvidence", "methodInspectionTemplateId"]
 const templateFields = [...names, ...standards, ...qualityFields, "methodArchived"]
@@ -124,10 +125,9 @@ function findTemplates(p) {
             )
         const text = String(p.text || "").trim()
         if (text) {
-            const pattern = "%" + text.replace(/[\\%_]/g, character => "\\" + character) + "%"
             query = query.condition(
                 factory.makeCondition(
-                    ["workEffortId", "workEffortName"].map(field => factory.makeCondition(field, "like", pattern).ignoreCase()),
+                    ["workEffortId", "workEffortName"].map(field => factory.makeCondition(field, "contains", text).ignoreCase()),
                     "or"
                 )
             )
@@ -207,6 +207,7 @@ function storeTemplate(p) {
         pick(p, templateFields)
     )
     if (data.methodArchived === true) data.methodArchived = "Y"
+    routings().centerGiven(data, p)
     validateTemplate(data, scope)
     policy().audit(templateFields, why)
     const id = methods().store(
@@ -258,6 +259,7 @@ function storeInstruction(p) {
         ref = ec.resource.getLocationReference(location)
     if (ref.getExists()) throw new Error("Instruction file already exists")
     if (p.contentFile) {
+        ec.resource.script("component://mr-mantle/service/mantle/record/FileKinds.js").check(name, p.contentFile)
         const stream = p.contentFile.getInputStream()
         try {
             ref.putStream(stream)

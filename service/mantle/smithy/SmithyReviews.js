@@ -48,6 +48,7 @@ kit => {
     const codeOf = problem => (/^([A-Za-z]+): /.exec(text(problem)) || [])[1] || ""
     const headRef = number => "refs/merge-requests/" + Number(number) + "/head"
     const agreement = () => kit.agreement
+    const surface = () => kit.surface
     function fresh(current, expected) {
         if (expected == null || expected === "" || Number(expected) !== Number(current))
             fail("Conflict", "staleRevision: This changed since you read it; reload and try again")
@@ -64,8 +65,10 @@ kit => {
                 name === GIT + "commit#GitFiles" ||
                 name === GIT + "delete#GitRepository" ||
                 (name === GIT + "get#GitCommitStatuses" && parameters.includeHidden === true) ||
-                // Only the agreement evaluator supplies this reserved status, computed for the stored head.
-                (name === GIT + "create#GitCommitStatus" && parameters.context === "agreement/authors" && parameters.includeHidden === true) ||
+                // Only the agreement and surface evaluators supply these reserved statuses, computed for the stored head.
+                (name === GIT + "create#GitCommitStatus" &&
+                    (parameters.context === "agreement/authors" || String(parameters.context || "").startsWith("surface/")) &&
+                    parameters.includeHidden === true) ||
                 (name === REVIEW + "create#MergeRequest" && parameters.hidden === true) ||
                 name === REVIEW + "set#MergeRequestHidden" ||
                 name === REVIEW + "get#MergeRequest" ||
@@ -162,6 +165,7 @@ kit => {
             requireMergeRequest: !!rules.requireMergeRequest,
             requiredApprovals: Number(rules.requiredApprovals || 0),
             dismissStaleApprovals: !!rules.dismissStaleApprovals,
+            excludePusherApprovals: !!rules.excludePusherApprovals,
             requiredStatusContexts: Array.from(rules.requiredStatusContexts || []),
             allowedMergeMethodIds: Array.from(rules.allowedMergeMethods || []),
             allowedMergeMethods: Array.from(rules.allowedMergeMethods || []).map(method => MERGE_METHODS[method] || method),
@@ -217,8 +221,21 @@ kit => {
             revision: Number(row.revision || 1)
         }
     }
-    const approvalsOf = mergeRequestId =>
-        Number(hosted(REVIEW + "get#MergeRequestApprovals", {mergeRequestId}).out.approvalCount || 0)
+    const approvalsIn = mergeRequestId => hosted(REVIEW + "get#MergeRequestApprovals", {mergeRequestId}).out
+    const approvalsOf = mergeRequestId => Number(approvalsIn(mergeRequestId).approvalCount || 0)
+    /* Which protected files wait for an approval, in Smithy's words: where an operator set a user group of the server's on
+       the rule, a reader here is told that somebody was chosen, a Maintainer too (§5.4). */
+    function protectedWords(found) {
+        const paths = Array.from(found.protectedPathList || [])
+        if (!paths.length) return "What it changes cannot be compared with the protected files of the target branch"
+        const named = paths.slice(0, 10).join(", ") + (paths.length > 10 ? " and " + (paths.length - 10) + " more" : "")
+        return (
+            "It changes protected files (" +
+            named +
+            "): its newest commit needs the approval of " +
+            (found.protectedPathGroupSet ? "somebody the site's operators chose" : "a Maintainer who is not its author")
+        )
+    }
     function reviewerViews(siteId, reviewerList) {
         return Array.from(reviewerList || []).map(reviewer => {
             const profile = profileView(siteId, partyOfUser(reviewer.userId))
@@ -275,7 +292,9 @@ kit => {
             rules.requiredStatusContexts
         )
         // what keeps it from merging: the host's reasons, and Smithy's own
-        const missingList = Array.from(out.missingList || [])
+        const missingList = Array.from(out.missingList || []).map(reason =>
+            reason === out.protectedPathReason ? protectedWords(out) : reason
+        )
         if (view.required && view.state !== "signed") missingList.push("The contributor agreement is not signed")
         if (checks.ciFileChanged)
             missingList.push(
@@ -298,6 +317,7 @@ kit => {
                 requireMergeRequest: rules.requireMergeRequest,
                 requiredApprovals: rules.requiredApprovals,
                 dismissStaleApprovals: rules.dismissStaleApprovals,
+                excludePusherApprovals: rules.excludePusherApprovals,
                 requiredStatusContexts: rules.requiredStatusContexts,
                 allowedMergeMethods: rules.allowedMergeMethods,
                 mergeRole: core.ROLE_CODES[mergeRole(rules)]
@@ -421,7 +441,7 @@ kit => {
         if (p.reviewerHandle) filters.push(cond("reviewerUserId", "equals", userOf(p.reviewerHandle)))
         if (p.targetRef) filters.push(cond("targetRef", "equals", text(p.targetRef).replace(/^refs\/heads\//, "")))
         if (p.query)
-            filters.push(cf().makeCondition("title", "like", "%" + text(p.query).replace(/[%_\\]/g, "_") + "%", false, true))
+            filters.push(cf().makeCondition("title", "contains", text(p.query), false, true))
         const source = p.reviewerHandle ? M + "SmithyAssignedReview" : p.groupId ? M + "SmithyGroupReview" : GMR
         const base = () => {
             let query = find(source)
@@ -846,7 +866,10 @@ kit => {
         const hidden = state?.statusId !== "FpsApproved"
         if (hidden === !!mr.hiddenDate) return
         setHidden(mr.mergeRequestId, hidden)
-        if (!hidden) agreement().compute(mr.mergeRequestId)
+        if (!hidden) {
+            agreement().compute(mr.mergeRequestId)
+            if (surface()) surface().check(mr.mergeRequestId)
+        }
     }
     /* Opens a merge request in the host after the caller's checks, with the text handed to ensure(), which the host's
        opened event runs: {mergeRequestId, mergeRequestNum, row}. o: r (the target's rights), sourceRepositoryId,
@@ -1137,7 +1160,13 @@ kit => {
         })
     }
     methods.resolveReviewThread = p => {
-        const {r, partyId, held, mr} = requestWrite(p, false)
+        const {r, partyId, held} = requestWrite(p, false)
+        return settleThread(r, held, partyId, p)
+    }
+    /* A thread of a merge request resolved or opened again, for a caller who may write there: its author, the merge request's
+       author or a Developer. */
+    function settleThread(r, held, partyId, p) {
+        const {mr} = held
         const anchor = typeof p.threadId === "string" && p.threadId ? one(ANCHOR, {communicationEventId: p.threadId}) : null
         const first =
             anchor?.mergeRequestId === mr.mergeRequestId
@@ -1151,6 +1180,18 @@ kit => {
         const statusId = resolved ? "CeResolved" : isPost ? "CeReceived" : "CeSent"
         if (first.statusId !== statusId) update(first, {statusId})
         return {resolved}
+    }
+    /* The same from Projects' Code (mantle.work.GitServices resolve#ReviewThread), by the same rule. Null for a merge request
+       Smithy does not keep. */
+    function reviewThreadSettled(c) {
+        const mr = c.mergeRequestId ? one(GMR, {mergeRequestId: c.mergeRequestId}) : null
+        const repo = mr ? one(M + "SmithyRepository", {repositoryId: mr.repositoryId}) : null
+        if (!repo || !core.mounted(repo.siteId)) return null
+        const r = {...core.repositoryRights(repo, core.actor()), git: one(GIT_REPOSITORY, {repositoryId: repo.repositoryId})}
+        const held = heldRequest(r, mr, core.actor()) || missing()
+        const {partyId} = writer(repo.siteId)
+        writable(held)
+        return settleThread(r, held, partyId, c)
     }
     /* A comment Projects' Code writes on a merge request that has a conversation (mantle.work.GitServices
        create#ReviewComment): the same post, by the same rule, so both pages show one set of threads. Null for a merge
@@ -1251,8 +1292,15 @@ kit => {
         // a head that changes ci.xml wrote the jobs its required checks ran: a Maintainer merges it (DG5)
         if (rules.requiredStatusContexts.some(context => context.startsWith("ci/")) && kit.pipelines.ciFileChanged(r, mr))
             core.requireRole(r, "SmrMaintainer")
-        if (approvalsOf(mr.mergeRequestId) < rules.requiredApprovals)
-            invalid("The branch rules ask for " + rules.requiredApprovals + " approvals")
+        const approvals = approvalsIn(mr.mergeRequestId)
+        if (Number(approvals.approvalCount || 0) < rules.requiredApprovals)
+            invalid(
+                "The branch rules ask for " +
+                    rules.requiredApprovals +
+                    " approvals" +
+                    (rules.excludePusherApprovals ? "; that of who pushed commits counts once another person approves them" : "")
+            )
+        if (approvals.protectedPathRefusal) invalid(protectedWords(approvals))
         // the source branch goes only when the caller could delete it: a Developer of the source repository (a fork's
         // too), where its rules allow. That is decided here, by Smithy's roles: the git host deletes a fork's branch
         // only for a user with its own delete right there, which an account of a public site does not hold, so it is
@@ -1291,6 +1339,9 @@ kit => {
         if (problem != null) {
             if (codeOf(problem) === "GitProtectedBranch") denied("A branch rule does not allow that")
             if (codeOf(problem) === "GitArchived") archived()
+            // what is asked above did not see it (the target moved since)
+            if (codeOf(problem) === "GitProtectedPath")
+                invalid("It changes protected files whose approval is missing; reload and look at what it waits for")
             if (codeOf(problem) === "GitStaleRef")
                 fail("Conflict", "The source has new commits since you read it; reload and look at them")
             if (["agreementUnsigned", "squashFoldsSignature"].includes(codeOf(problem))) invalid(problem.slice(0, 400))
@@ -1806,6 +1857,7 @@ kit => {
         rulesOf,
         bump,
         reviewCommentPost,
+        reviewThreadSettled,
         commitRequests,
         moveScope,
         partyOfUser,

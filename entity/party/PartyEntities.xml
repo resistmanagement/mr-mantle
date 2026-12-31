@@ -61,6 +61,18 @@ along with this software (see the LICENSE.md file). If not, see
         <index name="EXT_ACCESS_BOUND"><index-field name="boundCapabilityId"/></index>
     </entity>
 
+    <entity entity-name="StoredMessageLink" package="mantle.party" cache="never" generic-access="none">
+        <description>What was struck out of the stored copy of a sent message (MessageLinks.js): a link, whose capability a message
+            sent again makes a new one by, or, with no capability, a link or code that is not made again. The text shows the
+            row's random id after LINK-NOT-KEPT. Only MessageLinks.js reads it.</description>
+        <field name="storedMessageLinkId" type="id" is-pk="true"/>
+        <field name="emailMessageId" type="id"/>
+        <field name="externalAccessCapabilityId" type="id"/>
+        <relationship type="one-nofk" related="moqui.basic.email.EmailMessage"/>
+        <relationship type="one-nofk" related="mantle.party.ExternalAccessCapability"/>
+        <index name="STORED_MSG_LINK"><index-field name="emailMessageId"/></index>
+    </entity>
+
     <entity entity-name="ExternalAccessContact" package="mantle.party" cache="never" generic-access="read">
         <description>A public account's grant as a contact of an outside party (a customer, a supplier) on one app of one
             organization's site, made by redeeming an invite#Contact invitation. The Billing and Supplier pages check it;
@@ -371,8 +383,9 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="revokedDate" type="date-time" enable-audit-log="true"/>
         <field name="factorId" type="id"><description>The authenticator factor the acceptance made when a bundle's group
             requires one, until its first code confirms it.</description></field>
-        <field name="acceptVisitId" type="id"><description>The session (Visit) the acceptance ran in: only it, or the account
-            signed in, sees the factor step and its key.</description></field>
+        <field name="acceptVisitId" type="id"><description>The session the acceptance ran in (its Visit, or its own key
+            where the server keeps no visits: ec.user.sessionKey): only it, or the account signed in, sees the factor step
+            and its key.</description></field>
         <field name="inviterUserId" type="id"/>
         <field name="revokedByUserId" type="id"/>
         <field name="acceptRouteName" type="text-short"><description>The token route of the app's own acceptance page
@@ -427,8 +440,9 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="userLifecycleOperationId" type="id" is-pk="true"/>
         <field name="userId" type="id"><description>The account the operation is about.</description></field>
         <field name="partyId" type="id"/>
-        <field name="kindEnumId" type="id"><description>UlkDisable, UlkOrgRemoval, UlkRestore, or UlkProvision (a People hire's
-            provisioning, request#Provisioning: userId empty until the person has an account).</description></field>
+        <field name="kindEnumId" type="id"><description>UlkDisable, UlkOrgRemoval, UlkRestore, UlkProvision (a People hire's
+            provisioning, request#Provisioning: userId empty until the person has an account), or UlkHandOver (one organization's
+            own things of a person, handed on with no change of the account, read#LeaverResources).</description></field>
         <field name="isGlobal" type="text-indicator"><description>Y for an account-wide operation (disable, restore), N for one
             organization's removal.</description></field>
         <field name="organizationPartyId" type="id"/>
@@ -445,6 +459,10 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="operationKey" type="text-medium"/>
         <field name="waitsForUserIds" type="text-long"><description>The users who were told that its steps wait for them (the
             IdentityOperatorRequest topic), separated by commas: the People record of a separation names them.</description></field>
+        <field name="resourcesReadDate" type="date-time"><description>When what the person owns was last looked up for the
+            operation of a separation, a fixed term's end or a disable (read#LeaverResources); before its date it is looked up again
+            on it. Empty for a disable not looked at since it was asked for, and
+            while another organization of the instance owns something of who left: it is looked up again each day.</description></field>
         <relationship type="one" related="moqui.security.UserAccount"/>
         <relationship type="one" related="mantle.party.Party" short-alias="organization">
             <key-map field-name="organizationPartyId" related="partyId"/></relationship>
@@ -470,7 +488,8 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="userLifecycleOperationId" type="id" is-pk="true"/>
         <field name="stepSeqId" type="id" is-pk="true"/>
         <field name="stepKind" type="text-short"><description>disableAccount, endDate, revokeAccess, endRelationships,
-            endMemberships, enableAccount, pause or transfer; a provisioning's membership, invite, grants and notify.</description></field>
+            endMemberships, enableAccount, pause, transfer or lookup (what a leaver owns that could not be looked up); a
+            provisioning's membership, invite, grants and notify.</description></field>
         <field name="providerKey" type="text-medium"><description>identity for the account's own steps, else the participant's
             key (the app's registration).</description></field>
         <field name="ownerApp" type="text-short"/>
@@ -484,6 +503,8 @@ along with this software (see the LICENSE.md file). If not, see
             transfer).</description></field>
         <field name="resourceParameter" type="text-short"><description>The owner's name for the resource's id among the
             transfer service's parameters.</description></field>
+        <field name="requiredPermission" type="id-long"><description>A participant step's permission to read and move the
+            owner's records: who lacks it reads the kind of the resource, not its name.</description></field>
         <field name="toUserId" type="id"><description>The new owner a transfer went to.</description></field>
         <field name="statusId" type="id" enable-audit-log="true"><description>UlstDone, UlstFailed, UlstWaiting (for a new
             owner, or an identity operator), UlstSkipped or UlstScheduled (run on the operation's date).</description></field>
@@ -575,11 +596,12 @@ along with this software (see the LICENSE.md file). If not, see
       deliveries of a record are a find, and a party merge or the import sees the id that is inside eventKey</description></field>
     <field name="recordId" type="id"><description>With recordEntityName, a record pair (M3): it names a record of any registered
       entity, so it has no relationship of its own</description></field>
-    <relationship type="one" title="Recipient" related="mantle.party.Party">
+    <relationship type="one" title="MessageDeliveryState" related="moqui.basic.StatusItem"/>
+    <!-- no foreign keys: the delivery commits in a transaction of its own, before a list or an address its caller is making, and
+      while its caller may hold the party (on MySQL a foreign key's check waits for that until the lock times out) -->
+    <relationship type="one-nofk" title="Recipient" related="mantle.party.Party">
       <key-map field-name="recipientPartyId" related="partyId"/>
     </relationship>
-    <relationship type="one" title="MessageDeliveryState" related="moqui.basic.StatusItem"/>
-    <!-- no foreign keys: the delivery commits in a transaction of its own, before a list or an address its caller is making -->
     <relationship type="one-nofk" title="Consent" related="mantle.marketing.contact.ContactList">
       <key-map field-name="consentContactListId" related="contactListId"/>
     </relationship>
@@ -615,6 +637,11 @@ along with this software (see the LICENSE.md file). If not, see
       <index-field name="statusId"/>
       <index-field name="nextAttemptDate"/>
     </index>
+    <!-- an organization's deliveries, the latest first: also what its filter rule asks -->
+    <index name="MESSAGE_DELIVERY_ORG">
+      <index-field name="organizationPartyId"/>
+      <index-field name="createdDate"/>
+    </index>
     <index name="MESSAGE_DELIVERY_PROFILE">
       <index-field name="messageSendingProfileId"/>
       <index-field name="sentDate"/>
@@ -645,6 +672,8 @@ along with this software (see the LICENSE.md file). If not, see
       <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="MdsFailed" toStatusId="MdsUncertain" transitionName="Question"/>
       <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="MdsQueued" toStatusId="MdsSending" transitionName="Send"/>
       <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="MdsQueued" toStatusId="MdsSuppressed" transitionName="Suppress"/>
+      <!-- a first attempt that hands nothing off: its sending profile is not ready -->
+      <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="MdsQueued" toStatusId="MdsRetry" transitionName="Retry"/>
       <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="MdsQueued" toStatusId="MdsFailed" transitionName="Fail"/>
       <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="MdsRetry" toStatusId="MdsSending" transitionName="Send"/>
       <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="MdsRetry" toStatusId="MdsSuppressed" transitionName="Suppress"/>
@@ -662,6 +691,8 @@ along with this software (see the LICENSE.md file). If not, see
       <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="MdsUncertain" toStatusId="MdsSuppressed" transitionName="Suppress"/>
       <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="MdsUncertain" toStatusId="MdsQueued" transitionName="Put Back"/>
       <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="MdsFailed" toStatusId="MdsQueued" transitionName="Queue Again"/>
+      <!-- a notice whose event holds again (MessageSms.js queueNotice) -->
+      <moqui.basic.StatusFlowTransition statusFlowId="Default" statusId="MdsSuppressed" toStatusId="MdsQueued" transitionName="Queue Again"/>
       <moqui.basic.EnumerationType description="Message delivery channel" enumTypeId="MessageDeliveryChannel"/>
       <moqui.basic.Enumeration enumId="MdcEmail" description="Email" sequenceNum="1" enumTypeId="MessageDeliveryChannel"/>
       <moqui.basic.EnumerationType description="Message delivery source" enumTypeId="MessageDeliverySource"/>
@@ -684,6 +715,8 @@ along with this software (see the LICENSE.md file). If not, see
     <field name="providerMessageId" type="text-medium"/>
     <field name="emailMessageId" type="id"/>
     <field name="error" type="text-medium"/>
+    <field name="secretDigests" type="text-long"><description>While the attempt is pending: digests of the codes its message holds,
+      by which they are struck out of the stored message when the worker stops before it does so itself</description></field>
     <relationship type="one" related="mantle.party.MessageDelivery" filter-through="all"/>
     <relationship type="one-nofk" related="moqui.basic.email.EmailMessage"/>
     <!-- the mail queue finds the attempt of a stored message by the key its header carries (find#MailOutcomeOwners) -->
@@ -1144,7 +1177,9 @@ along with this software (see the LICENSE.md file). If not, see
         <field name="personalTitle" type="text-medium"/>
         <field name="suffix" type="text-medium"/>
         <field name="nickname" type="text-medium"/>
+        <!-- hemp: mr-mantle:data-statement/ContactInformation#d3kpv -->
         <field name="gender" type="text-indicator"/>
+        <!-- hemp: mr-mantle:data-statement/ContactInformation#d3kpv -->
         <field name="birthDate" type="date"/>
         <field name="deceasedDate" type="date"/>
         <field name="height" type="number-float"/>
@@ -1581,6 +1616,9 @@ along with this software (see the LICENSE.md file). If not, see
             <moqui.basic.Enumeration description="Sales Affiliate" enumId="PrtSalesAffiliate" enumTypeId="PartyRelationshipType"/>
             <moqui.basic.Enumeration description="Spouse" enumId="PrtSpouse" enumTypeId="PartyRelationshipType"/>
             <moqui.basic.Enumeration description="Supplier" enumId="PrtSupplier" enumTypeId="PartyRelationshipType"/>
+            <!-- from the household that trusts to the one it trusts, OrgHousehold on both sides (HouseholdServices add#TrustedHousehold);
+                no find of a user has one (party/Households.js limitRelationship) -->
+            <moqui.basic.Enumeration description="Trusted household" enumId="PrtTrustedHousehold" enumTypeId="PartyRelationshipType"/>
 
             <moqui.basic.StatusType description="Party Relationship" statusTypeId="PartyRelationship"/>
         </seed-data>
@@ -1877,7 +1915,9 @@ along with this software (see the LICENSE.md file). If not, see
     <entity entity-name="PartySettingType" package="mantle.party" use="configuration" cache="true">
         <field name="partySettingTypeId" type="id" is-pk="true"/>
         <field name="description" type="text-medium"/>
-        <field name="validRegexp" type="text-medium"><description>For non-enum settings, regexp to validate</description></field>
+        <field name="validRegexp" type="text-medium"><description>For non-enum settings, the regular
+            expression the whole value must match, matched in linear time (StringUtilities.regexTest): at most 1,000 characters,
+            with no look-around and no back-references. A value of a type whose pattern cannot be used is refused.</description></field>
         <field name="enumTypeId" type="id"/>
         <field name="defaultValue" type="text-medium"/>
         <relationship type="one" related="moqui.basic.EnumerationType" short-alias="type"/>

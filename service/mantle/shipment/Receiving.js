@@ -27,8 +27,7 @@ const openReceiptStatuses = ["ShipInput", "ShipScheduled", "ShipShipped"]
 const receivingStatuses = ["ShipInput", "ShipScheduled", "ShipShipped"]
 const stockProductTypes = ["PtAsset", "PtPickAssembly"]
 const zero = () => toDecimal(0)
-const dec = value => toDecimal(value ?? 0)
-const {blank} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {blank, dec} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const text = value => (dec(value).compare(0) === 0 ? "0" : String(dec(value).toNumber()))
 
 // ===== the purchase part and its open receipt =====
@@ -167,8 +166,12 @@ function defaultUnit(sources, product) {
     return product.amountUomId || null
 }
 // The policy at posting: tracking and operation (receipt steps, locations, over-receipt) of the facility and product.
-function policyOf(facilityId, productId) {
-    const resolved = call("mantle.facility.WarehousePolicyServices.resolve#WarehousePolicy", {facilityId, productId})
+function policyOf(facilityId, productId, userScope = null) {
+    const resolved = userScope
+        ? ec.resource
+              .script("component://mr-mantle/service/mantle/facility/WarehousePolicy.js")
+              .resolveIn(userScope, {facilityId, productId})
+        : call("mantle.facility.WarehousePolicyServices.resolve#WarehousePolicy", {facilityId, productId})
     return {tracking: resolved.trackingPolicy || {}, operation: resolved.operationPolicy || {}}
 }
 // The serial numbers given: trimmed, one per unit, unique among themselves and among the product's stock.
@@ -225,7 +228,8 @@ function tracking(policy, product, accepted, p, facilityId) {
             )
     }
     const warnings = []
-    if (expirationDate && Number(new Date(expirationDate)) < Number(ec.user.nowTimestamp))
+    // good through its day, as get#AssetExpiry has it
+    if (expirationDate && lib.calendarDateText(expirationDate) < zones.dayIn(ec.user.nowTimestamp, zones.facilityZone(facilityId)))
         warnings.push({code: "EXPIRED", message: "The lot expired on " + lib.calendarDateText(expirationDate)})
     return {serials, serialized, expirationDate, warnings}
 }
@@ -614,7 +618,6 @@ function patternValues(parts, start, count) {
 // The sequence after the highest value already made from the pattern: of the product's serials, or of the lots (the
 // manufacturer's when given), so generating again goes on rather than starting at 1 (P7 review B3).
 function nextSequence(parts, kind, productId, mfgPartyId) {
-    const like = parts.prefix.replace(/[\\%_]/g, c => "\\" + c) + "%"
     const field = kind === "serial" ? "serialNumber" : "lotNumber"
     let query =
         kind === "serial"
@@ -623,7 +626,7 @@ function nextSequence(parts, kind, productId, mfgPartyId) {
               ? find("mantle.product.asset.Lot", {mfgPartyId})
               : find("mantle.product.asset.Lot")
     query = query
-        .condition(field, "like", parts.prefix ? like : "%")
+        .condition(field, "begins", parts.prefix)
         .selectField(field)
         .orderBy("-" + field)
         .limit(5000)

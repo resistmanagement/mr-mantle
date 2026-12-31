@@ -1,11 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- CC0 1.0 Universal plus Grant of Patent License. See LICENSE.md. -->
 <entity-facade-xml type="seed-initial">
-    <!-- Artifact group for all of the Mantle REST API via the mantle resource (the root resource) -->
-    <artifactGroups artifactGroupId="MANTLE_API" description="Mantle REST API (via root resource)">
-        <artifacts artifactTypeEnumId="AT_REST_PATH" artifactName="/mantle" inheritAuthz="Y"/>
-        <authz artifactAuthzId="MANTLE_API_ADMIN" userGroupId="ADMIN" authzTypeEnumId="AUTHZT_ALWAYS" authzActionEnumId="AUTHZA_ALL"/>
-    </artifactGroups>
     <!-- Not enabled by default, risky having read/write access to all mantle data, here as an example for testing:
     <moqui.security.ArtifactGroupMember artifactGroupId="MANTLE_API" artifactName="mantle\..*"
             nameIsPattern="Y" artifactTypeEnumId="AT_ENTITY" inheritAuthz="Y"/>
@@ -315,7 +310,7 @@
     <!-- Every-organization access follows the protected application root grant. -->
     <!-- offboarding: another user's People approval rules handed to a new approver (PeopleApprovalServices find#OwnedApprovals and
         transfer#ApprovalOwner, the owned-resource contract), as the other owners' *_OWNER_CHANGE -->
-    <userPermissions userPermissionId="PEOPLE_APPROVAL_OWNER_CHANGE" description="People Approval Owner Change (another user's approval rules)"/>
+    <userPermissions userPermissionId="PEOPLE_APPROVAL_OWNER_CHANGE" description="People Approval Owner Change (another user's approval rules and job openings, of the employers the holder works for)"/>
     <userGroupPermissions userGroupPermissionId="SEED_UGP_0136" userGroupId="ADMIN" userPermissionId="PEOPLE_APPROVAL_OWNER_CHANGE" fromDate="0"/>
     <userPermissions userPermissionId="PAYROLL_APPROVE" description="Payroll Approve (a payroll run another prepared)"/>
     <userGroupPermissions userGroupPermissionId="SEED_UGP_0130" userGroupId="ADMIN" userPermissionId="PAYROLL_APPROVE" fromDate="0"/>
@@ -353,6 +348,14 @@
     <userPermissions userPermissionId="CONTACT_ADMIN" description="Contact Admin (delete directory contacts)"/>
     <userGroupPermissions userGroupPermissionId="SEED_UGP_0049" userGroupId="ADMIN" userPermissionId="CONTACT_ADMIN" fromDate="0"/>
 
+    <!-- Work a person asked for, run in the background as them (record/BackgroundRuns.js): anyone may run what they asked for, and
+        what it does needs their own grant of its service (inheritAuthz N), as it does in a request -->
+    <artifactGroups artifactGroupId="MantleBackgroundRuns" description="Work a person asked for, run in the background">
+        <artifacts artifactName="mantle.record.BackgroundRunServices.run#Requested" artifactTypeEnumId="AT_SERVICE" nameIsPattern="N"
+                inheritAuthz="N"/>
+        <authz artifactAuthzId="MantleBackgroundRunsALL" userGroupId="ALL_USERS" authzTypeEnumId="AUTHZT_ALLOW" authzActionEnumId="AUTHZA_ALL"/>
+    </artifactGroups>
+
     <!-- The CalDAV and CardDAV adapters (MoquiConf.xml dav-server), called as a user who logged in with an app password;
         each checks the calendar's or the contact book's access itself, as the screens do. -->
     <moqui.security.ArtifactGroup artifactGroupId="MantleDavServices" description="CalDAV and CardDAV adapters"/>
@@ -365,11 +368,14 @@
     <!-- Mantle's map adapters (data/10-seed/MapPlaces.xml, service/mantle/other/MapPlaceServices.xml): the framework's local-map
         dialog's grants reach no service it calls (MAPS_DIALOG is not inherited), so the adapter services are granted to every
         user, ALWAYS as the dialog is, so an application that denies its groups Mantle's services does not take a record's map
-        from them. The four writers check access, version and the point before creating the new location
-        and linking it to the checked record. Only these writers need their grant for the nested writes. -->
+        from them. The five writers check access, version and the point before creating the new location
+        and linking it to the checked record. These writers need their grant for the nested writes, and an event's place for the
+        check of the event (EventServices.check#EventAccess), which answers for the signed-in user alone. -->
     <moqui.security.ArtifactGroup artifactGroupId="MantleMapPlaceServices" description="Mantle's map adapters"/>
     <moqui.security.ArtifactGroupMember artifactGroupId="MantleMapPlaceServices" artifactTypeEnumId="AT_SERVICE" inheritAuthz="N"
-            nameIsPattern="Y" artifactName="mantle\.other\.MapPlaceServices\.(get|find)#[A-Za-z]+"/>
+            nameIsPattern="Y" artifactName="mantle\.other\.MapPlaceServices\.(find#[A-Za-z]+|get#(PostalAddress|Party|Facility|Asset|TransactionAddress)Place)"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="MantleMapPlaceServices" artifactTypeEnumId="AT_SERVICE" inheritAuthz="N"
+            nameIsPattern="Y" artifactName="mantle\.media\.MediaMapServices\.(get#PhotoPlace|find#PhotoPlaces)"/>
     <moqui.security.ArtifactGroupMember artifactGroupId="MantleMapPlaceServices" artifactTypeEnumId="AT_SERVICE" inheritAuthz="Y"
             nameIsPattern="N" artifactName="mantle.other.MapPlaceServices.store#PostalAddressPlace"/>
     <moqui.security.ArtifactGroupMember artifactGroupId="MantleMapPlaceServices" artifactTypeEnumId="AT_SERVICE" inheritAuthz="Y"
@@ -378,6 +384,10 @@
             nameIsPattern="N" artifactName="mantle.other.MapPlaceServices.store#FacilityPlace"/>
     <moqui.security.ArtifactGroupMember artifactGroupId="MantleMapPlaceServices" artifactTypeEnumId="AT_SERVICE" inheritAuthz="Y"
             nameIsPattern="N" artifactName="mantle.other.MapPlaceServices.store#AssetPlace"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="MantleMapPlaceServices" artifactTypeEnumId="AT_SERVICE" inheritAuthz="Y"
+            nameIsPattern="N" artifactName="mantle.other.MapPlaceServices.store#EventPlace"/>
+    <moqui.security.ArtifactGroupMember artifactGroupId="MantleMapPlaceServices" artifactTypeEnumId="AT_SERVICE" inheritAuthz="Y"
+            nameIsPattern="N" artifactName="mantle.other.MapPlaceServices.get#EventPlace"/>
     <moqui.security.ArtifactAuthz artifactAuthzId="MantleMapPlaceServicesALL" userGroupId="ALL_USERS"
             artifactGroupId="MantleMapPlaceServices" authzTypeEnumId="AUTHZT_ALWAYS" authzActionEnumId="AUTHZA_ALL"/>
     <!-- choosing the map location of the business addresses and the own point of the parties of the user's organizations (an

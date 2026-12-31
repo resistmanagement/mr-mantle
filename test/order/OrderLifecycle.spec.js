@@ -155,8 +155,13 @@ feature("cancel an item and a part, reject an item, a part and an order", {
 
         const c = newOrder()
         const cItem = call("mantle.order.OrderServices.add#OrderProductQuantity", { orderId: c.orderId, orderPartSeqId: c.partSeqId, productId: "DEMO_1_1", quantity: 1, unitAmount: 10, requireInventory: false }).orderItemSeqId
+        const cOther = call("mantle.order.OrderServices.add#OrderProductQuantity", { orderId: c.orderId, orderPartSeqId: c.partSeqId, productId: "DEMO_1_1", quantity: 1, unitAmount: 10, updateExisting: false, requireInventory: false }).orderItemSeqId
         call("mantle.order.OrderServices.place#Order", { orderId: c.orderId, requireInventory: false })
-        call("mantle.order.OrderServices.reject#OrderItem", { orderId: c.orderId, orderItemSeqId: cItem, checkRejectedPart: false })
+        // the part ends with its last open line, and the order with its last part
+        const cStatuses = [cItem, cOther].map(orderItemSeqId => {
+            call("mantle.order.OrderServices.reject#OrderItem", { orderId: c.orderId, orderItemSeqId })
+            return [part(c.orderId, c.partSeqId), header(c.orderId)].map(row => row.statusId).join()
+        })
 
         const d = newOrder()
         call("mantle.order.OrderServices.add#OrderProductQuantity", { orderId: d.orderId, orderPartSeqId: d.partSeqId, productId: "DEMO_1_1", quantity: 1, unitAmount: 10, requireInventory: false })
@@ -167,13 +172,29 @@ feature("cancel an item and a part, reject an item, a part and an order", {
         call("mantle.order.OrderServices.add#OrderProductQuantity", { orderId: e.orderId, orderPartSeqId: e.partSeqId, productId: "DEMO_1_1", quantity: 1, unitAmount: 10, requireInventory: false })
         call("mantle.order.OrderServices.place#Order", { orderId: e.orderId, requireInventory: false })
         call("mantle.order.OrderServices.reject#Order", { orderId: e.orderId })
-        return { cancelItem, itemAfter, b: part(b.orderId, b.partSeqId), cRejected: n(items(c.orderId)[0].quantityCancelled), d: part(d.orderId, d.partSeqId), e: header(e.orderId) }
+
+        // a part cancelled before stays so when the rest of the order is cancelled or rejected
+        const rest = ["cancel#Order", "reject#Order"].map(name => {
+            const { orderId, partSeqId } = newOrder()
+            const { orderPartSeqId } = call("mantle.order.OrderServices.create#OrderPart", { orderId, vendorPartyId: part(orderId, partSeqId).vendorPartyId,
+                customerPartyId: part(orderId, partSeqId).customerPartyId })
+            for (const seqId of [partSeqId, orderPartSeqId])
+                call("mantle.order.OrderServices.add#OrderProductQuantity", { orderId, orderPartSeqId: seqId, productId: "DEMO_1_1", quantity: 1, unitAmount: 10, requireInventory: false })
+            call("mantle.order.OrderServices.cancel#OrderPart", { orderId, orderPartSeqId })
+            call("mantle.order.OrderServices.place#Order", { orderId, requireInventory: false })
+            call("mantle.order.OrderServices." + name, { orderId })
+            return [header(orderId), part(orderId, partSeqId), part(orderId, orderPartSeqId)].map(row => row.statusId).join()
+        })
+        return { rest, cStatuses, cancelItem, itemAfter, b: part(b.orderId, b.partSeqId), cRejected: n(items(c.orderId)[0].quantityCancelled), d: part(d.orderId, d.partSeqId), e: header(e.orderId) }
     },
-    then({ cancelItem, itemAfter, b, cRejected, d, e }) {
+    then({ rest, cStatuses, cancelItem, itemAfter, b, cRejected, d, e }) {
+        rest[0] == "OrderCancelled,OrderCancelled,OrderCancelled"
+        rest[1] == "OrderRejected,OrderRejected,OrderCancelled"
         n(cancelItem.quantityCancelled) == 2
         n(itemAfter.quantityCancelled) == 2
         b.statusId == "OrderCancelled"
         cRejected == 1
+        cStatuses == ["OrderPlaced,OrderPlaced", "OrderRejected,OrderRejected"]
         d.statusId == "OrderRejected"
         e.statusId == "OrderRejected"
     },
@@ -249,6 +270,8 @@ feature("a price of three decimals rounds each line to the cent; the totals, the
         dec(invoice.invoiceTotal).eq(dec(header.grandTotal))
         dec(print.noAdjustmentTotal).eq(dec("1.77"))
         dec(print.invoiceTotal).eq(dec("1.77"))
+        // the summary by item type too: two lines of 0.38, and 1.01
+        print.itemTypeSummaryMapList.map(row => row.itemTypeEnumId + " " + n(row.total)).sort() == ["ItemProduct 0.76", "ItemShipping 1.01"]
     },
 })
 
@@ -326,10 +349,15 @@ feature("invoices posted at two digits before lines rounded by currency keep the
             return { invoiceId, invoice: invoiceOf(invoiceId), trans, posted: rounding.postedTotal(invoiceId),
                     threeDigits: rounding.sumOf(Array.from(ec.entity.find("mantle.account.invoice.InvoiceItem").condition("invoiceId", invoiceId).list()), 3) }
         })
+        // an adjustment of such an invoice, 3 at 0.1255, is posted at its two digits too
+        call("mantle.account.InvoiceServices.adjust#Invoice", { invoiceId: made[0], description: "Charge", quantity: 3, amount: "0.1255" })
+        const charge = ec.entity.find("mantle.ledger.transaction.AcctgTrans").condition({ invoiceId: made[0], acctgTransTypeEnumId: "AttInvoiceAdjust" }).one()
+        const charged = { total: invoiceOf(made[0]).invoiceTotal, amounts: Array.from(ec.entity.find("mantle.ledger.transaction.AcctgTransEntry")
+                .condition("acctgTransId", charge.acctgTransId).list()).map(entry => entry.originalCurrencyAmount ?? entry.amount) }
         const review = call("mantle.ledger.CurrencyServices.find#PrecisionReviewRecords", { organizationPartyId: vendorPartyId })
-        return { converted: out[0], discounted: out[1], review }
+        return { converted: out[0], discounted: out[1], charged, review }
     },
-    then({ converted, discounted, review }) {
+    then({ converted, discounted, charged, review }) {
         converted.trans.amountUomId == "USD"
         converted.trans.originalCurrencyUomId == "KWD"
         dec(converted.threeDigits).eq(dec("1.612"))
@@ -338,8 +366,29 @@ feature("invoices posted at two digits before lines rounded by currency keep the
         dec(discounted.threeDigits).eq(dec("0.735"))
         dec(discounted.posted).eq(dec("0.73"))
         dec(discounted.invoice.invoiceTotal).eq(dec("0.73"))
+        dec(charged.total).eq(dec("1.99"))
+        charged.amounts.length == 2 && charged.amounts.every(amount => dec(amount).eq(dec("0.38")))
         review.currencyUomIds.includes("KWD") && !review.currencyUomIds.includes("USD")
         review.invoiceRows.some(row => row.invoiceId == converted.invoiceId && row.lineDigits == 2 && row.differs == false)
         review.invoiceRows.some(row => row.invoiceId == discounted.invoiceId && row.lineDigits == 2 && row.differs == false)
+    },
+})
+
+feature("the 50/50 split of an order's payment is halves in the order's currency, whatever decimals the amount is written with", {
+    when() {
+        const split = (currencyUomId, amount) => {
+            const { orderId, orderPartSeqId } = call("mantle.order.OrderServices.create#Order", { vendorPartyId, customerPartyId, facilityId, currencyUomId })
+            call("mantle.order.OrderServices.create#OrderPayments50Split", { orderId, orderPartSeqId, amount, fromPartyId: customerPartyId, toPartyId: vendorPartyId,
+                    paymentInstrumentEnumId: "PiCompanyCheck" })
+            return Array.from(ec.entity.find("mantle.account.payment.Payment").condition("orderId", orderId).orderBy("paymentId").list())
+                .map(payment => payment.amountUomId + " " + Number(String(payment.amount)))
+        }
+        return { usd: split("USD", 101), cent: split("USD", "0.05"), jpy: split("JPY", "101.00"), kwd: split("KWD", "1.01") }
+    },
+    then({ usd, cent, jpy, kwd }) {
+        usd == ["USD 50.5", "USD 50.5"]
+        cent == ["USD 0.03", "USD 0.02"]
+        jpy == ["JPY 51", "JPY 50"]
+        kwd == ["KWD 0.505", "KWD 0.505"]
     },
 })

@@ -82,9 +82,28 @@ function openPublication(p) {
 const invitationOf = formResponseId => (formResponseId ? find(INVITATION, {formResponseId}).one() : null)
 // The public submission a response came from, or null (impl-marketing P12).
 const submissionOf = formResponseId => (formResponseId ? find(SUBMISSION, {formResponseId}).one() : null)
+// What removeAnswered names in the shared context while it deletes: the guards below let a whole form go, never a change of one.
+const REMOVING = "mantle.party.FormPublication.removeAnswered"
+const removing = () => ec.context.sharedMap[REMOVING] === true
+// The invitations with their answers, and other responses, deleted with the record they are of when its period is over
+// (humanres/RecordRetention.js, which has decided that): the one way an answered form goes.
+function removeAnswered(formInvitationIds, formResponseIds) {
+    const shared = ec.context.sharedMap
+    shared[REMOVING] = true
+    try {
+        for (const formInvitationId of formInvitationIds)
+            for (const entityName of [SUBMISSION, INVITATION]) find(entityName, {formInvitationId}).deleteAll()
+        for (const formResponseId of formResponseIds)
+            for (const entityName of ["moqui.screen.form.FormResponseAnswer", "moqui.screen.form.FormResponse"])
+                find(entityName, {formResponseId}).deleteAll()
+    } finally {
+        shared[REMOVING] = null
+    }
+}
 // The guard (FormPublication.eecas.xml): a write of a response, or of its answers, that answers an invitation is refused;
 // impl-marketing P12: a published anonymous response (a FormSubmission's) is kept as submitted the same way.
 function guardResponse(formResponseId) {
+    if (removing()) return
     if (invitationOf(formResponseId))
         denied("RESPONSE_LOCKED", "Response " + formResponseId + " answers an invitation and is kept as it was submitted")
     if (submissionOf(formResponseId))
@@ -103,8 +122,7 @@ function guardResponse(formResponseId) {
 // its rules hide are refused, never trusted; each value of its type. A page's request key makes one submission: the same key with
 // the same answers answers the first, with other answers it is refused. An invited publication answers once per invitation; an
 // account's once per party when its repeat policy is once; an anonymous one cannot tell people apart and takes each new key.
-const {blank, textOrNull: text} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
-const nowMs = () => Number(lib.ms(ec.user.nowTimestamp))
+const {blank, textOrNull: text, nowMillis: nowMs} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const L = words => ec.l10n.localize(words)
 const ACCESS = ["FpaInvited", "FpaAnonymous", "FpaAccount"]
 const REPEAT = ["FprOnce", "FprMany"]
@@ -509,6 +527,7 @@ function recordEffects(formSubmissionId, failed, effectsText) {
 // The invitation's guard (FormPublication.eecas.xml): once an invitation has its response, the link is kept, so unlinking it
 // (a change of formResponseId) or deleting the invitation cannot take its response past guardResponse.
 function guardInvitation(invitationId, formResponseId, originalFormResponseId, deleting = false) {
+    if (deleting && removing()) return
     if (originalFormResponseId && (deleting || formResponseId !== originalFormResponseId))
         denied(
             "RESPONSE_LOCKED",
@@ -522,6 +541,7 @@ const operations = {openPublication, storePublication, previewPublication, close
     submissionOf,
     guardResponse,
     guardInvitation,
+    removeAnswered,
     requireAccess,
     linkAllowed,
     // impl-marketing P12: for the apps' own modules (Marketing's MarketingForms.js and MarketingPortal.js)

@@ -34,6 +34,7 @@
 const lib = ec.resource.script("component://mr-mantle/service/mantle/ledger/EntityLib.js")
 const stores = ec.resource.script("component://mr-mantle/service/mantle/product/StoreAdmin.js")
 const publicApps = ec.resource.script("component://mr-mantle/service/mantle/public/PublicApps.js")
+const {addressOf} = ec.resource.script("component://mr-mantle/service/mantle/other/WebAddress.js")
 // a page's role is stored as its PublicSitePageRole id; the operations take and answer its word (PublicWords.js)
 const words = ec.resource.script("component://mr-mantle/service/mantle/public/PublicWords.js")
 const roleWord = page => words.wordOf("pageRole", page?.pageRoleEnumId)
@@ -85,9 +86,8 @@ const sitePathPattern = /^\/(?:[A-Za-z0-9._~-]+(?:\/[A-Za-z0-9._~-]+)*)?\/?$/
 const pastSlackMs = 60 * 1000
 
 // ===== values =====
-const {text} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {text, nowMillis: nowMs} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const ms = lib.ms
-const nowMs = () => ms(ec.user.nowTimestamp)
 const given = (p, name) => p[name] !== undefined && p[name] !== null
 function refuse(code, message, kind) {
     const error = new Error(code + ": " + message)
@@ -186,7 +186,7 @@ function imageUrlOf(value) {
     if (!url) return null
     if (url.length > 255 || /[\s"'<>\\]/.test(url)) refuse("VALUE_INVALID", "Choose an https address or a path of the site")
     if (url.startsWith("/") && !url.startsWith("//")) return url
-    if (/^https:\/\/[A-Za-z0-9.-]+(?::\d+)?(?:\/|$)/.test(url)) return url
+    if (addressOf(url)) return url
     refuse("SCHEME_REFUSED", "A social image is an https address or a path of the site")
 }
 
@@ -521,12 +521,11 @@ function findSitePages(p) {
         let query = find(PAGE).condition(ofMounts)
         const term = text(p.term)
         if (term) {
-            const like = "%" + term.replace(/[\\%_]/g, c => "\\" + c) + "%"
             query = query.condition(
                 factory.makeCondition(
                     [
-                        factory.makeCondition("title", "like", like).ignoreCase(),
-                        factory.makeCondition("routePath", "like", like).ignoreCase()
+                        factory.makeCondition("title", "contains", term).ignoreCase(),
+                        factory.makeCondition("routePath", "contains", term).ignoreCase()
                     ],
                     "or"
                 )
@@ -621,7 +620,8 @@ function getSitePageHistory(p) {
 // page space), a page's binding fields (on a published or scheduled page a publication: COMMERCE_PUBLISH and
 // expectedRevision, the publicationRevision advanced, and on a published one the site's generation), or a
 // new version of its text (pageText, versionNote; with baseVersionName a page saved since by someone else is answered
-// conflict, not overwritten). Saving text never changes the live page: publish#SitePage does. COMMERCE_THEME_EDIT; a landing page
+// conflict, not overwritten). Saving text never changes the live page: publish#SitePage does. A landing page's review that waits on
+// an earlier version ends (MarketingApprovals.js textSaved). COMMERCE_THEME_EDIT; a landing page
 // of a Marketing mount (P14: a new one with app marketing) MARKETING_CONTENT_EDIT and the mount's organization.
 function storeSitePage(p) {
     if (!p.sitePageId) return createSitePage(appScope(text(p.app) || "shop", "edit"), p)
@@ -789,6 +789,12 @@ function savePageText(page, found, p) {
             historyUserId: userId
         })
     )
+    if (found.mount.appCode === "marketing")
+        asSystem(() =>
+            ec.resource
+                .script("component://mr-mantle/service/mantle/marketing/MarketingApprovals.js")
+                .textSaved(page.publicSitePageId)
+        )
     return {conflict: false, versionName: written.versionName || null, currentVersionName: written.versionName || current}
 }
 
@@ -1064,11 +1070,13 @@ function checkDestination(ctx, typeEnumId, rawValue, forRedirect = false) {
     // SdtExternal: an https address of another website
     if (forRedirect) refuse("REDIRECT_OFF_SITE", "A redirect stays on the site; link other websites from a menu")
     if (!/^https:\/\//i.test(value)) refuse("SCHEME_REFUSED", "Only https addresses are linked")
-    const match = /^https:\/\/([A-Za-z0-9.-]+)(?::(\d+))?(\/[^\s"'<>\\]*)?$/i.exec(value)
-    if (!match || value.length > 500) refuse("DESTINATION_INVALID", "The address " + value + " is not a plain https address")
-    const path = match[3] || "/"
-    if (privatePath.test(path)) refuse("PRIVATE_LINK", "The address " + value + " is a private BOSS address")
-    return {url: value, label: match[1]}
+    const address = value.includes("'") ? null : addressOf(value)
+    if (!address || !/^(\/|$)/.test(address.tail) || value.length > 500)
+        refuse("DESTINATION_INVALID", "The address " + value + " is not a plain https address")
+    // as it is written, and as a browser asks for it (/a/../qapps)
+    if (privatePath.test(address.tail) || privatePath.test(address.path))
+        refuse("PRIVATE_LINK", "The address " + value + " is a private BOSS address")
+    return {url: value, label: address.host}
 }
 // The live url of a destination, or null when it is no longer public (live reads intersect current publication). A
 // refusal's error messages stay in their own frame, so one item that is not public never fails the visitor's read.

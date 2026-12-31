@@ -34,7 +34,7 @@ function payableQuery(p) {
         conditions.push(
             any(
                 ["invoiceId", "description", "referenceNumber"].map(field =>
-                    cf.makeCondition(field, "like", "%" + p.text + "%").ignoreCase()
+                    cf.makeCondition(field, "contains", p.text).ignoreCase()
                 )
             )
         )
@@ -342,16 +342,12 @@ const billFields = {
     currencyUomId: "The ISO 4217 code of the bill's currency"
 }
 const BILL_TEXT_MAX = 60000
-// Whether a model is set up to read documents: model calls on, and the extract feature bound to a model (in the conf or
-// by a binding row), so a bill goes only to the model an administrator chose for documents, never to the assistant's
-// model in its place; with Local Only on that binding it goes to no endpoint off the site.
+// Whether a model is set up to read documents (DocumentModel.js: only the one bound to them).
 function billReader() {
-    if (!ec.llm || !ec.llm.isEnabled())
+    const missing = ec.resource.script("component://mr-mantle/service/mantle/record/DocumentModel.js").missing()
+    if (missing === "off")
         return {available: false, message: "Reading bills needs this server's model calls, which are off"}
-    const bound =
-        !!ec.factory.getConfValue("llm-facade/bind[extract]@feature") ||
-        !!one("moqui.llm.LlmFeatureBinding", {featureId: "extract"})?.modelId
-    if (!bound)
+    if (missing)
         return {
             available: false,
             message: "No model is set up to read documents: an administrator binds the extract feature in System › LLM › Models"
@@ -400,8 +396,8 @@ function readBill(p) {
 // create#InvoiceFromSource: the bill of a purchase order part (or the invoice of a sales order part) on the ordered basis
 // (create#EntireOrderPartInvoice) or, for a purchase, the received basis (create#PurchaseShipmentInvoices with
 // acceptedOnly), each delivered receipt once. The order's payments are marked for the invoice, so they apply when it is
-// approved. A second invoice of the same source is refused and the first named; a retry with the same operationKey
-// answers the first result.
+// approved. What was added to the order since an invoice is billed by another; with nothing left it is refused and the last one
+// named. A retry with the same operationKey answers the first result.
 function sourceOf(p) {
     const part = one("mantle.order.OrderPart", {orderId: p.orderId, orderPartSeqId: p.orderPartSeqId || "01"})
     const header = part && one("mantle.order.OrderHeader", {orderId: p.orderId})
@@ -413,8 +409,9 @@ function sourceOf(p) {
         denied("ORGANIZATION_DENIED", "The order belongs to another organization")
     return {part, header, payable, organizationPartyId}
 }
+// Its organization is locked once the invoice is made, after the order (OrderLocks.js).
 const requireSource = source =>
-    lib.organization(source.organizationPartyId, source.payable ? "PAYABLE_EDIT" : "RECEIVABLE_EDIT", true)
+    lib.organization(source.organizationPartyId, source.payable ? "PAYABLE_EDIT" : "RECEIVABLE_EDIT")
 const approvedSaleStatuses = ["OrderApproved", "OrderSent", "OrderCompleted"]
 // A sale is invoiced by its part, as the order page offers it (OrderRecords.js) and Warehouse ships it: a part approved before the
 // others is, an order in processing nobody has approved is not. A purchase is billed by its order.
@@ -430,10 +427,8 @@ function invoiceFromSource(p) {
     supplier(source.payable ? source.part.vendorPartyId : source.part.customerPartyId)
     return invoiceSource(p, source)
 }
-// An order's shipments and parts, locked before its header and lines (LineUnits.js) as Warehouse takes them: an invoice and a pack of
-// the order at the same moment wait for each other.
-const lockShipmentsOf = orderId =>
-    ec.resource.script("component://mr-mantle/service/mantle/order/OrderChanges.js").lockShipmentsOf(orderId)
+// The order, locked: an invoice and a pack of it at the same moment wait for each other.
+const lockOrder = orderId => ec.resource.script("component://mr-mantle/service/mantle/order/OrderLocks.js").order(orderId)
 // Why a person does not invoice this sales part directly, or null: one cancelled or rejected never, and where its seller's approval
 // setting is on one not approved. With the setting off a part may be invoiced before it is approved. Order Detail asks it too.
 function saleInvoiceRefusal(part) {
@@ -450,7 +445,7 @@ function orderPartRequest(p) {
     if (!lib.entityLib.personCall()) return {}
     requireSource(sourceOf(p))
     if (p.partialOrderItemList?.length) denied("SOURCE_LINES_INVALID", "An order is invoiced on its own lines")
-    lockShipmentsOf(p.orderId)
+    lockOrder(p.orderId)
     // read under the lock: a cancel at the same moment is seen
     const source = sourceOf(p)
     const refused = source.payable ? requireApprovedOrder(source) : saleInvoiceRefusal(source.part)
@@ -468,8 +463,7 @@ function fulfillmentInvoice(p) {
 }
 function invoiceSource(p, {part, payable, organizationPartyId}) {
     // of two people who invoice the part at the same moment the second waits here, and is told the first one's invoice
-    lockShipmentsOf(p.orderId)
-    const header = find("mantle.order.OrderHeader", {orderId: p.orderId}).forUpdate(true).one()
+    const header = lockOrder(p.orderId)
     requireApprovedOrder({
         part: one("mantle.order.OrderPart", {orderId: p.orderId, orderPartSeqId: part.orderPartSeqId}),
         header,
@@ -514,14 +508,17 @@ function invoiceSource(p, {part, payable, organizationPartyId}) {
         (partial ? ":" + itemSeqIds.join(",") : "")
     let invoiceIdList = []
     if (basis === "ordered") {
-        const earlier = Array.from(
-            find(I, {workflowSourceKey: sourceKey(null)})
-                .condition("statusId", "not-equals", "InvoiceCancelled")
-                .list()
-        )[0]
-        if (earlier) denied("SOURCE_ALREADY_INVOICED", "This source is already invoiced as " + earlier.invoiceId)
-        if (!unbilledItems(header, part.orderPartSeqId, partial))
+        // what was added to the order after an invoice of it is billed by another one
+        if (!unbilledItems(header, part.orderPartSeqId, partial)) {
+            const [earlier] = Array.from(
+                find(I, {workflowSourceKey: sourceKey(null)})
+                    .condition("statusId", "not-equals", "InvoiceCancelled")
+                    .orderBy("-invoiceId")
+                    .list()
+            )
+            if (earlier) denied("SOURCE_ALREADY_INVOICED", "This source is already invoiced as " + earlier.invoiceId)
             denied("NOTHING_TO_BILL", "Every line of this order is already invoiced")
+        }
         const invoiceId = call(
             "mantle.account.InvoiceServices.create#EntireOrderPartInvoice",
             Object.assign(
@@ -724,19 +721,28 @@ function organizationUsers(permission, organizationPartyId) {
     return accounts.filter(row => members.has(row.partyId)).map(row => row.userId)
 }
 // Send an approval notification about a bill (or another record: recordEntityName, recordId) to the organization's users
-// who may decide it.
+// who may decide it. notifiedCount: how many they are.
 function notify(p) {
-    // a list of permissions: those who have each of them
-    const users = [p.permission].flat().map(permission => organizationUsers(permission, p.organizationPartyId))
+    // a list of permissions: those whose groups are granted the first, and of them who holds each other one, and of an entry
+    // that is a list itself any one, as the access rules answer it (Access.js heldBy: an administrator holds every one)
+    // among: those of them the record is for, as the staff of its store
+    const [first, ...others] = [p.permission].flat()
+    const userIds = others.reduce(
+        (held, entry) => lib.access.heldBy(held, [entry].flat()),
+        organizationUsers(first, p.organizationPartyId)
+    )
+    const toldIds = p.among ? p.among(userIds) : userIds
     const notification = ec
         .makeNotificationMessage()
         .topic(p.topic)
         .message(p.message)
         .record(p.recordEntityName || I, p.recordId || p.invoiceId)
         .actorUserId(ec.user.userId)
-        .userIds(users[0].filter(userId => users.every(list => list.includes(userId))))
+        .userIds(toldIds)
+    // approval for a request to decide something, which the lists of notifications find by
+    if (p.reason) notification.reason(p.reason)
     notification.send()
-    return {notificationMessageId: notification.getNotificationMessageId()}
+    return {notificationMessageId: notification.getNotificationMessageId(), notifiedCount: toldIds.length}
 }
 // A decision clears its notifications: each recipient's copy of the topic's messages about the bill (about the hold, when
 // one is named; or about another record: recordEntityName, recordId) is marked read, so the Approvals lists empty.

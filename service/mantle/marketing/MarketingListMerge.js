@@ -4,7 +4,8 @@
 // are Customer360's, P19).
 //
 // - Who: MARKETING_AUDIENCE_EDIT and the lists' organization; carrying an acceptance needs MARKETING_CONSENT_EDIT too, as
-//   request#Subscriptions: without it every carried member waits for confirmation on the target.
+//   request#Subscriptions: without it every carried member waits for confirmation on the target. So does each on a target whose policy has
+//   its people confirm: the target's confirmation message asks them, through the ledger's job (SubscriptionMessages.js).
 // - What is carried, each through request#Subscriptions' own filing (a SubscriptionRequest of kind List merge whose source record is
 //   the source list, decided when applied): a member accepted on a source list of the target's purpose, with a grant of that list
 //   as its evidence, is accepted on the target with that grant's evidence and date; a source of another purpose, a legacy member
@@ -17,6 +18,7 @@
 const lib = ec.resource.script("component://mr-mantle/service/mantle/ledger/EntityLib.js")
 const suppressions = ec.resource.script("component://mr-mantle/service/mantle/party/MessageSuppressions.js")
 const audiences = ec.resource.script("component://mr-mantle/service/mantle/marketing/MarketingAudiences.js")
+const messages = () => ec.resource.script("component://mr-mantle/service/mantle/marketing/SubscriptionMessages.js")
 const {find, one, denied} = lib
 const audience = audiences.audience
 
@@ -81,6 +83,9 @@ function sourceGrant(consents, contactListId) {
         .sort((a, b) => (lib.ms(b.consentDate) ?? 0) - (lib.ms(a.consentDate) ?? 0))
     return ofList[0]?.statusId === "PconGranted" ? ofList[0] : null
 }
+// Whether the caller may carry an acceptance: a consent editor, on a target that does not have each person confirm.
+const mayAccept = (userScope, targetPolicy) =>
+    !!userScope.capabilities.consentEdit && !messages().confirmationRequired(targetPolicy)
 // Every member's decision, deterministic by party.
 function decide(userScope, target, sources) {
     const targetPolicy = audience.currentPolicy(target.contactListId)
@@ -98,7 +103,7 @@ function decide(userScope, target, sources) {
         }
     }
     if (byParty.size > maxMembers) denied("MERGE_TOO_LARGE", "Merge lists of at most " + maxMembers + " members at a time")
-    const canAccept = !!userScope.capabilities.consentEdit
+    const canAccept = mayAccept(userScope, targetPolicy)
     const decisions = []
     for (const partyId of [...byParty.keys()].sort()) {
         const states = byParty.get(partyId)
@@ -190,12 +195,14 @@ function previewListMerge(p) {
         totals,
         carriedCount: totals.accepted + totals.pending,
         conflictCount: totals.kept + totals.conflict,
-        canAccept: !!preview.userScope.capabilities.consentEdit
+        canAccept: mayAccept(preview.userScope, audience.currentPolicy(preview.target.contactListId)),
+        asking: messages().askState(preview.target, audience.currentPolicy(preview.target.contactListId))
     })
 }
 
 // ===== merge#Lists =====
-function mergeLists(p) {
+// What refuses a merge at once, with the preview it goes by; previous: the answer of a merge done with the operation key
+function checkListMerge(p, reserve = false) {
     const reasonText = text(p.reasonText)
     if (!reasonText) denied("REASON_REQUIRED", "Give the reason for the merge")
     const userScope = audience.audienceScope("audienceEdit")
@@ -206,9 +213,9 @@ function mergeLists(p) {
         previewKey: text(p.previewKey),
         archive: yes(p.archiveSources)
     }
-    const op = lib.operation(p, "MarketingListMerge", target.ownerPartyId, request)
+    const op = lib.operation(p, "MarketingListMerge", target.ownerPartyId, request, reserve)
     const previous = lib.previous(op)
-    if (previous) return previous
+    if (previous) return {previous}
     const preview = previewOf(p)
     if (!text(p.previewKey)) denied("PREVIEW_REQUIRED", "Preview the merge first")
     if (preview.previewKey !== text(p.previewKey))
@@ -216,6 +223,11 @@ function mergeLists(p) {
             "STALE_PREVIEW",
             "The lists changed since the preview; preview the merge again (its key is now " + preview.previewKey + ")"
         )
+    return {op, target, sources, preview, reasonText}
+}
+function mergeLists(p) {
+    const {previous, op, target, sources, preview, reasonText} = checkListMerge(p, true)
+    if (previous) return previous
     const policy = audience.currentPolicy(target.contactListId)
     const results = []
     for (const found of preview.decisions) {
@@ -281,6 +293,7 @@ function mergeLists(p) {
         skippedCount: count("skipped"),
         archivedCount,
         archiveRefusals,
+        ...audience.askSummary(results),
         refusals: results
             .filter(result => result.outcome === "refused")
             .map(result => ({partyId: result.partyId, reasonCode: result.reasonCode}))
@@ -289,7 +302,7 @@ function mergeLists(p) {
     return out
 }
 
-const operations = {previewListMerge, mergeLists}
+const operations = {previewListMerge, mergeLists, checkListMerge}
 ;({
     execute: (op, parameters) => {
         if (!Object.hasOwn(operations, op)) throw new Error("Unknown list merge operation " + op)

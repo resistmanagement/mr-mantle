@@ -147,12 +147,11 @@ function list(p) {
     // Manufacturing's BillsOfMaterials list (P2): its text search, by product, name and method code ignoring case
     const text = String(p.text || "").trim()
     if (text) {
-        const factory = ec.entity.conditionFactory,
-            pattern = "%" + text.replace(/[\\%_]/g, character => "\\" + character) + "%"
+        const factory = ec.entity.conditionFactory
         query = query.condition(
             factory.makeCondition(
                 ["productBomId", "productId", "bomName", "methodCode"].map(field =>
-                    factory.makeCondition(field, "like", pattern).ignoreCase()
+                    factory.makeCondition(field, "contains", text).ignoreCase()
                 ),
                 "or"
             )
@@ -399,7 +398,8 @@ function validate(p) {
                 throw new Error("Consuming operation is not released in the selected routing at this date")
             if (row.allocationShare != null) allocated = allocated.add(row.allocationShare)
         } catch (e) {
-            add(row.productBomItemId, e)
+            const recordName = one("mantle.product.Product", {productId: row.productId})?.productName || row.productId
+            findings.push({recordId: row.productBomItemId, recordName, message: String(e.message || e)})
         }
     if (allocated.compare(1) > 0) add(g.bom.productBomId, "By-product allocation shares exceed one")
     // Test every known future boundary too: a scheduled component change must not introduce a cycle later.

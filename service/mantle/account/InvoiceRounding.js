@@ -1,7 +1,7 @@
-// How an invoice's lines round (mr-moqui plans/Big-Reviews1.md 3.6): each line, quantity × amount, half up to the digits
+// How an invoice's lines round (mr-moqui plans/archive/Big-Reviews1.md 3.6): each line, quantity × amount, half up to the digits
 // of the invoice's currency (two for USD and EUR, three for KWD, none for JPY), as its order's lines (get#OrderItemTotal)
 // and its GL item entries are, and the total is the sum of the rounded lines. get#InvoiceTotal, the print's totals
-// (get#InvoicePrintInfo) and Marble's line totals read it.
+// (get#InvoicePrintInfo), an adjustment's posting (InvoicePosting.js), the time detail and Marble's line totals read it.
 //
 // An invoice posted at two digits before lines rounded by the currency (the lines were rounded to two in every currency,
 // and an invoice imported from Moqui Java was too) keeps those two digits: its posted receivable or payable is the
@@ -48,7 +48,10 @@ function postedTotal(invoiceId) {
             .limit(1)
             .list()
     )[0]
-    if (!trans) return null
+    return trans ? postingTotal(trans) : null
+}
+// The same of one posting (an AcctgTrans)
+function postingTotal(trans) {
     const converted = !!trans.originalCurrencyUomId
     return Array.from(find("mantle.ledger.transaction.AcctgTransEntry", {acctgTransId: trans.acctgTransId}).list())
         .filter(entry => !entry.invoiceItemSeqId)
@@ -140,4 +143,4 @@ function review() {
     if (orders.length >= reviewLimit * 5) truncated = true
     return {currencyUomIds, invoiceRows, orderRows, truncated}
 }
-;({digitsOf, lineTotal, sumOf, lineDigits, postedTotal, invoiceTransTypes, review})
+;({digitsOf, lineTotal, sumOf, lineDigits, postedTotal, postingTotal, invoiceTransTypes, review})

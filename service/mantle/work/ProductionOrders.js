@@ -39,7 +39,6 @@ const WORK = "mantle.work.effort.WorkEffort",
     ASSET = "mantle.product.asset.Asset",
     PRODUCT = "mantle.product.Product",
     FACILITY = "mantle.facility.Facility",
-    STATUS = "moqui.basic.StatusItem",
     AUDIT = "moqui.entity.EntityAuditLog"
 const openStatuses = ["WeInPlanning", "WeApproved", "WeInProgress", "WeOnHold"]
 const stockTypes = ["AstTpInventory", "AstTpSupplies"]
@@ -66,18 +65,17 @@ const blockedReasons = [
     "OPERATION_UNREPORTED"
 ]
 const zero = () => toDecimal(0)
-const dec = value => toDecimal(value ?? 0)
-const {blank, yes, likeText} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {blank, yes, dec, statusText} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const str = value => (blank(value) ? null : String(value))
 const text = value => (value == null ? null : dec(value).compare(0) === 0 ? "0" : String(dec(value).toNumber()))
 const when = value => lib.dateText(value)
 const production = () => ec.resource.script("component://mr-mantle/service/mantle/work/Production.js")
 const productionPolicy = () => ec.resource.script("component://mr-mantle/service/mantle/work/ProductionPolicy.js")
 const payables = () => ec.resource.script("component://mr-mantle/service/mantle/account/Payables.js")
+const productionMaterials = () => ec.resource.script("component://mr-mantle/service/mantle/work/ProductionMaterials.js")
 const quantities = () => ec.resource.script("component://mr-mantle/service/mantle/work/ProductionQuantities.js")
 // impl-manufacturing P8: the run's quality gates
 const productionQuality = () => ec.resource.script("component://mr-mantle/service/mantle/work/ProductionQuality.js")
-const statusText = statusId => (statusId ? one(STATUS, {statusId})?.description || statusId : "")
 // a work order's and an operation's status in Manufacturing's words (StatusLabels.js: Draft, Released, Running; Ready, Paused, Done)
 const statusLabels = () => ec.resource.script("component://mr-mantle/service/mantle/other/StatusLabels.js")
 const runText = statusId => statusLabels().statusLabel(statusId, "productionRun")
@@ -529,7 +527,7 @@ function apply(run, action, p, key, gate) {
         for (const short of gate.shortages || [])
             call("update#" + LINE, {productionRunLineId: short.productionRunLineId, stagedShortQuantity: short.short})
         // the shortage notice to the planners (impl-manufacturing P5b)
-        ec.resource.script("component://mr-mantle/service/mantle/work/ProductionMaterials.js").notifyShortage(run, gate.shortages)
+        productionMaterials().notifyShortage(run, gate.shortages)
         clearStagedRequests(run)
         notifySupervisors("ProductionRelease", run, {
             organizationPartyId: run.organizationPartyId,
@@ -641,7 +639,7 @@ function isLegacyRun(run) {
 // PRODUCTION_PLAN or PRODUCTION_SUPERVISE.
 function updateLegacy(p) {
     requireAny(["PRODUCTION_PLAN", "PRODUCTION_SUPERVISE"])
-    const {run} = resourceRunOf(posting.scope(), p.workEffortId, true)
+    const {run} = resourceRunOf(posting.scope("MANUFACTURING"), p.workEffortId, true)
     if (!isLegacyRun(run))
         denied("PRODUCTION_ORDER", "Run " + run.workEffortId + " is a work order; it changes through the work order lifecycle")
     for (const field of ["facilityId", "ownerPartyId", "productBomId"])
@@ -704,7 +702,7 @@ function transition(p) {
         ]
     )
     if (begun.previous) return begun.previous
-    const userScope = posting.scope()
+    const userScope = posting.scope("MANUFACTURING")
     // a legacy run is found in its organization (resourceRunOf) and refused by name
     const {run} = resourceRunOf(userScope, p.workEffortId, true)
     const settled = posting.settled(begun.op)
@@ -798,7 +796,7 @@ function historyOf(run) {
 }
 function lifecycle(p) {
     requireAny(["PRODUCTION_VIEW"])
-    const userScope = posting.scope()
+    const userScope = posting.scope("MANUFACTURING")
     const run = production().runOf(userScope, p.workEffortId)
     const lines = production().linesOf(run.workEffortId)
     const output = outputOf(lines)
@@ -935,7 +933,7 @@ const statusColors = {
 }
 function findOrders(p) {
     requireAny(["PRODUCTION_VIEW"])
-    const userScope = posting.scope()
+    const userScope = posting.scope("MANUFACTURING")
     const factory = ec.entity.conditionFactory
     const now = ec.user.nowTimestamp
     // the conditions, kept to make the count's find and the page's (a find is used once)
@@ -957,12 +955,12 @@ function findOrders(p) {
         p.statusId === "all" ? null : !blank(p.statusId) ? String(p.statusId).split(",").filter(Boolean) : openStatuses
     if (statuses) query = query.condition("statusId", "in", statuses)
     if (!blank(p.text)) {
-        const pattern = likeText(String(p.text).trim())
+        const typed = String(p.text).trim()
         query = query.condition(
             factory.makeCondition(
                 [
-                    factory.makeCondition("workEffortId", "like", pattern).ignoreCase(),
-                    factory.makeCondition("workEffortName", "like", pattern).ignoreCase()
+                    factory.makeCondition("workEffortId", "contains", typed).ignoreCase(),
+                    factory.makeCondition("workEffortName", "contains", typed).ignoreCase()
                 ],
                 "or"
             )
@@ -974,6 +972,11 @@ function findOrders(p) {
     if (!blank(p.productId)) narrow(idsWhere(LINE, {productId: p.productId, lineRoleEnumId: "PrlrOutput"}))
     if (!blank(p.demandOrderId)) query = query.condition("demandOrderId", p.demandOrderId)
     if (!blank(p.assigneePartyId)) narrow(runIdsOfParty(p.assigneePartyId))
+    // short of material: the rows of get#ProductionShortages at the facility, which looks at the earliest due ones
+    if (yes(p.short))
+        narrow(
+            Array.from(productionMaterials().execute("shortages", {facilityId: p.facilityId}).shortRows, row => row.workEffortId)
+        )
     if (yes(p.mine)) narrow(ec.user.userAccount?.partyId ? runIdsOfParty(ec.user.userAccount.partyId) : [])
     if (yes(p.late))
         query = query.condition("statusId", "in", openStatuses).condition("estimatedCompletionDate", "less-than", now)
@@ -1129,7 +1132,7 @@ function storeOrder(p) {
         "facilityId"
     ])
     if (begun.previous) return begun.previous
-    const userScope = posting.scope()
+    const userScope = posting.scope("MANUFACTURING")
     const run = production().runOf(userScope, p.workEffortId, true)
     const settled = posting.settled(begun.op)
     if (settled) return settled
@@ -1138,8 +1141,8 @@ function storeOrder(p) {
     requireRevision(run, p.expectedRevision)
     const fields = {workEffortId: run.workEffortId, productionRevision: revisionOf(run) + 1}
     for (const name of ["workEffortName", "description", "estimatedStartDate", "estimatedCompletionDate"])
-        if (p[name] !== undefined) fields[name] = blank(p[name]) ? null : p[name]
-    if (p.priority !== undefined) fields.priority = blank(p.priority) ? null : Number(p.priority)
+        if (lib.given(p, name)) fields[name] = blank(p[name]) ? null : p[name]
+    if (lib.given(p, "priority")) fields.priority = blank(p.priority) ? null : Number(p.priority)
     if (fields.workEffortName === null) denied("NAME_REQUIRED", "Give the work order a name")
     const start = fields.estimatedStartDate !== undefined ? fields.estimatedStartDate : run.estimatedStartDate
     const end = fields.estimatedCompletionDate !== undefined ? fields.estimatedCompletionDate : run.estimatedCompletionDate
@@ -1185,7 +1188,7 @@ function storeEquipment(p) {
         "comments"
     ])
     if (begun.previous) return begun.previous
-    const userScope = posting.scope()
+    const userScope = posting.scope("MANUFACTURING")
     const {run, organizationPartyId} = resourceRunOf(userScope, p.workEffortId, true)
     const settled = posting.settled(begun.op)
     if (settled) return settled
@@ -1230,19 +1233,20 @@ function storeEquipment(p) {
             denied("DATES_INVALID", "The assignment ends before it starts")
         if (current.some(row => overlaps(fromDate, thruDate, row.fromDate, row.thruDate)))
             denied("ALREADY_ASSIGNED", "Equipment " + asset.assetId + " is assigned to this work order over that time")
-        // another open run holding the same equipment over the same time
+        // another open run holding the same equipment over the same time, named when it is of the run's organization
+        let other = null
         const clash = rows(ASSIGN, {assetId: asset.assetId}).find(row => {
             if (row.statusId === "WeaaRequestDenied" || (row.thruDate != null && lib.ms(row.fromDate) >= lib.ms(row.thruDate)))
                 return false
             if (row.workEffortId === run.workEffortId || !overlaps(fromDate, thruDate, row.fromDate, row.thruDate)) return false
-            const other = one(RUN_WORK, {workEffortId: row.workEffortId})
+            other = one(RUN_WORK, {workEffortId: row.workEffortId})
             return other?.purposeEnumId === "WepProductionRun" && openStatuses.includes(other.statusId)
         })
-        if (clash)
-            denied(
-                "EQUIPMENT_OVERLAP",
-                "Equipment " + asset.assetId + " is assigned to work order " + clash.workEffortId + " over that time"
-            )
+        if (clash) {
+            const own = (other.organizationPartyId || other.ownerPartyId) === organizationPartyId
+            const name = own ? "work order " + clash.workEffortId : "another work order"
+            denied("EQUIPMENT_OVERLAP", "Equipment " + asset.assetId + " is assigned to " + name + " over that time")
+        }
         const created = call("create#" + ASSIGN, {
             workEffortId: run.workEffortId,
             assetId: asset.assetId,
@@ -1297,7 +1301,7 @@ function storeParty(p) {
         ["workEffortId", "expectedRevision", "workEffortPartyId", "partyId", "roleTypeId", "remove"]
     )
     if (begun.previous) return begun.previous
-    const userScope = posting.scope()
+    const userScope = posting.scope("MANUFACTURING")
     const {run, organizationPartyId} = resourceRunOf(userScope, p.workEffortId, true)
     const settled = posting.settled(begun.op)
     if (settled) return settled
@@ -1350,7 +1354,7 @@ function storeParty(p) {
 // The run's equipment and people, for Overview.
 function resources(p) {
     requireAny(["PRODUCTION_VIEW"])
-    const {run} = resourceRunOf(posting.scope(), p.workEffortId)
+    const {run} = resourceRunOf(posting.scope("MANUFACTURING"), p.workEffortId)
     const now = ec.user.nowTimestamp
     const equipmentRows = rows(ASSIGN, {workEffortId: run.workEffortId})
         .sort((a, b) => lib.ms(b.fromDate) - lib.ms(a.fromDate))
@@ -1392,7 +1396,7 @@ function resources(p) {
 // ===== get#ProductionOperations =====
 function operations(p) {
     requireAny(["PRODUCTION_VIEW", "PRODUCTION_OPERATE"])
-    const run = production().runOf(posting.scope(), p.workEffortId)
+    const run = production().runOf(posting.scope("MANUFACTURING"), p.workEffortId)
     const lines = production().linesOf(run.workEffortId)
     const methodDate = run.productionMethodDate || ec.user.nowTimestamp
     const methods = ec.resource.script("component://mr-mantle/service/mantle/work/WorkMethods.js")
@@ -1420,7 +1424,7 @@ function operations(p) {
                       routingOperationWorkEffortId: standard.routingOperationWorkEffortId,
                       workEffortName: op?.workEffortName || standard.routingOperationWorkEffortId,
                       sequenceNum: standard.sequenceNum == null ? null : Number(standard.sequenceNum),
-                      workCenterFacilityId: standard.workCenterFacilityId || op?.methodWorkCenterId || null,
+                      workCenterFacilityId: standard.workCenterFacilityId || null,
                       statusId: null
                   }
               })
@@ -1478,6 +1482,7 @@ function operations(p) {
                 !draft && run.statusId === "WeInProgress" ? {ready} : {}
             ),
             workCenterName: centerName(row.workCenterFacilityId),
+            workCenterNotNeeded: comps.get(row.routingOperationWorkEffortId)?.workCenterNotNeeded === "Y",
             predecessorText: predecessors.map(pred => pred.workEffortName).join(", "),
             plannedText: [when(row.estimatedStartDate), when(row.estimatedCompletionDate)].filter(Boolean).join(" to "),
             actualText: [when(row.actualStartDate), when(row.actualCompletionDate)].filter(Boolean).join(" to "),
@@ -1501,7 +1506,7 @@ function operations(p) {
 // facilities the run nets against, oldest receipt first, up to the need.
 function pickList(p) {
     requireAny(["PRODUCTION_VIEW", "STOCK_ISSUE"])
-    const run = production().runOf(posting.scope(), p.workEffortId)
+    const run = production().runOf(posting.stockScope("MANUFACTURING"), p.workEffortId)
     const lines = production()
         .linesOf(run.workEffortId)
         .filter(line => line.lineRoleEnumId === "PrlrMaterial")

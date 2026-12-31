@@ -333,7 +333,7 @@ along with this software (see the LICENSE.md file). If not, see
         <actions>
             <if condition="postalContactMechPurposeId"><then>
                 <set field="postalPurposeList" from="[postalContactMechPurposeId]"/>
-                <if condition="alsoIncludePrimaryPurpose &amp;&amp; postalContactMechPurposeId != 'PostalPrimary'">
+                <if condition="alsoIncludePrimaryPurpose &amp;&amp; postalContactMechPurposeId !== 'PostalPrimary'">
                     <script>postalPurposeList.push('PostalPrimary')</script></if>
                 <entity-find entity-name="mantle.party.contact.PartyContactMech" list="postalPcmList" disable-authz="true">
                     <date-filter/><econdition field-name="partyId"/>
@@ -396,7 +396,7 @@ along with this software (see the LICENSE.md file). If not, see
 
             <if condition="telecomContactMechPurposeId"><then>
                 <set field="telecomPurposeList" from="[telecomContactMechPurposeId]"/>
-                <if condition="alsoIncludePrimaryPurpose &amp;&amp; telecomContactMechPurposeId != 'PhonePrimary'">
+                <if condition="alsoIncludePrimaryPurpose &amp;&amp; telecomContactMechPurposeId !== 'PhonePrimary'">
                     <script>telecomPurposeList.push('PhonePrimary')</script></if>
                 <entity-find entity-name="mantle.party.contact.PartyContactMech" list="telecomPcmList" disable-authz="true">
                     <date-filter/><econdition field-name="partyId"/>
@@ -433,7 +433,7 @@ along with this software (see the LICENSE.md file). If not, see
 
             <if condition="emailContactMechPurposeId"><then>
                 <set field="emailPurposeList" from="[emailContactMechPurposeId]"/>
-                <if condition="alsoIncludePrimaryPurpose &amp;&amp; emailContactMechPurposeId != 'EmailPrimary'">
+                <if condition="alsoIncludePrimaryPurpose &amp;&amp; emailContactMechPurposeId !== 'EmailPrimary'">
                     <script>emailPurposeList.push('EmailPrimary')</script></if>
                 <entity-find entity-name="mantle.party.contact.PartyContactMech" list="emailPcmList" disable-authz="true">
                     <date-filter/><econdition field-name="partyId"/>
@@ -464,7 +464,7 @@ along with this software (see the LICENSE.md file). If not, see
 
             <if condition="webContactMechPurposeId"><then>
                 <set field="webPurposeList" from="[webContactMechPurposeId]"/>
-                <if condition="alsoIncludePrimaryPurpose &amp;&amp; webContactMechPurposeId != 'WebUrlPrimary'">
+                <if condition="alsoIncludePrimaryPurpose &amp;&amp; webContactMechPurposeId !== 'WebUrlPrimary'">
                     <script>webPurposeList.push('WebUrlPrimary')</script></if>
                 <entity-find entity-name="mantle.party.contact.PartyContactMech" list="webPcmList" disable-authz="true">
                     <date-filter/><econdition field-name="partyId"/>
@@ -561,7 +561,7 @@ along with this software (see the LICENSE.md file). If not, see
         <in-parameters>
             <!-- the party named, never a default: an order's ship-to or a shipment's address is set by its own service after
                 the address is stored (OrderServices.set#OrderPartAddress, ShipmentServices.set#ShipmentAddress; mr-moqui
-                plans/Big-Reviews1.md 2.1) -->
+                plans/archive/Big-Reviews1.md 2.1) -->
             <parameter name="partyId" required="true"/>
 
             <parameter name="replaceByPurpose" type="Boolean" default="false"/>
@@ -615,7 +615,7 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="otherPartyContactMechId"/>
         </out-parameters>
         <actions>
-            <!-- a person's call: the right to change the party (PartyNotes.js requireContactEdit; mr-moqui plans/Big-Reviews1.md 2.1) -->
+            <!-- a person's call: the right to change the party (PartyNotes.js requireContactEdit; mr-moqui plans/archive/Big-Reviews1.md 2.1) -->
             <script>if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall())
                 ec.resource.script('component://mr-mantle/service/mantle/party/PartyNotes.js').requireContactEdit(partyId)</script>
             <!-- each contact named is the party's (PartyContacts.js) -->
@@ -740,7 +740,7 @@ along with this software (see the LICENSE.md file). If not, see
         </out-parameters>
         <actions>
             <!-- a person's call: the right to change the party or the facility (PartyNotes.js requireContactEdit; mr-moqui
-                plans/Big-Reviews1.md 2.1) -->
+                plans/archive/Big-Reviews1.md 2.1) -->
             <script>if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall())
                 ec.resource.script('component://mr-mantle/service/mantle/party/PartyNotes.js').requireContactEdit(partyId, facilityId)</script>
             <!-- a phone or email address the address names is the party's (PartyContacts.js), or the facility's
@@ -812,7 +812,7 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="contactMechId" required="true"/>
         </out-parameters>
         <actions>
-            <!-- a person's call: the right to change the party (PartyNotes.js requireContactEdit; mr-moqui plans/Big-Reviews1.md 2.1) -->
+            <!-- a person's call: the right to change the party (PartyNotes.js requireContactEdit; mr-moqui plans/archive/Big-Reviews1.md 2.1) -->
             <script>if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall())
                 ec.resource.script('component://mr-mantle/service/mantle/party/PartyNotes.js').requireContactEdit(partyId)</script>
             <!-- the address is the party's, and so is a phone or email address it names (PartyContacts.js) -->
@@ -850,6 +850,8 @@ along with this software (see the LICENSE.md file). If not, see
                 <log message="No fields were different for Postal Address ${contactMechId}, not updating."/>
                 <return/>
             </if>
+            <set field="newPostalAddress.accessCode" from="ec.resource.script('component://mr-mantle/service/mantle/party/PartyContacts.js')
+                    .writtenCode(newPostalAddress.accessCode)"/>
             <script>ec.resource.script('component://mr-mantle/service/mantle/party/PartyContacts.js').checkRegion(newPostalAddress)</script>
 
             <if condition="contactMechPurposeId &amp;&amp; !origPcm">
@@ -893,11 +895,15 @@ along with this software (see the LICENSE.md file). If not, see
         </actions>
     </service>
     <service verb="get" noun="PostalAddressGeoIdSet">
+        <description>The county, state or province, country and postal code geos of a postal address. A person's call is answered
+            of an address of a party or facility they read (PartyContacts.js showsAddress), as an unknown one, empty, of any other.</description>
         <in-parameters><parameter name="contactMechId"/></in-parameters>
         <out-parameters><parameter name="geoIdSet" type="Set"><parameter name="geoId"/></parameter></out-parameters>
         <actions>
-            <entity-find-one entity-name="mantle.party.contact.PostalAddress" value-field="postalAddress"/>
             <set field="geoIdSet" from="[]"/>
+            <if condition="ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall() &amp;&amp;
+                    !ec.resource.script('component://mr-mantle/service/mantle/party/PartyContacts.js').showsAddress(contactMechId)"><return/></if>
+            <entity-find-one entity-name="mantle.party.contact.PostalAddress" value-field="postalAddress"/>
             <script>
                 for (const geoId of [postalAddress?.countyGeoId, postalAddress?.stateProvinceGeoId, postalAddress?.countryGeoId, postalAddress?.postalCodeGeoId]) {
                     if (geoId &amp;&amp; !geoIdSet.includes(geoId)) geoIdSet.push(geoId)
@@ -920,7 +926,7 @@ along with this software (see the LICENSE.md file). If not, see
         </out-parameters>
         <actions>
             <!-- a person's call: the right to change the party (PartyNotes.js requireContactEdit; mr-moqui
-                plans/Big-Reviews1.md 2.1); Mantle's own callers beneath pass -->
+                plans/archive/Big-Reviews1.md 2.1); Mantle's own callers beneath pass -->
             <script>if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall())
                 ec.resource.script('component://mr-mantle/service/mantle/party/PartyNotes.js').requireContactEdit(partyId, null)</script>
             <script>ec.resource.script('component://mr-mantle/service/mantle/party/PartyContacts.js').lock(partyId)</script>
@@ -931,9 +937,9 @@ along with this software (see the LICENSE.md file). If not, see
                 <econdition field-name="countryGeoId" ignore-if-empty="true"/>
             </entity-find>
             <if condition="(existingList?.length > 0)"><then>
-                <set field="existing" from="existingList.find(row =&gt; row.contactMechPurposeId == contactMechPurposeId) || existingList[0]"/>
+                <set field="existing" from="existingList.find(row =&gt; row.contactMechPurposeId === contactMechPurposeId) || existingList[0]"/>
                 <set field="contactMechId" from="existing.contactMechId"/>
-                <if condition="contactMechPurposeId &amp;&amp; existing.contactMechPurposeId != contactMechPurposeId"><then>
+                <if condition="contactMechPurposeId &amp;&amp; existing.contactMechPurposeId !== contactMechPurposeId"><then>
                     <service-call name="mantle.party.ContactServices.store#PartyContactMech" out-map="context"
                             in-map="{partyId, contactMechId, contactMechPurposeId}"/>
                 </then><else>
@@ -981,7 +987,7 @@ along with this software (see the LICENSE.md file). If not, see
                     contactNumber = contactNumber.substring(0, 3) + '-' + contactNumber.substring(3)
             }
             // validation by country codes, see https://en.wikipedia.org/wiki/List_of_country_calling_codes
-            if ((countryCode == '1' || countryCode == '+1') && contactNumber) {
+            if ((countryCode === '1' || countryCode === '+1') && contactNumber) {
                 // North America Numbering Plan (USA, Canada, etc) - 3 digit areaCode, 7 digit contactNumber
                 // see https://en.wikipedia.org/wiki/North_American_Numbering_Plan
                 isValid = true
@@ -1041,7 +1047,7 @@ along with this software (see the LICENSE.md file). If not, see
         </out-parameters>
         <actions>
             <!-- a person's call: the right to change the party or the facility (PartyNotes.js requireContactEdit; mr-moqui
-                plans/Big-Reviews1.md 2.1); Mantle's own callers beneath pass -->
+                plans/archive/Big-Reviews1.md 2.1); Mantle's own callers beneath pass -->
             <script>if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall())
                 ec.resource.script('component://mr-mantle/service/mantle/party/PartyNotes.js').requireContactEdit(partyId, facilityId)</script>
             <service-call name="mantle.party.ContactServices.clean#TelecomNumber" in-map="context" out-map="context"/>
@@ -1095,7 +1101,7 @@ along with this software (see the LICENSE.md file). If not, see
         </out-parameters>
         <actions>
             <!-- a person's call: the right to change the party (PartyNotes.js requireContactEdit; mr-moqui
-                plans/Big-Reviews1.md 2.1); Mantle's own callers beneath pass -->
+                plans/archive/Big-Reviews1.md 2.1); Mantle's own callers beneath pass -->
             <script>if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall())
                 ec.resource.script('component://mr-mantle/service/mantle/party/PartyNotes.js').requireContactEdit(partyId, null)</script>
             <set field="contactMechId" from="ec.resource.script('component://mr-mantle/service/mantle/party/PartyContacts.js').contactOf(context)"/>
@@ -1170,7 +1176,7 @@ along with this software (see the LICENSE.md file). If not, see
         </out-parameters>
         <actions>
             <!-- a person's call: the right to change the party (PartyNotes.js requireContactEdit; mr-moqui
-                plans/Big-Reviews1.md 2.1); Mantle's own callers beneath pass -->
+                plans/archive/Big-Reviews1.md 2.1); Mantle's own callers beneath pass -->
             <script>if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall())
                 ec.resource.script('component://mr-mantle/service/mantle/party/PartyNotes.js').requireContactEdit(partyId, null)</script>
             <script>ec.resource.script('component://mr-mantle/service/mantle/party/PartyContacts.js').lock(partyId)</script>
@@ -1181,9 +1187,9 @@ along with this software (see the LICENSE.md file). If not, see
                 <econdition field-name="contactNumber"/>
             </entity-find>
             <if condition="(existingList?.length > 0)"><then>
-                <set field="existing" from="existingList.find(row =&gt; row.contactMechPurposeId == contactMechPurposeId) || existingList[0]"/>
+                <set field="existing" from="existingList.find(row =&gt; row.contactMechPurposeId === contactMechPurposeId) || existingList[0]"/>
                 <set field="contactMechId" from="existing.contactMechId"/>
-                <if condition="contactMechPurposeId &amp;&amp; existing.contactMechPurposeId != contactMechPurposeId"><then>
+                <if condition="contactMechPurposeId &amp;&amp; existing.contactMechPurposeId !== contactMechPurposeId"><then>
                     <service-call name="mantle.party.ContactServices.store#PartyContactMech" out-map="context"
                             in-map="{partyId, contactMechId, contactMechPurposeId}"/>
                 </then><else>
@@ -1219,7 +1225,7 @@ along with this software (see the LICENSE.md file). If not, see
         </out-parameters>
         <actions>
             <!-- a person's call: the right to change the party or the facility (PartyNotes.js requireContactEdit; mr-moqui
-                plans/Big-Reviews1.md 2.1); Mantle's own callers beneath pass -->
+                plans/archive/Big-Reviews1.md 2.1); Mantle's own callers beneath pass -->
             <script>if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall())
                 ec.resource.script('component://mr-mantle/service/mantle/party/PartyNotes.js').requireContactEdit(partyId, facilityId)</script>
             <service-call name="mantle.party.ContactServices.create#ContactMechOther" out-map="context"
@@ -1231,7 +1237,7 @@ along with this software (see the LICENSE.md file). If not, see
             (EmailPrimary when none are named), the newest of a purpose first; with anyPurpose, else its newest current email
             address of any other purpose; else the email of its user account, unless an administrator disabled it (an
             account locked by failed sign-ins still gets its mail). All empty
-            when it has none (mr-moqui plans/Big-Reviews1.md 3.7).</description>
+            when it has none (mr-moqui plans/archive/Big-Reviews1.md 3.7).</description>
         <in-parameters>
             <parameter name="partyId" required="true"/>
             <parameter name="purposeIds" type="List"><description>The purposes in the order they are tried; EmailPrimary
@@ -1303,7 +1309,7 @@ along with this software (see the LICENSE.md file). If not, see
         </out-parameters>
         <actions>
             <!-- a person's call: the right to change the party (PartyNotes.js requireContactEdit; mr-moqui
-                plans/Big-Reviews1.md 2.1); Mantle's own callers beneath pass -->
+                plans/archive/Big-Reviews1.md 2.1); Mantle's own callers beneath pass -->
             <script>if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall())
                 ec.resource.script('component://mr-mantle/service/mantle/party/PartyNotes.js').requireContactEdit(partyId, null)</script>
             <script>ec.resource.script('component://mr-mantle/service/mantle/party/PartyContacts.js').lock(partyId)</script>
@@ -1312,9 +1318,9 @@ along with this software (see the LICENSE.md file). If not, see
                 <econdition field-name="infoString" from="emailAddress"/>
             </entity-find>
             <if condition="(existingList?.length > 0)"><then>
-                <set field="existing" from="existingList.find(row =&gt; row.contactMechPurposeId == contactMechPurposeId) || existingList[0]"/>
+                <set field="existing" from="existingList.find(row =&gt; row.contactMechPurposeId === contactMechPurposeId) || existingList[0]"/>
                 <set field="contactMechId" from="existing.contactMechId"/>
-                <if condition="contactMechPurposeId &amp;&amp; existing.contactMechPurposeId != contactMechPurposeId"><then>
+                <if condition="contactMechPurposeId &amp;&amp; existing.contactMechPurposeId !== contactMechPurposeId"><then>
                     <service-call name="mantle.party.ContactServices.store#PartyContactMech" out-map="context"
                             in-map="{partyId, contactMechId, contactMechPurposeId}"/>
                 </then><else>
@@ -1349,7 +1355,7 @@ along with this software (see the LICENSE.md file). If not, see
         </out-parameters>
         <actions>
             <!-- a person's call: the right to change the party or the facility (PartyNotes.js requireContactEdit; mr-moqui
-                plans/Big-Reviews1.md 2.1); Mantle's own callers beneath pass -->
+                plans/archive/Big-Reviews1.md 2.1); Mantle's own callers beneath pass -->
             <script>if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall())
                 ec.resource.script('component://mr-mantle/service/mantle/party/PartyNotes.js').requireContactEdit(partyId, facilityId)</script>
             <service-call name="mantle.party.ContactServices.create#ContactMechOther" out-map="context"
@@ -1379,7 +1385,7 @@ along with this software (see the LICENSE.md file). If not, see
         </out-parameters>
         <actions>
             <!-- a person's call: the right to change the party or the facility (PartyNotes.js requireContactEdit; mr-moqui
-                plans/Big-Reviews1.md 2.1); Mantle's own callers beneath pass -->
+                plans/archive/Big-Reviews1.md 2.1); Mantle's own callers beneath pass -->
             <script>if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall())
                 ec.resource.script('component://mr-mantle/service/mantle/party/PartyNotes.js').requireContactEdit(partyId, facilityId)</script>
             <entity-make-value entity-name="mantle.party.contact.ContactMech" value-field="contactMech"
@@ -1425,7 +1431,7 @@ along with this software (see the LICENSE.md file). If not, see
         </out-parameters>
         <actions>
             <!-- a person's call: the right to change the party (PartyNotes.js requireContactEdit; mr-moqui
-                plans/Big-Reviews1.md 2.1); Mantle's own callers beneath pass -->
+                plans/archive/Big-Reviews1.md 2.1); Mantle's own callers beneath pass -->
             <script>if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall())
                 ec.resource.script('component://mr-mantle/service/mantle/party/PartyNotes.js').requireContactEdit(partyId, null)</script>
             <set field="contactMechId" from="ec.resource.script('component://mr-mantle/service/mantle/party/PartyContacts.js').contactOf(context)"/>
@@ -1479,7 +1485,8 @@ along with this software (see the LICENSE.md file). If not, see
 
     <service verb="update" noun="ContactMechMutable">
         <description>Update mutable fields on ContactMech. A person's call needs the right to change one of the parties or
-            facilities that have it (PartyNotes.js requireMechEdit).</description>
+            facilities that have it (PartyNotes.js requireMechEdit), and PAYMENT_EDIT or CONTACT_ADMIN to change its trust level
+            (TRUST_PROTECTED).</description>
         <in-parameters>
             <parameter name="contactMechId" required="true"/>
             <parameter name="dataSourceId"/>
@@ -1487,8 +1494,13 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="validateMessage"/>
         </in-parameters>
         <actions>
-            <script>if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall())
-                ec.resource.script('component://mr-mantle/service/mantle/party/PartyNotes.js').requireMechEdit(contactMechId)</script>
+            <script><![CDATA[
+                if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall()) {
+                    const party = ec.resource.script('component://mr-mantle/service/mantle/party/PartyNotes.js')
+                    party.requireMechEdit(contactMechId)
+                    if ('trustLevelEnumId' in context) party.requireTrustEdit(contactMechId, trustLevelEnumId)
+                }
+            ]]></script>
             <service-call name="update#mantle.party.contact.ContactMech" in-map="context"/>
         </actions>
     </service>
@@ -1516,7 +1528,7 @@ along with this software (see the LICENSE.md file). If not, see
         <out-parameters><parameter name="partyContactMechId"/></out-parameters>
         <actions>
             <!-- a person's call: the right to change the party (PartyNotes.js requireContactEdit; mr-moqui
-                plans/Big-Reviews1.md 2.1); Mantle's own callers beneath pass -->
+                plans/archive/Big-Reviews1.md 2.1); Mantle's own callers beneath pass -->
             <script>if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall())
                 ec.resource.script('component://mr-mantle/service/mantle/party/PartyNotes.js').requireContactEdit(partyId, null)</script>
             <set field="partyContactMechId" from="ec.resource.script('component://mr-mantle/service/mantle/party/PartyContacts.js').store(context)"/>
@@ -1536,7 +1548,7 @@ along with this software (see the LICENSE.md file). If not, see
         <out-parameters><parameter name="partyContactMechIdList" type="List"/></out-parameters>
         <actions>
             <!-- a person's call: the right to change the party (PartyNotes.js requireContactEdit; mr-moqui
-                plans/Big-Reviews1.md 2.1); Mantle's own callers beneath pass -->
+                plans/archive/Big-Reviews1.md 2.1); Mantle's own callers beneath pass -->
             <script>if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall())
                 ec.resource.script('component://mr-mantle/service/mantle/party/PartyNotes.js').requireContactEdit(partyId, null)</script>
             <set field="contactMechId" from="ec.resource.script('component://mr-mantle/service/mantle/party/PartyContacts.js').contactOf(context)"/>
@@ -1555,7 +1567,7 @@ along with this software (see the LICENSE.md file). If not, see
         <out-parameters><parameter name="partyContactMechId"/></out-parameters>
         <actions>
             <!-- a person's call: the right to change the party (PartyNotes.js requireContactEdit; mr-moqui
-                plans/Big-Reviews1.md 2.1); Mantle's own callers beneath pass -->
+                plans/archive/Big-Reviews1.md 2.1); Mantle's own callers beneath pass -->
             <script>if (ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js').personCall())
                 ec.resource.script('component://mr-mantle/service/mantle/party/PartyNotes.js').requireContactEdit(partyId, null)</script>
             <set field="partyContactMechId" from="ec.resource.script('component://mr-mantle/service/mantle/party/PartyContacts.js').restore(context)"/>

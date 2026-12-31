@@ -33,6 +33,7 @@ const {
     member,
     isSiteOwner,
     administers,
+    administration,
     operatesSites,
     isOperator,
     isSiteStaff,
@@ -257,16 +258,17 @@ function ensureParty() {
         true,
     )
     if (account.partyId) return account.partyId
-    const person = ec.service
-        .sync()
-        .throwOnError(true)
-        .name('mantle.party.PartyServices.create#Person')
-        .parameters({ firstName: 'Community member' })
-        .call()
-    if (!person.partyId)
-        fail('Unavailable', 'Account membership is not available')
-    update(account, { partyId: person.partyId })
-    return person.partyId
+    // as the guest of a checkout: one name that is nobody's and no last name, so nothing takes it for theirs (a parcel, a duplicate, the village)
+    const party = ec.entity.makeValue('mantle.party.Party')
+    party.setAll({ partyTypeEnumId: 'PtyPerson', disabled: 'N' }).setSequencedIdPrimary()
+    party.create()
+    const { partyId } = party
+    const { NOBODYS_NAME } = ec.resource.script(
+        'component://mr-mantle/service/mantle/party/PartyNames.js',
+    )
+    create('mantle.party.Person', { partyId, firstName: NOBODYS_NAME })
+    update(account, { partyId })
+    return partyId
 }
 function readingBoundary(root, siteId, contactListId) {
     const partyId = me()
@@ -338,33 +340,74 @@ function scopeOf(p) {
 methods.findSites = (p) => {
     if (p.siteId) site(p.siteId, true)
     const names = new Map()
-    const pg = page(p, 'sites:' + (p.siteId || 'operator')),
-        list = []
-    let offset = pg.offset,
-        more = false
-    for (let batch = 0; batch < 10 && list.length <= pg.limit; batch++) {
-        const rows = Array.from(
-            find(S + 'PublicSite', p.siteId ? { siteId: p.siteId } : {})
-                .orderBy('siteId')
-                .offset(offset)
-                .limit(100)
-                .list(),
+    const pg = page(p, 'sites:' + (p.siteId || 'operator'))
+    // the sites the user operates and those they own, asked of the database at once
+    const operated = operatesSites() ? administration() : { all: false, organizationIds: [] }
+    let sites = find(S + 'PublicSite', p.siteId ? { siteId: p.siteId } : {})
+    if (!operated.all) {
+        const cf = ec.entity.conditionFactory
+        const owned = me()
+            ? Array.from(
+                  find(S + 'PublicSiteParty', { partyId: me(), roleEnumId: 'PsroOwner' })
+                      .selectField('siteId')
+                      .distinct(true)
+                      .list(),
+              )
+                  .map((row) => row.siteId)
+                  .filter((siteId) => isSiteOwner(siteId))
+            : []
+        if (!operated.organizationIds.length && !owned.length)
+            return { siteList: [], nextCursor: null, organizationList: [] }
+        sites = sites.condition(
+            cf.makeCondition(
+                cf.makeCondition('ownerPartyId', 'in', operated.organizationIds),
+                'or',
+                cf.makeCondition('siteId', 'in', owned),
+            ),
         )
-        for (const s of rows) {
-            offset++
-            if (!isOperator(s) && !isSiteOwner(s.siteId)) continue
-            if (list.length === pg.limit) {
-                more = true
-                offset--
-                break
-            }
-            list.push({ ...siteView(s), ...siteOrganization(s, names) })
-        }
-        if (more || rows.length < 100) break
-        if (batch === 9) more = true
     }
-    return { siteList: list, nextCursor: more ? pg.next(offset) : null }
+    const found = Array.from(sites.orderBy('siteId').offset(pg.offset).limit(pg.limit + 1).list())
+    return {
+        siteList: found.slice(0, pg.limit).map((s) => ({
+            ...siteView(s),
+            ...siteOrganization(s, names),
+            // of the one site asked for, what its settings page shows and gives back: whether a new member waits for approval,
+            // and every mount, the disabled ones too
+            ...(p.siteId
+                ? {
+                      approvalRequired: s.approvalRequired === 'Y',
+                      mounts: rows(S + 'PublicSiteApp', { siteId: s.siteId }, 100).map((m) => ({
+                          ...pick(m, 'appMountId pathPrefix targetId'),
+                          app: m.appCode,
+                          enabled: m.disabled !== 'Y',
+                      })),
+                  }
+                : {}),
+        })),
+        nextCursor: found.length > pg.limit ? pg.next(pg.offset + pg.limit) : null,
+        organizationList: ownerChoices(operated, p.siteId ? found[0] : null),
+    }
 }
+/* The organizations a site may be given to by who asks: for one there is (its row) every internal one to an operator of all, else
+   the one it has; for a new one those the user operates sites of. */
+function ownerChoices(operated, s) {
+    if (s && !isOperator())
+        return s.ownerPartyId ? [organizationView(s.ownerPartyId)] : []
+    if (!operated.all && !operated.organizationIds.length) return []
+    let choices = ec.entity
+        .find('mantle.party.PartyDetailAndRole')
+        .condition({ roleTypeId: 'OrgInternal' })
+        .condition(ec.entity.conditionFactory.makeCondition('disabled', 'not-equals', 'Y', true))
+    if (!operated.all) choices = choices.condition('partyId', 'in', operated.organizationIds)
+    const list = Array.from(choices.selectField('partyId,organizationName').orderBy('organizationName').limit(200).disableAuthz().list())
+        .map((row) => ({ organizationId: row.partyId, organizationName: row.organizationName || row.partyId }))
+    const present = s?.ownerPartyId
+    return present && !list.some((row) => row.organizationId === present) ? [organizationView(present), ...list] : list
+}
+const organizationView = (partyId) => ({
+    organizationId: partyId,
+    organizationName: one('mantle.party.Organization', { partyId })?.organizationName || partyId,
+})
 /* The organization a site is of, for its administrators: its id and name. */
 function siteOrganization(s, names = new Map()) {
     const partyId = s.ownerPartyId || null
@@ -444,11 +487,16 @@ methods.updateSite = (p) => {
         !wikiAccess({ wikiSpaceId: p.publishingWikiSpaceId }).canAdmin
     )
         invalid('Name a wiki space you administer as the publishing space')
+    let endedRouteCount = 0
     // the organization decides who operates the site, so only who is limited to none gives it to another
     if (p.ownerOrganizationId && p.ownerOrganizationId !== s.ownerPartyId) {
         if (!isOperator())
             fail('Unauthorized', 'An operator of every organization changes the organization of a site')
         update(s, { ownerPartyId: ownerOrganization(p.ownerOrganizationId) })
+        // its topics are filed as cases for its organization from now on, not in the former one's queues
+        endedRouteCount = ec.resource
+            .script('component://mr-mantle/service/mantle/request/Channels.js')
+            .endSiteRoutes(s.siteId, s.ownerPartyId)
     }
     update(s, {
         ...Object.fromEntries(
@@ -473,6 +521,7 @@ methods.updateSite = (p) => {
         state: v.state,
         policyRevision: v.policyRevision,
         generation: v.generation,
+        endedRouteCount,
     }
 }
 methods.getMembership = (p) => {
@@ -1905,7 +1954,8 @@ methods.updatePost = (p) => {
     update(event, { body, editedDate: now() })
     update(st, {
         revision: r,
-        approvedRevision: st.statusId === 'FpsApproved' ? r : null,
+        // a removed post keeps the one that was approved: readers saw it (ForumModeration.js wasShown)
+        approvedRevision: st.statusId === 'FpsApproved' ? r : st.approvedRevision,
     })
     update(t, { revision: Number(t.revision) + 1 })
     // An explicit attachment list is the desired set. Omission preserves legacy edits.
@@ -2460,8 +2510,9 @@ methods.storeMounts = (p) => {
         if (old && old.siteId !== p.siteId)
             invalid('Hostname already belongs to another site')
     }
-    // The core apps a request names replace the site's core mounts, as before. A targeted app's mount (Billing,
-    // Supplier) is written only by an operator and only when named, so a site owner's save keeps it.
+    // The core apps a request names replace the site's core mounts. Another app's mount (Smithy, or Billing and the others
+    // with a target, which only an operator writes) is changed only when named, so a site owner's save keeps it. A mount
+    // named without `enabled` is on, but one the site has keeps what it is: a save that does not know of it turns none on.
     const registry = ec.resource.script(
         'component://mr-mantle/service/mantle/public/PublicApps.js',
     )
@@ -2474,7 +2525,7 @@ methods.storeMounts = (p) => {
     const smithyHere =
         named.has('smithy') || existing.some((old) => old.appCode === 'smithy')
     const kept = existing.filter(
-        (old) => registry.apps[old.appCode]?.target && !named.has(old.appCode),
+        (old) => registry.apps[old.appCode] && !registry.apps[old.appCode].core && !named.has(old.appCode),
     )
     for (let i = 0; i < mounts.length; i++) {
         const m = mounts[i],
@@ -2541,13 +2592,13 @@ methods.storeMounts = (p) => {
     const reused = [...matched.values()]
     for (const old of existing) if (!kept.includes(old) && !reused.includes(old)) old.delete()
     for (const [i, m] of mounts.entries()) {
+        const old = matched.get(i)
         const values = {
             appCode: m.app,
             pathPrefix: m.pathPrefix,
-            disabled: m.enabled === false ? 'Y' : 'N',
+            disabled: m.enabled == null ? old?.disabled || 'N' : m.enabled === false ? 'Y' : 'N',
             targetId: m.targetId || null,
         }
-        const old = matched.get(i)
         if (old) update(old, values)
         else
             create(S + 'PublicSiteApp', {
@@ -2596,7 +2647,8 @@ methods.updateMembershipPolicy = (p) => {
         invalid('Invalid registration mode')
     update(s, {
         registrationModeEnumId: idOf('registrationMode', p.registrationMode),
-        approvalRequired: p.approvalRequired === true ? 'Y' : 'N',
+        // kept when the request does not say
+        ...(p.approvalRequired == null ? {} : { approvalRequired: p.approvalRequired === true ? 'Y' : 'N' }),
         policyRevision: Number(s.policyRevision) + 1,
     })
     return { revision: Number(s.policyRevision) }
@@ -2923,6 +2975,21 @@ methods.stageAttachment = (p) => {
             'Tarpit',
             'limitReached: Too many files waiting to be posted; post or remove some first',
         )
+    // what a member may keep in all (mantle@forum-files-per-member, @forum-bytes-per-member)
+    const kept = () => {
+        const total = ec.entity
+            .find(F + 'ForumAttachmentOwnerTotal')
+            .condition({ ownerPartyId: partyId })
+            .selectFields(['fileCount', 'byteTotal'])
+            .list()[0]
+        return { files: Number(total?.fileCount || 0), bytes: Number(String(total?.byteTotal ?? 0)) }
+    }
+    const limits = ec.resource.script('component://mr-mantle/service/mantle/other/Limits.js')
+    if (limits.noRoom('forum-files-per-member', 'forum-bytes-per-member', Number(file.size), kept))
+        fail(
+            'Tarpit',
+            'limitReached: You have as many files here as one member may keep; delete a post with files first',
+        )
     // the member's row is locked for the count: in the caller's transaction, or one of its own when called outside one
     const counted = ec.transaction.runUseOrBegin(null, 'Error counting an upload', () =>
         core.takeDaily(p.siteId, partyId, 'uploads', 1),
@@ -3195,18 +3262,21 @@ methods.getSiteInfo = (p) => {
         )
             .split(',')
             .filter(Boolean)
-            .filter((flowId) => {
-                const flow = one('moqui.security.sso.AuthFlow', {
-                    authFlowId: flowId,
-                })
-                return (
+            .map((flowId) =>
+                one('moqui.security.sso.AuthFlow', { authFlowId: flowId }),
+            )
+            .filter(
+                (flow) =>
                     flow &&
                     flow.disabled !== 'Y' &&
                     flow.inbound !== 'Y' &&
-                    ['AftOidc', 'AftOauth'].includes(flow.authFlowTypeEnumId)
-                )
-            })
-            .map((flowId) => ({ flowId })),
+                    ['AftOidc', 'AftOauth'].includes(flow.authFlowTypeEnumId),
+            )
+            // the provider's name as the framework's own sign-in page shows it
+            .map((flow) => ({
+                flowId: flow.authFlowId,
+                name: flow.description || flow.authFlowId,
+            })),
         site: {
             ...siteView(s),
             registrationMode: wordOf('registrationMode', s.registrationModeEnumId),
@@ -3815,26 +3885,17 @@ methods.searchForum = (p) =>
                         cf.makeCondition(
                             [
                                 // Replies keep the subject from when they were posted; only the root carries the title.
-                                // Both ignore case, as the literal check below does.
                                 cf.makeCondition(
                                     [
                                         cf
-                                            .makeCondition(
-                                                'subject',
-                                                'like',
-                                                '%' + p.query + '%',
-                                            )
+                                            .makeCondition('subject', 'contains', p.query)
                                             .ignoreCase(),
                                         cf.makeCondition('ordinal', 'equals', 1),
                                     ],
                                     'and',
                                 ),
                                 cf
-                                    .makeCondition(
-                                        'body',
-                                        'like',
-                                        '%' + p.query + '%',
-                                    )
+                                    .makeCondition('body', 'contains', p.query)
                                     .ignoreCase(),
                             ],
                             'or',
@@ -3845,9 +3906,6 @@ methods.searchForum = (p) =>
                     .limit(100)
                     .list(),
             )
-        const literal = /[%_]/.test(p.query)
-            ? String(p.query).toLowerCase()
-            : null
         const list = []
         let offset = pg.offset,
             more = false
@@ -3866,18 +3924,6 @@ methods.searchForum = (p) =>
                 }
                 if (!postVisible(candidate, candidate, out.a)) continue
                 const text = plainText(candidate.body)
-                // LIKE treats % and _ as wildcards; keep only literal matches.
-                if (
-                    literal &&
-                    !(
-                        (Number(candidate.ordinal) === 1 &&
-                            String(out.event.subject || '')
-                                .toLowerCase()
-                                .includes(literal)) ||
-                        text.toLowerCase().includes(literal)
-                    )
-                )
-                    continue
                 if (list.length === pg.limit) {
                     more = true
                     offset--
@@ -4218,11 +4264,7 @@ methods.findTags = (p) =>
         )
         let q = find(F + 'ForumTag', { siteId: p.siteId })
         if (p.query)
-            q = q.condition(
-                'normalizedName',
-                'like',
-                '%' + tagKey(p.query).replace(/[%_\\]/g, '\\$&') + '%',
-            )
+            q = q.condition('normalizedName', 'contains', tagKey(p.query))
         // The tags this reader may see: only another one of them gives a cursor. A page reads at most 1,000 rows for them.
         q = q.orderBy('normalizedName,forumTagId')
         const shown = []
@@ -5889,8 +5931,8 @@ function processInbound(ctx) {
                   })
                 : null
         return {
-            ...record('held', 'Sender is not a verified account address'),
-            ...(kept ? { heldId: kept.heldId, notice: kept.notice } : {}),
+            ...record('held', kept?.refused || 'Sender is not a verified account address'),
+            ...(kept?.heldId ? { heldId: kept.heldId, notice: kept.notice } : {}),
         }
     }
     if (!authenticated)

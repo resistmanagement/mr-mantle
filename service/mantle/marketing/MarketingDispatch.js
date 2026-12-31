@@ -82,8 +82,7 @@ const skipTexts = {
     ALREADY_SENT: "Sent this send already"
 }
 
-const {text, blank} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
-const nowMs = () => ms(ec.user.nowTimestamp)
+const {text, blank, nowMillis: nowMs} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const eventPrefix = campaignSendId => "CampaignSend:" + campaignSendId + ":"
 const eventKeyOf = recipient => eventPrefix(recipient.campaignSendId) + recipient.executionKey
 // a remote server's diagnostic often names the address: never in an answer
@@ -123,14 +122,8 @@ function readerScope() {
     if (!(caps.sendEdit || caps.approve || caps.dispatch)) denied("PERMISSION_DENIED", "A send's delivery is not open to you")
     return userScope
 }
-// The authors of the current revision (creator, the maker of its change, the requester) and its approver: release is apart from them.
-function releaseParties(row, approval) {
-    const kind = approvals.targetKinds.send
-    const ids = new Set(kind.authors(row))
-    if (approval?.requestedByUserId) ids.add(approval.requestedByUserId)
-    for (const userId of approval?.decidedByUserIds || []) ids.add(userId)
-    return ids
-}
+// The authors of what was approved, the requester and the approvers: release is apart from them.
+const releaseParties = (row, approval) => approvals.releaseParties("send", row, approval)
 // The send's preparation as a condition on its recipients: none for a send never prepared.
 const preparationId = row => row.campaignSendPreparationId || "_NA_"
 const preparedCount = row =>
@@ -896,15 +889,8 @@ function findRecipients(p) {
         query = query.condition("messageDeliveryId", "in", deliveryIds.length ? deliveryIds : ["_none_"])
     } else query = query.condition("statusId", "in", ["CrsSelected", "CrsHandedOff", "CrsSkipped", "CrsCancelled", "CrsHeld"])
     if (!blank(p.skipReasonCode)) query = query.condition("skipReasonCode", text(p.skipReasonCode))
-    if (!blank(p.text) && unmasked) {
-        const like =
-            "%" +
-            text(p.text)
-                .toLowerCase()
-                .replace(/[\\%_]/g, c => "\\" + c) +
-            "%"
-        query = query.condition(ec.entity.conditionFactory.makeCondition("destinationKey", "like", like).ignoreCase())
-    }
+    if (!blank(p.text) && unmasked)
+        query = query.condition(ec.entity.conditionFactory.makeCondition("destinationKey", "contains", text(p.text)).ignoreCase())
     query = query.orderBy("campaignRecipientId")
     const count = query.count()
     const paged = lib.page(query, p, "recipientList", count, {noLimitCap: 5000})

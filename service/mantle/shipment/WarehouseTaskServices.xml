@@ -89,8 +89,9 @@ along with this software (see the LICENSE.md file). If not, see
             owner's stock (CONTAINER_OWNER); a quarantined asset to a location whose type would release it, or any status
             change with no status flow transition (HELD_STOCK, F8). Reservations carried onto stock that is not available
             are checked again, so the order is re-reserved on available stock (F38). Expired and near-expiry stock moves
-            with a warning naming its date. workEffortId is the production run a staging move is for, kept in the
-            answer.</description>
+            with a warning naming its date. toAssetPoolId puts what moves in that asset pool, one of the stock's owner that
+            the user may read (POOL_UNAVAILABLE), and its reservations are checked against the pool; the same place is then
+            no refusal. workEffortId is the production run a staging move is for, kept in the answer.</description>
         <in-parameters>
             <parameter name="operationKey" required="true"><description>The client's operation id (a scan id or a form's
                 operation id), at most 200 characters; scoped by user and operation type.</description></parameter>
@@ -108,6 +109,7 @@ along with this software (see the LICENSE.md file). If not, see
                 plan).</description></parameter>
             <parameter name="fromLocationSeqId"/>
             <parameter name="fromContainerId"/>
+            <parameter name="toAssetPoolId"><description>Empty keeps the asset's pool.</description></parameter>
             <parameter name="assetReservationId"><description>A reservation on the asset that moves with the quantity (a
                 pick-face move of reserved stock, PickLocationMoves; impl-warehouse P11); another asset's is
                 RECORD_UNAVAILABLE.</description></parameter>
@@ -122,7 +124,8 @@ along with this software (see the LICENSE.md file). If not, see
             <set field="posting" from="ec.resource.script('component://mr-mantle/service/mantle/shipment/StockPosting.js')"/>
             <!-- 1. permission and operation key: a retry answers the first move before any other check -->
             <set field="begun" from="posting.begin(context, 'StockMove', 'STOCK_MOVE', ['assetId', 'quantity',
-                    'toLocationSeqId', 'toContainerId', 'toFacilityId', 'reason', 'workEffortId', 'assetReservationId'])"/>
+                    'toLocationSeqId', 'toContainerId', 'toFacilityId', 'reason', 'workEffortId', 'assetReservationId',
+                    'toAssetPoolId'])"/>
             <if condition="begun.previous">
                 <set field="result" from="begun.previous"/>
                 <return/>
@@ -136,7 +139,7 @@ along with this software (see the LICENSE.md file). If not, see
             <if condition="assetReservationId">
                 <entity-find-one entity-name="mantle.product.issuance.AssetReservation" value-field="movedReservation"
                         disable-authz="true"/>
-                <if condition="movedReservation?.assetId != assetId">
+                <if condition="(movedReservation?.assetId ?? null) !== assetId">
                     <return error="true"
                             message="RECORD_UNAVAILABLE: Reservation ${assetReservationId} is not on asset ${assetId}"/>
                 </if>
@@ -144,15 +147,17 @@ along with this software (see the LICENSE.md file). If not, see
             <set field="result" from="posting.settled(begun.op)"/>
             <if condition="result"><return/></if>
             <!-- a planned move from a place: the asset is still there (SOURCE_MOVED) -->
-            <if condition="checkSource &amp;&amp; ((asset.locationSeqId || null) != (fromLocationSeqId || null)
-                    || (asset.containerId || null) != (fromContainerId || null))">
+            <if condition="checkSource &amp;&amp; ((asset.locationSeqId || null) !== (fromLocationSeqId || null)
+                    || (asset.containerId || null) !== (fromContainerId || null))">
                 <return error="true" message="SOURCE_MOVED: Asset ${assetId} is no longer where the move was planned from (${fromContainerId || fromLocationSeqId || 'no location'})"/>
             </if>
             <!-- 3. the destination: the same facility, one owner in a container, open, and the status it gives -->
             <set field="target" from="posting.destination(userScope, asset.facilityId, {toLocationSeqId: toLocationSeqId,
                     toContainerId: toContainerId, toFacilityId: toFacilityId, ownerPartyId: asset.ownerPartyId})"/>
-            <if condition="target.locationSeqId == asset.locationSeqId &amp;&amp;
-                    (target.containerId || null) == (asset.containerId || null)">
+            <set field="poolAfter" from="toAssetPoolId ? ec.resource.script('component://mr-mantle/service/mantle/product/AssetPools.js')
+                    .poolFor(toAssetPoolId, asset.ownerPartyId) : (asset.assetPoolId || null)"/>
+            <if condition="poolAfter === (asset.assetPoolId || null) &amp;&amp; target.locationSeqId === asset.locationSeqId &amp;&amp;
+                    (target.containerId || null) === (asset.containerId || null)">
                 <return error="true" message="SAME_LOCATION: Asset ${assetId} is already at ${target.locationSeqId}"/>
             </if>
             <!-- 4. status and expiry: held stock stays held, a status changes only by a flow; expiry is a warning -->
@@ -162,7 +167,7 @@ along with this software (see the LICENSE.md file). If not, see
             <set field="moveQuantity" from="quantity ?? asset.quantityOnHandTotal"/>
             <service-call name="mantle.product.AssetServices.move#Asset" disable-authz="true" out-map="moved"
                     in-map="{assetId:assetId, facilityId:asset.facilityId, locationSeqId:target.locationSeqId,
-                        containerId:target.containerId, assetPoolId:asset.assetPoolId, quantity:moveQuantity,
+                        containerId:target.containerId, assetPoolId:poolAfter, quantity:moveQuantity,
                         moveAssetReservationId:assetReservationId || null}"/>
             <set field="toAssetId" from="moved.newAssetId || assetId"/>
             <set field="reservationsChecked" from="posting.recheckReservations(toAssetId)"/>
@@ -171,9 +176,9 @@ along with this software (see the LICENSE.md file). If not, see
                     {resultCode: 'MOVED', assetId: assetId, toAssetId: toAssetId, productId: asset.productId,
                         quantity: String(moveQuantity), facilityId: asset.facilityId,
                         fromLocationSeqId: asset.locationSeqId || null, toLocationSeqId: target.locationSeqId,
-                        toContainerId: target.containerId, fromStatusId: asset.statusId, statusId: statusAfter,
-                        reservationsChecked: reservationsChecked, warnings: warnings, reason: reason || null,
-                        workEffortId: workEffortId || null, assetReservationId: assetReservationId || null})"/>
+                        toContainerId: target.containerId, toAssetPoolId: poolAfter, fromStatusId: asset.statusId,
+                        statusId: statusAfter, reservationsChecked: reservationsChecked, warnings: warnings,
+                        reason: reason || null, workEffortId: workEffortId || null, assetReservationId: assetReservationId || null})"/>
         </actions>
     </service>
     <service verb="move" noun="ProductStock" allow-remote="false">
@@ -184,7 +189,13 @@ along with this software (see the LICENSE.md file). If not, see
             the same plan and each move answers its first result: the quantity moves once. A different request under the key
             is OPERATION_KEY_CONFLICT. Requires STOCK_MOVE (PERMISSION_DENIED); refuses a facility outside the user's
             (RECORD_UNAVAILABLE), no quantity (QUANTITY_INVALID), no destination (DESTINATION_REQUIRED) and no stock there
-            (NO_STOCK). An asset that cannot move is named with its reason in results.</description>
+            (NO_STOCK). An asset that cannot move is named with its reason in results. newContainerSerialNumber makes a
+            container with that serial number at toLocationSeqId, once with the plan, and moves into it (refused with a
+            toContainerId, CONTAINER_CHOICE, and for a number a container has, SERIAL_DUPLICATE, unless that one is at
+            toLocationSeqId, no asset is in it and no shipment still to go out has it as its pickContainerId, as after a move
+            that moved nothing: it is used); a closed location is refused before anything is made (LOCATION_CLOSED);
+            toAssetPoolId puts what moves in that pool, as move#Stock does, and is refused before anything is made when the
+            stock is of none of the pool's owner (POOL_UNAVAILABLE).</description>
         <in-parameters>
             <parameter name="operationKey" required="true"/>
             <parameter name="facilityId" required="true"/>
@@ -196,9 +207,15 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="lotId"/>
             <parameter name="toLocationSeqId"/>
             <parameter name="toContainerId"/>
+            <parameter name="newContainerSerialNumber"/>
+            <parameter name="containerTypeEnumId" default-value="CtBinShelf"><description>The type of the container
+                made.</description></parameter>
+            <parameter name="toAssetPoolId"/>
             <parameter name="reason"/>
         </in-parameters>
         <out-parameters>
+            <parameter name="newContainerId"><description>The container of newContainerSerialNumber.</description></parameter>
+            <parameter name="containerMade" type="Boolean"><description>Whether it was made for this move.</description></parameter>
             <parameter name="plan" type="List"><description>Each assetId and its quantity</description></parameter>
             <parameter name="shortQuantity"><description>What the stock there did not cover</description></parameter>
             <parameter name="results" type="List"><description>Per asset: key (the assetId), ok, resultCode and result, or
@@ -303,7 +320,7 @@ along with this software (see the LICENSE.md file). If not, see
                 <return error="true" message="STATUS_INVALID: Stock is held, released or quarantined, not set to ${statusId}"/>
             </if>
             <set field="reason" from="reason ? String(reason).trim() : null"/>
-            <if condition="!reason &amp;&amp; statusId != 'AstAvailable'">
+            <if condition="!reason &amp;&amp; statusId !== 'AstAvailable'">
                 <return error="true" message="REASON_REQUIRED: Give the reason the stock is held"/>
             </if>
             <!-- 2. the asset, locked, in the user's facilities; then the operation once more -->
@@ -320,7 +337,7 @@ along with this software (see the LICENSE.md file). If not, see
                 <return error="true" message="RECORD_CHANGED: Asset ${assetId} was changed by someone else; open it again"/>
             </if>
             <!-- 3. the status: from available or held only; held stock is released by its inspection -->
-            <if condition="asset.statusId == statusId">
+            <if condition="asset.statusId === statusId">
                 <return error="true" message="SAME_STATUS: Asset ${assetId} is already ${statusId}"/>
             </if>
             <if condition="posting.heldStatuses.includes(asset.statusId)">
@@ -429,21 +446,21 @@ along with this software (see the LICENSE.md file). If not, see
             <set field="home" from="posting.facility(userScope, asset.facilityId)"/>
             <set field="result" from="posting.settled(begun.op)"/>
             <if condition="result"><return/></if>
-            <if condition="asset.containerId == containerId">
+            <if condition="asset.containerId === containerId">
                 <return error="true" message="ALREADY_IN_CONTAINER: Asset ${assetId} is already in container ${containerId}"/>
             </if>
             <if condition="asset.containerId">
                 <return error="true"
                         message="IN_OTHER_CONTAINER: Asset ${assetId} is in container ${asset.containerId}; remove it first"/>
             </if>
-            <if condition="box.facilityId != asset.facilityId || (box.locationSeqId || null) != (asset.locationSeqId || null)">
+            <if condition="box.facilityId !== asset.facilityId || (box.locationSeqId || null) !== (asset.locationSeqId || null)">
                 <set field="awayText" from="'Asset ' + assetId + ' is at ' + (asset.locationSeqId || 'no location') +
                         ', container ' + containerId + ' at ' + (box.locationSeqId || 'no location') + '; move it there first'"/>
                 <return error="true" message="ASSET_AWAY_FROM_CONTAINER: ${awayText}"/>
             </if>
             <set field="target" from="posting.destination(userScope, asset.facilityId, {toContainerId: containerId,
                     ownerPartyId: asset.ownerPartyId})"/>
-            <if condition="posting.keepHeld(asset, target) != asset.statusId">
+            <if condition="posting.keepHeld(asset, target) !== asset.statusId">
                 <return error="true" message="STATUS_CHANGE: Asset ${assetId} would change status; move it instead"/>
             </if>
             <set field="moveQuantity" from="quantity ?? asset.quantityOnHandTotal"/>
@@ -488,7 +505,7 @@ along with this software (see the LICENSE.md file). If not, see
             </if>
             <set field="target"
                     from="posting.destination(userScope, asset.facilityId, {toLocationSeqId: asset.locationSeqId})"/>
-            <if condition="posting.keepHeld(asset, target) != asset.statusId">
+            <if condition="posting.keepHeld(asset, target) !== asset.statusId">
                 <return error="true" message="STATUS_CHANGE: Asset ${assetId} would change status; move it instead"/>
             </if>
             <set field="moveQuantity" from="quantity ?? asset.quantityOnHandTotal"/>
@@ -541,7 +558,7 @@ along with this software (see the LICENSE.md file). If not, see
             <if condition="result"><return/></if>
             <set field="target" from="posting.destination(userScope, box.facilityId,
                     {toLocationSeqId: toLocationSeqId, toFacilityId: toFacilityId})"/>
-            <if condition="target.locationSeqId == box.locationSeqId">
+            <if condition="target.locationSeqId === box.locationSeqId">
                 <return error="true" message="SAME_LOCATION: Container ${containerId} is already at ${target.locationSeqId}"/>
             </if>
             <!-- every content line checked before anything moves -->
@@ -605,7 +622,7 @@ along with this software (see the LICENSE.md file). If not, see
             <set field="home" from="posting.facility(posting.scope(), facilityId)"/>
             <service-call name="mantle.facility.WarehousePolicyServices.preview#FacilityReservations" out-map="preview"
                     in-map="{facilityId:facilityId, productId:productId || null}"/>
-            <if condition="preview.previewFingerprint != previewFingerprint">
+            <if condition="preview.previewFingerprint !== previewFingerprint">
                 <return error="true" message="PREVIEW_CHANGED: The reservations changed since the check; check them again"/>
             </if>
             <script><![CDATA[
@@ -732,7 +749,7 @@ along with this software (see the LICENSE.md file). If not, see
                             quantity:pickQuantity, insufficientQtyWarn:false}"/>
                 <else><set field="picked" from="picking.pickTransfer(sh, src, pickAssets, pickQuantity, containerId)"/></else>
             </if>
-            <if condition="picking.number(picked.quantityPicked) != pickQuantity">
+            <if condition="picking.number(picked.quantityPicked) !== pickQuantity">
                 <return error="true" message="NOT_RESERVED_HERE: Only ${picked.quantityPicked} of ${pickQuantity} could be
                         picked on line ${shipmentItemSourceId}"/>
             </if>
@@ -977,10 +994,10 @@ along with this software (see the LICENSE.md file). If not, see
             <set field="result" from="posting.settled(begun.op)"/>
             <if condition="result"><return/></if>
             <script>ec.resource.script('component://mr-mantle/service/mantle/shipment/ShipmentSources.js').requireOutgoing(orderPart)</script>
-            <if condition="orderHeader.statusId == 'OrderHold' || orderPart.statusId == 'OrderHold'">
+            <if condition="orderHeader.statusId === 'OrderHold' || orderPart.statusId === 'OrderHold'">
                 <return error="true" message="ORDER_HELD: Order ${orderId} is on hold and gets no new shipment"/>
             </if>
-            <if condition="orderPart.statusId != 'OrderApproved'">
+            <if condition="orderPart.statusId !== 'OrderApproved'">
                 <return error="true" message="NOT_APPROVED: Order ${orderId} part ${orderPartSeqId} is not approved"/>
             </if>
             <service-call name="mantle.shipment.ShipmentServices.create#OrderPartShipment" disable-authz="true"
@@ -1120,11 +1137,11 @@ along with this software (see the LICENSE.md file). If not, see
             <entity-find-one entity-name="moqui.basic.Enumeration" value-field="reason" cache="true">
                 <field-map field-name="enumId" from="varianceReasonEnumId"/>
             </entity-find-one>
-            <if condition="reason?.enumTypeId != 'InventoryVarianceReason'">
+            <if condition="reason?.enumTypeId !== 'InventoryVarianceReason'">
                 <return error="true" message="REASON_INVALID: ${varianceReasonEnumId} is not an inventory variance reason"/>
             </if>
             <!-- waste leaves by scrap#Asset, which takes free stock only and marks its PhysicalInventory (WH-SCRAP) -->
-            <if condition="reason.enumCode == 'scrap'">
+            <if condition="reason.enumCode === 'scrap'">
                 <return error="true" message="REASON_INVALID: ${varianceReasonEnumId} is a scrap reason; use Scrap"/>
             </if>
             <!-- 2. the bucket's assets locked by id, in a facility of the user's organizations; the operation once more -->
@@ -1136,7 +1153,7 @@ along with this software (see the LICENSE.md file). If not, see
             <set field="result" from="posting.settled(begun.op)"/>
             <if condition="result"><return/></if>
             <!-- 3. still as previewed; 4. the fiscal period of the effective date open for each organization it posts to -->
-            <if condition="adjustment.fingerprint != previewFingerprint">
+            <if condition="adjustment.fingerprint !== previewFingerprint">
                 <return error="true" message="PREVIEW_CHANGED: The stock changed since the preview; preview again"/>
             </if>
             <script>posting.period(adjustments.postingOrganizations(adjustment), bucket.date)</script>
@@ -1159,8 +1176,8 @@ along with this software (see the LICENSE.md file). If not, see
             <service-call name="mantle.product.AssetServices.record#PhysicalInventoryChange" disable-authz="true"
                     in-map="{productId:bucket.productId, facilityId:bucket.facilityId, locationSeqId:bucket.location.value,
                         lotId:bucket.lot.value, ownerPartyId:bucket.ownerPartyId, assetPoolId:bucket.assetPoolId,
-                        statusId:bucket.statusId, strictLocation:bucket.location.scope == 'none',
-                        strictLot:bucket.lot.scope == 'none', physicalInventoryId:created.physicalInventoryId,
+                        statusId:bucket.statusId, strictLocation:bucket.location.scope === 'none',
+                        strictLot:bucket.lot.scope === 'none', physicalInventoryId:created.physicalInventoryId,
                         physicalInventoryDate:bucket.date, varianceReasonEnumId:varianceReasonEnumId, comments:comments,
                         quantityChange:adjustment.change, assetList:adjustments.changeOrder(adjustment.assets)}"/>
             <entity-find entity-name="mantle.product.asset.AssetDetail" list="details" disable-authz="true">
@@ -1231,8 +1248,8 @@ along with this software (see the LICENSE.md file). If not, see
             <entity-find-one entity-name="moqui.basic.Enumeration" value-field="reason" cache="true">
                 <field-map field-name="enumId" from="varianceReasonEnumId"/>
             </entity-find-one>
-            <if condition="reason?.enumTypeId != 'InventoryVarianceReason' || !(reason.enumCode == 'scrap'
-                    || reason.enumId == 'InVrDamaged')">
+            <if condition="reason?.enumTypeId !== 'InventoryVarianceReason' || !(reason.enumCode === 'scrap'
+                    || reason.enumId === 'InVrDamaged')">
                 <return error="true" message="REASON_INVALID: Scrap with a scrap, expired or damaged reason"/>
             </if>
             <if condition="posting.heldStatuses.includes(asset.statusId)">
@@ -1260,7 +1277,7 @@ along with this software (see the LICENSE.md file). If not, see
             <if condition="toLocationSeqId">
                 <set field="target"
                         from="posting.destination(userScope, asset.facilityId, {toLocationSeqId: toLocationSeqId})"/>
-                <if condition="target.locationTypeEnumId != 'FltMorgue'">
+                <if condition="target.locationTypeEnumId !== 'FltMorgue'">
                     <return error="true" message="LOCATION_NOT_MORGUE: Location ${toLocationSeqId} is not a morgue location"/>
                 </if>
                 <set field="statusAfter" from="posting.keepHeld(asset, target)"/>
@@ -1268,7 +1285,7 @@ along with this software (see the LICENSE.md file). If not, see
             <set field="warnings" from="posting.expiryWarnings(assetId)"/>
             <script>posting.period([asset.ownerPartyId || home.ownerPartyId], ec.user.nowTimestamp)</script>
             <set field="scrappedAssetId" from="assetId"/>
-            <if condition="target &amp;&amp; target.locationSeqId != asset.locationSeqId">
+            <if condition="target &amp;&amp; target.locationSeqId !== asset.locationSeqId">
                 <service-call name="mantle.product.AssetServices.move#Asset" disable-authz="true" out-map="moved"
                         in-map="{assetId:assetId, facilityId:asset.facilityId, locationSeqId:target.locationSeqId,
                             assetPoolId:asset.assetPoolId, quantity:scrapQuantity}"/>
@@ -1415,7 +1432,7 @@ along with this software (see the LICENSE.md file). If not, see
             repack contents into packs, by Products' packaging through resolve#ScannedProduct), the target product and
             quantity, the lot carried and, for a user with ACCOUNTING_VIEW, the unit cost carried (the issued cost divided
             by the target quantity). Refuses as repack#Asset: STOCK_MOVE, the user's facilities, the stock and its
-            quantity, no packaging between the products (PACK_UNDEFINED), a repack that is not whole packs
+            quantity, stock that is held, reserved or another organization's, no packaging between the products (PACK_UNDEFINED), a repack that is not whole packs
             (QUANTITY_NOT_WHOLE_PACKS).</description>
         <in-parameters>
             <parameter name="assetId" required="true"/>
@@ -1434,7 +1451,9 @@ along with this software (see the LICENSE.md file). If not, see
                     from="ec.resource.script('component://mr-mantle/service/mantle/shipment/StockAdjustments.js')"/>
             <script>posting.requirePermission('STOCK_MOVE')</script>
             <!-- a read: the asset is not locked -->
-            <set field="asset" from="posting.stock(posting.scope(), assetId, quantity, false)"/>
+            <set field="userScope" from="posting.scope()"/>
+            <set field="asset" from="posting.stock(userScope, assetId, quantity, false)"/>
+            <script>adjustments.requireRepack(asset, posting.facility(userScope, asset.facilityId), quantity)</script>
             <set field="conversion" from="adjustments.repackPlan(asset, targetProductId, quantity)"/>
             <set field="costIncluded" from="ec.resource.script('component://mr-mantle/service/mantle/product/ProductAccess.js')
                     .has('ACCOUNTING_VIEW')"/>
@@ -1465,7 +1484,8 @@ along with this software (see the LICENSE.md file). If not, see
             received apart at the remainder's cost, so the receipts carry the issued value exactly. Refuses without
             STOCK_MOVE (PERMISSION_DENIED); as move#Stock: the user's facilities, the stock and quantity, a closed or
             missing location, a status change with
-            no flow (HELD_STOCK); stock that is not available or on hold (HELD_STOCK); stock with no owner (OWNER_REQUIRED);
+            no flow (HELD_STOCK); stock that is not available or on hold (HELD_STOCK); stock with no owner (OWNER_REQUIRED) and
+            another internal organization's that the facility does not share (OTHER_OWNER);
             stock that is not free to issue (RESERVED_STOCK); no packaging between the products (PACK_UNDEFINED); not whole packs
             (QUANTITY_NOT_WHOLE_PACKS); a closed fiscal period today (PERIOD_CLOSED).</description>
         <in-parameters>
@@ -1499,19 +1519,7 @@ along with this software (see the LICENSE.md file). If not, see
             <set field="home" from="posting.facility(userScope, asset.facilityId)"/>
             <set field="result" from="posting.settled(begun.op)"/>
             <if condition="result"><return/></if>
-            <!-- only stock free of holds: quarantined, morgue or defective stock would come out of the work effort held,
-                with no inspection to release it -->
-            <if condition="!['AstAvailable', 'AstOnHold'].includes(asset.statusId)">
-                <return error="true"
-                        message="HELD_STOCK: Asset ${assetId} is ${asset.statusId}; only available stock is repacked"/>
-            </if>
-            <if condition="!asset.ownerPartyId">
-                <return error="true" message="OWNER_REQUIRED: Asset ${assetId} has no owner, so its work effort would have none"/>
-            </if>
-            <if condition="toDecimal(quantity).compare(toDecimal(asset.availableToPromiseTotal ?? 0)) &gt; 0">
-                <set field="freeText" from="String(toDecimal(asset.availableToPromiseTotal ?? 0).toNumber())"/>
-                <return error="true" message="RESERVED_STOCK: Only ${freeText} of asset ${assetId} is free to repack"/>
-            </if>
+            <script>adjustments.requireRepack(asset, home, quantity)</script>
             <set field="conversion" from="adjustments.repackPlan(asset, targetProductId, quantity)"/>
             <set field="target" from="posting.destination(userScope, asset.facilityId,
                     {toLocationSeqId: toLocationSeqId || asset.locationSeqId})"/>
@@ -1522,7 +1530,7 @@ along with this software (see the LICENSE.md file). If not, see
             <service-call name="create#mantle.work.effort.WorkEffort" disable-authz="true" out-map="effort"
                     in-map="{workEffortTypeEnumId:'WetTask', purposeEnumId:'WepAssembling', statusId:'WeInProgress',
                         ownerPartyId:asset.ownerPartyId, facilityId:asset.facilityId,
-                        workEffortName:(conversion.direction == 'unpack' ? 'Unpack ' : 'Repack ') + assetId,
+                        workEffortName:(conversion.direction === 'unpack' ? 'Unpack ' : 'Repack ') + assetId,
                         description:reason || null, actualStartDate:ec.user.nowTimestamp}"/>
             <service-call name="mantle.product.AssetServices.issue#AssetToWorkEffort" disable-authz="true"
                     in-map="{assetId:assetId, workEffortId:effort.workEffortId, quantity:quantity, noConsumeProduct:'add',
@@ -1554,7 +1562,7 @@ along with this software (see the LICENSE.md file). If not, see
                             acquireCostUomId:asset.acquireCostUomId, workEffortId:effort.workEffortId}"/>
                 <service-call name="update#mantle.product.receipt.AssetReceipt" disable-authz="true"
                         in-map="{assetReceiptId:received.assetReceiptId, sourceAssetIssuanceId:assetIssuanceId,
-                            enteredQuantity:quantity, appliedConversionFactor:conversion.direction == 'unpack'
+                            enteredQuantity:quantity, appliedConversionFactor:conversion.direction === 'unpack'
                                 ? conversion.factor : toDecimal(1).divide(conversion.factor, 6, 'HALF_UP')}"/>
                 <script>receipts.push({assetId: received.assetId, assetReceiptId: received.assetReceiptId,
                     quantity: String(line.quantity.toNumber())})</script>
@@ -1689,7 +1697,7 @@ along with this software (see the LICENSE.md file). If not, see
             <script><![CDATA[
                 const purchase = ec.resource.script('component://mr-mantle/service/mantle/order/PurchaseRemainders.js')
                 const lib = ec.resource.script('component://mr-mantle/service/mantle/ledger/EntityLib.js')
-                const dec = value => toDecimal(value ?? 0)
+                const {dec} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
                 // one lock order (P7 review B1): the open receipts by id first, found without locks, then the parts
                 const receiptIds = [...new Set(Array.from(parts).map(part => receiving.openReceipt(orderId,
                     part.orderPartSeqId, null)).filter(Boolean))].sort()
@@ -1862,7 +1870,7 @@ along with this software (see the LICENSE.md file). If not, see
                 <return error="true" message="NOTHING_TO_RECEIVE: Receipt ${shipmentId} has nothing left to receive"/>
             </if>
             <set field="tracked" from="open.filter(row =&gt; {const policy = receiving.policyOf(recv.facilityId,
-                    row.productId).tracking; return policy.lotRequired == 'Y' || policy.serialRequired == 'Y'})
+                    row.productId).tracking; return policy.lotRequired === 'Y' || policy.serialRequired === 'Y'})
                     .map(row =&gt; row.productId)"/>
             <if condition="tracked.length">
                 <set field="trackedText" from="tracked.join(', ')"/>
@@ -2036,14 +2044,14 @@ along with this software (see the LICENSE.md file). If not, see
             <set field="orders" from="[]"/>
             <set field="backorders" from="[]"/>
             <if condition="open.length">
-                <if condition="choice == 'close'">
+                <if condition="choice === 'close'">
                     <then><set field="orders" from="receiving.closeRemainders(userScope, recv, open, reason.trim())"/></then>
                     <else><set field="backorders" from="receiving.backorderRemainders(recv, open, begun.op.clientKey)"/></else>
                 </if>
             </if>
             <!-- only then the delivery; a receipt the close cancelled (nothing received) is not delivered -->
             <entity-find-one entity-name="mantle.shipment.Shipment" value-field="after" disable-authz="true"/>
-            <set field="delivered" from="after.statusId != 'ShipCancelled'"/>
+            <set field="delivered" from="after.statusId !== 'ShipCancelled'"/>
             <if condition="delivered">
                 <service-call name="mantle.shipment.ShipmentServices.deliver#Shipment" disable-authz="true"
                         in-map="{shipmentId:shipmentId}"/>
@@ -2051,12 +2059,12 @@ along with this software (see the LICENSE.md file). If not, see
             <set field="lineRows" from="lines.map(row =&gt; ({productId: row.productId, expected: receiving.text(row.expected),
                     received: receiving.text(row.received), remaining: receiving.text(row.remaining)}))"/>
             <if condition="open.length">
-                <script>receiving.notifyException(recv, choice == 'close' ? 'CLOSED' : 'BACKORDERED',
-                    {reason: reason.trim(), lines: lineRows.filter(row =&gt; row.remaining != '0')})</script>
+                <script>receiving.notifyException(recv, choice === 'close' ? 'CLOSED' : 'BACKORDERED',
+                    {reason: reason.trim(), lines: lineRows.filter(row =&gt; String(row.remaining) !== '0')})</script>
             </if>
             <entity-find-one entity-name="mantle.shipment.Shipment" value-field="final" disable-authz="true"/>
             <set field="result" from="posting.complete(begun.op, recv.facility.ownerPartyId, 'mantle.shipment.Shipment',
-                    shipmentId, {resultCode: choice == 'close' ? 'CLOSED' : 'BACKORDERED', shipmentId: shipmentId,
+                    shipmentId, {resultCode: choice === 'close' ? 'CLOSED' : 'BACKORDERED', shipmentId: shipmentId,
                         choice: choice, reason: reason.trim(), lines: lineRows, orders: orders, backorders: backorders,
                         delivered: delivered, shipmentStatusId: final.statusId})"/>
         </actions>
@@ -2157,7 +2165,7 @@ along with this software (see the LICENSE.md file). If not, see
             <set field="toAssetId" from="moved.newAssetId || assetId"/>
             <entity-find-one entity-name="mantle.product.asset.Asset" value-field="movedAsset" disable-authz="true">
                 <field-map field-name="assetId" from="toAssetId"/></entity-find-one>
-            <if condition="statusAfter &amp;&amp; movedAsset.statusId != statusAfter">
+            <if condition="statusAfter &amp;&amp; movedAsset.statusId !== statusAfter">
                 <service-call name="update#mantle.product.asset.Asset" disable-authz="true"
                         in-map="{assetId:toAssetId, statusId:statusAfter}"/>
             </if>
@@ -2691,7 +2699,7 @@ along with this software (see the LICENSE.md file). If not, see
             <if condition="result"><return/></if>
             <set field="plannedRows" from="transfers.allocationRows(req, context)"/>
             <set field="allocations" from="[]"/>
-            <if condition="fromFacilityId == req.facility.facilityId">
+            <if condition="fromFacilityId === req.facility.facilityId">
                 <then>
                     <!-- within the facility: each row a guarded move of the named asset, its own operation -->
                     <set field="kind" value="move"/>
@@ -2703,12 +2711,12 @@ along with this software (see the LICENSE.md file). If not, see
                         </if>
                         <entity-find-one entity-name="mantle.product.asset.Asset" value-field="rowAsset" disable-authz="true">
                             <field-map field-name="assetId" from="plannedRow.assetId"/></entity-find-one>
-                        <if condition="rowAsset?.productId != plannedRow.item.productId">
+                        <if condition="(rowAsset?.productId ?? null) !== plannedRow.item.productId">
                             <return error="true" message="PRODUCT_MISMATCH: Asset ${plannedRow.assetId} is not
                                     ${plannedRow.item.productId}"/>
                         </if>
                         <!-- the stock is at the request's facility (P15 review A1); move#Stock refuses another facility too -->
-                        <if condition="rowAsset.facilityId != req.facility.facilityId">
+                        <if condition="rowAsset.facilityId !== req.facility.facilityId">
                             <return error="true" message="OTHER_FACILITY: Asset ${plannedRow.assetId} is not at
                                     ${req.facility.facilityId}; stock from another facility comes on a transfer"/>
                         </if>
@@ -2826,7 +2834,7 @@ along with this software (see the LICENSE.md file). If not, see
             </then><else-if condition="componentPack">
                 <set field="packQuantity" from="packing.quantityToPack(Number.MAX_VALUE, quantity, packProductId)"/>
             </else-if><else-if condition="packProductId">
-                <set field="productLines" from="packing.linesOf(sh).filter(line =&gt; line.productId == packProductId)"/>
+                <set field="productLines" from="packing.linesOf(sh).filter(line =&gt; line.productId === packProductId)"/>
                 <if condition="!productLines.length">
                     <return error="true" message="NOT_ON_SHIPMENT: Product ${packProductId} is not on shipment ${shipmentId}"/>
                 </if>
@@ -2982,7 +2990,7 @@ along with this software (see the LICENSE.md file). If not, see
             <set field="userScope" from="posting.scope()"/>
             <set field="sh" from="picking.shipmentOf(userScope, shipmentId)"/>
             <script>packing.requirePackable(sh)</script>
-            <set field="pkg" from="action == 'create' ? null : packing.packageOf(sh, shipmentPackageSeqId)"/>
+            <set field="pkg" from="action === 'create' ? null : packing.packageOf(sh, shipmentPackageSeqId)"/>
             <set field="box" from="packing.boxTypeOf(sh, shipmentBoxTypeId || null)"/>
             <if condition="weight != null &amp;&amp; toDecimal(weight).compare(0) &lt; 0">
                 <return error="true" message="WEIGHT_INVALID: A weight is not below zero"/>
@@ -2992,14 +3000,14 @@ along with this software (see the LICENSE.md file). If not, see
             <set field="warnings" from="[]"/>
             <set field="seqId" from="pkg?.shipmentPackageSeqId || null"/>
             <set field="movedTo" from="null"/>
-            <if condition="action == 'create'">
+            <if condition="action === 'create'">
                 <service-call name="mantle.shipment.ShipmentServices.create#ShipmentPackage" disable-authz="true"
                         out-map="created" in-map="{shipmentId:shipmentId, shipmentBoxTypeId:box?.shipmentBoxTypeId || null,
                             weight:weight, weightUomId:weightUomId || box?.weightUomId || null}"/>
                 <set field="seqId" from="created.shipmentPackageSeqId"/>
                 <set field="resultCode" value="CREATED"/>
             </if>
-            <if condition="action == 'weigh'">
+            <if condition="action === 'weigh'">
                 <!-- why it cannot be weighed: the messages get#ShipmentPackageWeight adds, not the request's earlier ones -->
                 <set field="messagesBefore" from="Array.from(ec.message.messageInfos || []).length"/>
                 <service-call name="mantle.shipment.ShipmentServices.get#ShipmentPackageWeight" disable-authz="true"
@@ -3014,15 +3022,15 @@ along with this software (see the LICENSE.md file). If not, see
                 <set field="weight" from="weighed.weight"/>
                 <set field="weightUomId" from="weighed.weightUomId"/>
             </if>
-            <if condition="action == 'update' || action == 'weigh'">
+            <if condition="action === 'update' || action === 'weigh'">
                 <set field="changes" from="Object.fromEntries([['shipmentBoxTypeId', box?.shipmentBoxTypeId],
                         ['weight', weight], ['weightUomId', weightUomId || (box ? box.weightUomId : null)]]
                         .filter(entry =&gt; entry[1] != null))"/>
                 <service-call name="update#mantle.shipment.ShipmentPackage" disable-authz="true"
                         in-map="Object.assign({shipmentId:shipmentId, shipmentPackageSeqId:seqId}, changes)"/>
-                <set field="resultCode" from="action == 'weigh' ? 'WEIGHED' : 'UPDATED'"/>
+                <set field="resultCode" from="action === 'weigh' ? 'WEIGHED' : 'UPDATED'"/>
             </if>
-            <if condition="action == 'delete'">
+            <if condition="action === 'delete'">
                 <if condition="packing.contentsOf(shipmentId, seqId).length">
                     <return error="true" message="PACKAGE_NOT_EMPTY: Package ${seqId} is not empty; move its contents first"/>
                 </if>
@@ -3030,8 +3038,8 @@ along with this software (see the LICENSE.md file). If not, see
                         in-map="{shipmentId:shipmentId, shipmentPackageSeqId:seqId}"/>
                 <set field="resultCode" value="DELETED"/>
             </if>
-            <if condition="action == 'move'">
-                <set field="content" from="packing.contentsOf(shipmentId, seqId).find(row =&gt; row.productId == productId)"/>
+            <if condition="action === 'move'">
+                <set field="content" from="packing.contentsOf(shipmentId, seqId).find(row =&gt; row.productId === productId)"/>
                 <set field="held" from="packing.number(content?.quantity)"/>
                 <set field="moveQuantity" from="quantity == null ? held : packing.number(quantity)"/>
                 <if condition="!(moveQuantity &gt; 0) || moveQuantity &gt; held">
@@ -3039,7 +3047,7 @@ along with this software (see the LICENSE.md file). If not, see
                             ${productId}"/>
                 </if>
                 <set field="movedTo" from="toPackageSeqId ? packing.packageOf(sh, toPackageSeqId).shipmentPackageSeqId : null"/>
-                <if condition="movedTo == seqId">
+                <if condition="movedTo === seqId">
                     <return error="true" message="PACKAGE_UNAVAILABLE: Choose another package to move to"/>
                 </if>
                 <service-call name="mantle.shipment.ShipmentServices.update#ShipmentPackageContent" disable-authz="true"
@@ -3052,7 +3060,7 @@ along with this software (see the LICENSE.md file). If not, see
                 <set field="resultCode" value="MOVED"/>
             </if>
             <!-- a weight above the box type's maximum warns -->
-            <set field="stored" from="action == 'delete' ? null : ec.entity.find('mantle.shipment.ShipmentPackage')
+            <set field="stored" from="action === 'delete' ? null : ec.entity.find('mantle.shipment.ShipmentPackage')
                     .condition('shipmentId', shipmentId).condition('shipmentPackageSeqId', seqId).disableAuthz().one()"/>
             <set field="storedBox" from="stored?.shipmentBoxTypeId ? ec.entity.find('mantle.shipment.ShipmentBoxType')
                     .condition('shipmentBoxTypeId', stored.shipmentBoxTypeId).disableAuthz().one() : null"/>
@@ -3112,7 +3120,7 @@ along with this software (see the LICENSE.md file). If not, see
             <service-call name="mantle.shipment.ShipmentServices.complete#ShipmentPack" disable-authz="true"
                     in-map="{shipmentId:shipmentId, getLabels:false, getReturnLabels:false}"/>
             <entity-find-one entity-name="mantle.shipment.Shipment" value-field="packedShipment" disable-authz="true"/>
-            <if condition="packedShipment.statusId != 'ShipPacked'">
+            <if condition="packedShipment.statusId !== 'ShipPacked'">
                 <return error="true" message="PACK_FAILED: Shipment ${shipmentId} is ${packedShipment.statusId}, not packed"/>
             </if>
             <set field="result" from="posting.complete(begun.op, sh.facility.ownerPartyId, 'mantle.shipment.Shipment',
@@ -3639,11 +3647,11 @@ along with this software (see the LICENSE.md file). If not, see
             </if>
             <!-- a delivery that received stock or billed is final: an incoming shipment, a return either way, and any
                 shipment whose receipts are billed -->
-            <if condition="shipment.statusId == 'ShipDelivered'">
+            <if condition="shipment.statusId === 'ShipDelivered'">
                 <entity-find-one entity-name="moqui.basic.Enumeration" value-field="shipmentType" cache="true">
                     <field-map field-name="enumId" from="shipment.shipmentTypeEnumId"/></entity-find-one>
                 <set field="receivedType" from="['ShpTpIncoming', 'ShpTpSalesReturn', 'ShpTpPurchaseReturn'].includes(shipment.shipmentTypeEnumId)
-                        || shipmentType?.parentEnumId == 'ShpTpIncoming'"/>
+                        || shipmentType?.parentEnumId === 'ShpTpIncoming'"/>
                 <entity-find-count entity-name="mantle.product.receipt.AssetReceipt" count-field="billedReceipts" disable-authz="true">
                     <econdition field-name="shipmentId"/><econdition field-name="invoiceId" operator="is-not-null"/></entity-find-count>
                 <if condition="receivedType || billedReceipts &gt; 0">
@@ -3658,7 +3666,7 @@ along with this software (see the LICENSE.md file). If not, see
             <service-call name="update#mantle.shipment.Shipment" disable-authz="true"
                     in-map="{shipmentId:shipmentId, statusId:backTo}"/>
             <set field="result" from="posting.complete(begun.op, home.ownerPartyId, 'mantle.shipment.Shipment', shipmentId,
-                    {resultCode: backTo == 'ShipPacked' ? 'UNSHIPPED' : 'UNDELIVERED', shipmentId: shipmentId,
+                    {resultCode: backTo === 'ShipPacked' ? 'UNSHIPPED' : 'UNDELIVERED', shipmentId: shipmentId,
                         fromStatusId: fromStatusId, statusId: backTo, reason: reason.trim()})"/>
         </actions>
     </service>

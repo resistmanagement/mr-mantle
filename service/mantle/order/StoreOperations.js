@@ -82,14 +82,20 @@ const attentionFilters = {
 }
 
 // ===== values =====
-const {text, enumText, statusText, rowsIn} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
-const unique = list => Array.from(new Set(list.filter(Boolean)))
+const {
+    text,
+    enumText,
+    statusText,
+    rowsIn,
+    maskedAddress,
+    unique,
+    quantityText,
+    nowMillis: nowMs
+} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const num = value =>
     value == null || value === "" ? 0 : typeof value?.toNumber === "function" ? value.toNumber() : Number(value)
 const moneyText = (value, currencyUomId) =>
     value == null ? "" : ec.l10n.formatCurrency(ec.l10n.roundCurrency(toDecimal(value), currencyUomId), currencyUomId)
-const quantityText = value => (value == null ? "" : ec.l10n.format(toDecimal(value), "#,##0.###"))
-const nowMs = () => ms(ec.user.nowTimestamp)
 const storeName = productStoreId => one(STORE, {productStoreId})?.storeName || productStoreId || ""
 function termCondition(fields, term) {
     const factory = ec.entity.conditionFactory
@@ -97,13 +103,6 @@ function termCondition(fields, term) {
         fields.map(field => factory.makeCondition(field, "contains", term).ignoreCase()),
         "or"
     )
-}
-// an email address shown to staff with its local part masked (a.....@example.com)
-function maskedAddress(address) {
-    const value = text(address)
-    const at = value.indexOf("@")
-    if (at < 1) return value ? "…" : ""
-    return value[0] + "…" + value.slice(at)
 }
 const productName = productId => {
     const product = productId ? one("mantle.product.Product", {productId}) : null
@@ -451,7 +450,7 @@ function noticesOf(productStoreId, orderId) {
 const deliveryRow = row => ({
     deliveryId: row.messageDeliveryId,
     sourceText: enumText(row.sourceEnumId),
-    toText: maskedAddress(row.toAddress),
+    toText: text(row.toAddress) ? maskedAddress(row.toAddress) : "",
     statusId: row.statusId,
     stateText: statusText(row.statusId),
     exception: deliveryExceptions.includes(row.statusId),
@@ -886,7 +885,7 @@ function findStoreCustomers(p) {
         ids = Array.from(
             find("mantle.party.PartyDetail")
                 .condition("partyId", "in", ids)
-                .condition(termCondition(["partyId", "pseudoId", "organizationName", "firstName", "lastName"], text(p.term)))
+                .condition(lib.nameCondition(["partyId", "pseudoId", "organizationName", "firstName", "lastName"], text(p.term)))
                 .selectField("partyId")
                 .list()
         ).map(row => row.partyId)
@@ -1031,16 +1030,19 @@ function customerSubscriptions(storeIds, partyId) {
 }
 
 // ===== requests =====
-// The cases of these requests in a restricted queue whose team the user is not on (request/QueueAccess.js), which only that
-// team reads: their ids. Any other case of the store is its staff's to read.
+// The cases of these requests in a restricted queue that the user may not read (request/QueueAccess.js): only its team does, and
+// once the queue has ended only the case's assignee: their ids. Any other case of the store is its staff's to read.
 function teamOnlyIds(requests) {
     const queues = ec.resource.script("component://mr-mantle/service/mantle/request/QueueAccess.js")
-    const restricted = queues.currentQueues().filter(queue => queue.visibilityEnumId === "SqvRestricted")
+    const restricted = queues.restrictedQueues()
     if (!restricted.length) return []
+    const assigneeOf = request =>
+        rows("mantle.request.RequestParty", {requestId: request.requestId, roleTypeId: "Assignee"}).find(row => lib.active(row))
+            ?.partyId
     return requests
         .filter(request => {
-            const queue = restricted.find(row => row.requestCategoryId === request.requestCategoryId)
-            return !!queue && !queues.canWork(queue, request.organizationPartyId)
+            const found = restricted.find(row => row.requestCategoryId === request.requestCategoryId)
+            return !!found && !queues.canWork(found.queue, request.organizationPartyId, assigneeOf(request))
         })
         .map(request => request.requestId)
 }
@@ -1159,16 +1161,16 @@ function storeRequest(s, requestId) {
     return request
 }
 // get#StoreRequest (RequestDetail's Commerce branch): a case of the user's stores, read only, with its conversation: what was
-// said with the customer, newest first. Its internal notes and messages (RecordNotes.js external) are read in Customer
+// said with the customer, newest first (CaseNotes.js withCustomer). Its internal notes and messages are read in Customer
 // Service, which works it.
 function getStoreRequest(p) {
     const s = scope()
     const request = storeRequest(s, p.requestId)
     const row = requestRows([request.requestId])[0]
     const eventIds = rows("mantle.request.RequestCommEvent", {requestId: request.requestId}).map(r => r.communicationEventId)
-    const recordNotes = ec.resource.script("component://mr-mantle/service/mantle/record/RecordNotes.js")
-    const events = rowsIn("mantle.party.communication.CommunicationEvent", "communicationEventId", eventIds)
-        .filter(recordNotes.external)
+    const caseNotes = ec.resource.script("component://mr-mantle/service/mantle/request/CaseNotes.js")
+    const events = caseNotes
+        .withCustomer(rowsIn("mantle.party.communication.CommunicationEvent", "communicationEventId", eventIds))
         .sort((a, b) => (ms(b.entryDate) ?? 0) - (ms(a.entryDate) ?? 0))
         .slice(0, limits.detail)
     const names = lib.partyNames(events.map(event => event.fromPartyId))
@@ -1223,7 +1225,8 @@ function addStoreOrderNote(p) {
 // ===== get#StoreWorkSummary (Home's WorkCards) =====
 // The work counts of the user's stores (or one): to approve (placed, not yet approved), payment holds, to fulfill
 // (approved, not completed), unpaid (of the recent submitted orders, computed), open carts, stuck placements and notice
-// exceptions; each card opens the scoped list. COMMERCE_VIEW; the recent orders only for COMMERCE_ORDER_VIEW.
+// exceptions; each card opens the scoped list. COMMERCE_VIEW; the recent orders only for COMMERCE_ORDER_VIEW. With only, the counts
+// named there and no recent orders.
 function getStoreWorkSummary(p) {
     const s = scope("view")
     const storeIds = storesFor(s, p.productStoreId)
@@ -1233,8 +1236,10 @@ function getStoreWorkSummary(p) {
         if (extra) query = extra(query)
         return Number(query.count())
     }
-    const counts = {}
+    const counts = {},
+        only = Array.from(p.only || [])
     const each = (key, compute) => {
+        if (only.length && !only.includes(key)) return
         try {
             counts[key] = compute()
         } catch (error) {
@@ -1267,7 +1272,7 @@ function getStoreWorkSummary(p) {
         return found.rows.length
     })
     let recentOrders = []
-    if (s.canOrders && storeIds.length) {
+    if (s.canOrders && storeIds.length && !only.length) {
         const list = Array.from(
             withoutRecurringBases(s.own(find(ORDER)))
                 .condition("productStoreId", "in", storeIds)

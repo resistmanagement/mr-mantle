@@ -13,8 +13,9 @@
 //   kind of mantle.work.CalendarDavServices, define#ProjectionOwner): admitted for a holder of MARKETING_VIEW; the same items as
 //   ICalendar event maps, read only (the kind refuses a device write).
 // - get#TodayItems: Marketing's part of the user's Today: the sends due today or sending (a reader of sends), the approvals awaiting
-//   a decision (an approver), the sends with a failed or uncertain delivery (a dispatcher) and the offers with registrations waiting
-//   for the organizer (an events manager), each with its place as a route key; one source that fails is named, the rest answered.
+//   a decision (an approver), the sends with a failed or uncertain delivery (a dispatcher), the offers with registrations waiting
+//   for the organizer and the cancelled events with open registrations (an events manager), each with its place as a route key; one
+//   source that fails is named, the rest answered.
 //
 // No recipient, address, token or attendee is part of an item: titles name a campaign, a send, an automation, a page or an event.
 const lib = ec.resource.script("component://mr-mantle/service/mantle/ledger/EntityLib.js")
@@ -52,6 +53,9 @@ const dayOf = millis => ec.l10n.format(new Date(millis), dayPattern)
 const wallOf = millis => ec.l10n.format(new Date(millis), "yyyy-MM-dd HH:mm")
 const startOfDay = day => ms(ec.l10n.parseTimestamp(day + " 00:00:00.000", "yyyy-MM-dd HH:mm:ss.SSS"))
 const addDays = (day, days) => new Date(Date.parse(day + "T12:00:00Z") + days * DAY).toISOString().substring(0, 10)
+
+const calledOffRegistrations = organizationPartyIds =>
+    ec.resource.script("component://mr-mantle/service/mantle/work/EventRegistrationsCalledOff.js").waiting(organizationPartyIds)
 
 // The caller's scope for a read of the schedule: a Marketing reader, an organization of their scope or each of them.
 function reader(p) {
@@ -171,7 +175,7 @@ const calendarSources = [
                     {
                         kind: "send",
                         key: "send|" + row.campaignSendId,
-                        title: L("Send") + ": " + (row.sendName || row.campaignSendId),
+                        title: L("Campaign send") + ": " + (row.sendName || row.campaignSendId),
                         stateText: statusName(row.statusId),
                         recordKind: "send",
                         recordId: row.campaignSendId,
@@ -339,6 +343,8 @@ const calendarSources = [
                 const event = instance.workEffort || {}
                 const seriesId = instance.seriesWorkEffortId || instance.workEffortId
                 const instanceStart = instance.recurring ? ms(instance.recurrenceStart) : null
+                // the start its offer of registration is known by (EventRegistrationOffer.occurrenceStart)
+                const occurrenceMillis = instanceStart ?? ms(event.estimatedStartDate)
                 const fields = {
                     kind: "event",
                     key: "event|" + instance.workEffortId + "|" + (instanceStart ?? "") + "|" + ms(instance.start),
@@ -353,6 +359,7 @@ const calendarSources = [
                     seriesWorkEffortId: seriesId,
                     recurring: !!instance.recurring,
                     instanceStart: instanceStart == null ? null : instance.allDay ? dayOf(instanceStart) : wallOf(instanceStart),
+                    occurrenceMillis,
                     location: event.location || null,
                     revision: 0,
                     lastModified: ms(event.lastUpdatedStamp)
@@ -533,7 +540,7 @@ const todaySources = [
                     .list()
             ).map(row => ({
                 kind: "marketingSend",
-                title: L("Send") + " " + (row.sendName || row.campaignSendId) + " · " + statusName(row.statusId),
+                title: L("Campaign send") + " " + (row.sendName || row.campaignSendId) + " · " + statusName(row.statusId),
                 dueDate: row.scheduledDate || null,
                 recordKind: "send",
                 recordId: row.campaignSendId,
@@ -600,7 +607,7 @@ const todaySources = [
                 items.push({
                     kind: "marketingDelivery",
                     title:
-                        L("Send") +
+                        L("Campaign send") +
                         " " +
                         (row.sendName || row.campaignSendId) +
                         ": " +
@@ -636,7 +643,10 @@ const todaySources = [
                     .list()
             )
             const items = []
+            const calledOff = new Set(calledOffRegistrations(organizationPartyIds).map(found => found.eventRegistrationOfferId))
             for (const offer of offers) {
+                // a cancelled event's are the next source's
+                if (calledOff.has(offer.eventRegistrationOfferId)) continue
                 const waiting = find("mantle.work.registration.EventRegistration", {
                     eventRegistrationOfferId: offer.eventRegistrationOfferId
                 })
@@ -663,6 +673,30 @@ const todaySources = [
             }
             return items
         }
+    },
+    // the cancelled events, and cancelled dates of recurring ones, whose registrations are still open: a count each
+    {
+        key: "calledOff",
+        title: "Registrations of cancelled events",
+        admits: caps => !!caps.eventManage,
+        run: organizationPartyIds =>
+            calledOffRegistrations(organizationPartyIds)
+                .slice(0, 20)
+                .map(found => ({
+                    kind: "marketingRegistration",
+                    title: ec.resource.expand("${kind}. Registrations still open: ${count} · ${title}", "", {
+                        kind: found.kindText,
+                        count: found.openCount,
+                        title: found.title
+                    }),
+                    dueDate: ec.user.nowTimestamp,
+                    recordKind: "event",
+                    recordId: found.workEffortId,
+                    recordParameter: "workEffortId",
+                    recordEntity: null,
+                    recordName: null,
+                    route: routes.registrations
+                }))
     }
 ]
 function today(p) {
@@ -704,8 +738,9 @@ function upcomingRows(context, key, days) {
     const nowMs = ms(ec.user.nowTimestamp)
     const today = dayOf(nowMs)
     const kindText = {event: L("Event"), publication: L("Publication")}
-    return source
-        .run(context, rangeOf(today, addDays(today, days)))
+    const items = source.run(context, rangeOf(today, addDays(today, days)))
+    const seatsOf = key === "events" ? registrationSeats(context, items) : () => ({})
+    return items
         .map(item => ({item, at: item.allDay ? startOfDay(item.startDay) : item.startMillis}))
         .filter(({item, at}) => (item.allDay ? item.startDay >= today : at >= nowMs))
         .map(({item, at}) => ({
@@ -715,8 +750,31 @@ function upcomingRows(context, key, days) {
             state: item.stateText || "",
             recordId: item.recordId,
             recordParameter: item.recordParameter,
-            route: item.route
+            route: item.route,
+            ...seatsOf(item)
         }))
+}
+// The registrations of the events' published offers, by event and occurrence: {registeredCount, capacity}, the places taken (held,
+// pending or confirmed, as Registrations against capacity counts them) and the offer's seats; both null for an occurrence that no
+// offer of the context's organizations is published for.
+function registrationSeats(context, items) {
+    const eventIds = Array.from(new Set(items.map(item => item.recordId)))
+    const offers = eventIds.length
+        ? Array.from(
+              find("mantle.work.registration.EventRegistrationOffer")
+                  .condition("workEffortId", "in", eventIds)
+                  .condition("organizationPartyId", "in", context.organizationPartyIds)
+                  .condition("statusId", "EroPublished")
+                  .list()
+          )
+        : []
+    const registrations = ec.resource.script("component://mr-mantle/service/mantle/work/EventRegistrations.js")
+    return item => {
+        const offer = offers.find(row => row.workEffortId === item.recordId && ms(row.occurrenceStart) === item.occurrenceMillis)
+        return offer
+            ? {registeredCount: registrations.seatsTaken(offer.eventRegistrationOfferId), capacity: Number(offer.totalSeats || 0)}
+            : {registeredCount: null, capacity: null}
+    }
 }
 
 const operations = {calendarItems, checkCalendarEvent, campaignCalendar, today}

@@ -36,6 +36,7 @@ feature("set up a salaried employee with a USA home address and adjustments", {
         call("mantle.ledger.LedgerServices.init#PartyAccountingConfiguration", { sourcePartyId: "DefaultSettings", organizationPartyId: orgId, startYear: String(year) })
         employeeId = call("mantle.party.PartyServices.create#Person", { firstName: "Tess", lastName: "Taxed", roleTypeId: "Employee" }).partyId
         call("create#mantle.humanres.employment.Employee", { partyId: employeeId })
+        call("create#mantle.party.PartyIdentification", { partyId: employeeId, partyIdTypeEnumId: "PtidSsn", idValue: "123-45-6789" })
         call("mantle.party.ContactServices.store#PartyContactInfo", { partyId: employeeId, postalContactMechPurposeId: "PostalHome", address1: "5 Home St", city: "Orem",
                 stateProvinceGeoId: "USA_UT", postalCode: "84057", countryGeoId: "USA" })
         const position = call("create#mantle.humanres.position.EmplPosition", { organizationPartyId: orgId, emplPositionClassId: "Programmer", salaryFlag: "Y", fromDate: day(year - 1, 1, 1) }).emplPositionId
@@ -83,6 +84,23 @@ feature("the pay detail applies the adjustments in phase order and limits the ga
     },
 })
 
+feature("a deduction of several units counts whole in the net pay and in what is left for a garnishment", {
+    when() {
+        call("create#moqui.service.ServiceRegister", { serviceRegisterId: "SPEC_UNIFORMS", serviceTypeEnumId: "PayrollAdjustmentCalc",
+                serviceName: "mantle.paytest.PayTestServices.calculate#Uniforms" })
+        call("create#mantle.humanres.employment.PayrollAdjCalcService", { adjCalcServiceId: "SPEC_UNIFORMS", organizationPartyId: orgId,
+                payrollPhaseEnumId: "PrphDeductible", serviceRegisterId: "SPEC_UNIFORMS" })
+        const detail = call("mantle.humanres.PayrollServices.get#EmploymentPayDetail", { partyRelationshipId: relId, timePeriodId: monthId })
+        call("delete#mantle.humanres.employment.PayrollAdjCalcService", { adjCalcServiceId: "SPEC_UNIFORMS" })
+        return { disposable: n(detail.disposablePayAmount), garnished: detail.adjustmentList.find(a => a.description == "Test Garnishment").amount, net: n(detail.netPayAmount) }
+    },
+    then({ disposable, garnished, net }) {
+        disposable == 4590 - 3 * 10
+        n(garnished) == -0.25 * 4560
+        net == 4560 - 1140
+    },
+})
+
 feature("process the pay: employee, tax authority and payee invoices", {
     when() {
         const out = call("mantle.humanres.PayrollServices.process#TimePeriodPay", { timePeriodId: monthId, allowClosingBeforeEnd: true })
@@ -91,18 +109,23 @@ feature("process the pay: employee, tax authority and payee invoices", {
         const items = Array.from(ec.entity.find("mantle.account.invoice.InvoiceItem").condition("invoiceId", pay.invoiceId).list())
         const tax = invoices.find(i => i.invoiceTypeEnumId == "InvoiceTax")
         const other = invoices.find(i => i.invoiceTypeEnumId == "InvoiceGarnishment" || i.invoiceTypeEnumId == "InvoicePayrollOther")
+        const otherLines = Array.from(ec.entity.find("mantle.account.invoice.InvoiceItem").condition("invoiceId", other.invoiceId).list()).map(row => row.description)
         const history = Array.from(ec.entity.find("mantle.humanres.employment.EmploymentPayHistory").condition("partyRelationshipId", relId).list())[0]
         const detailRows = Array.from(ec.entity.find("mantle.humanres.employment.EmploymentPayDetail").condition("employmentPayHistoryId", history.employmentPayHistoryId).list())
         const bases = Array.from(ec.entity.find("mantle.humanres.employment.EmploymentPayBasis").condition("employmentPayHistoryId", history.employmentPayHistoryId).orderBy("basisEnumId").list())
                 .map(row => row.basisEnumId + " " + n(row.taxablePayAmount) + " " + n(row.taxableYtdIncome))
-        return { out, pay, items, tax, other, history, bases, detailRows, total: call("mantle.account.InvoiceServices.get#InvoiceTotal", { invoiceId: pay.invoiceId }) }
+        return { out, pay, items, tax, other, otherLines, history, bases, detailRows, total: call("mantle.account.InvoiceServices.get#InvoiceTotal", { invoiceId: pay.invoiceId }) }
     },
-    then({ out, pay, items, tax, other, history, bases, detailRows, total }) {
+    then({ out, pay, items, tax, other, otherLines, history, bases, detailRows, total }) {
         n(out.totalPayAmount) == 5000
         n(total.invoiceTotal) == 5000 - 310 - 100 - 1147.5
         items.length == 4
         tax != null
         other != null
+        // the payee's invoice names the employee, and no identification number of theirs
+        otherLines.length == 1
+        otherLines[0].includes("Taxed")
+        !otherLines[0].includes("6789") && !otherLines[0].includes("SSN")
         n(history.payAmount) == 5000
         bases.join() == "PrbsMedical 5000 5000,PrbsSocial 5000 5000"
         detailRows.length == 4
@@ -172,16 +195,23 @@ feature("workers comp rates and garnishment details", {
 feature("employment and wage-and-tax info for the tax year", {
     when() {
         call("create#mantle.party.PartyIdentification", { partyId: orgId, partyIdTypeEnumId: "PtidFein", idValue: "98-7654321" })
-        call("create#mantle.party.PartyIdentification", { partyId: employeeId, partyIdTypeEnumId: "PtidSsn", idValue: "123-45-6789" })
         call("mantle.party.ContactServices.store#PartyContactInfo", { partyId: orgId, postalContactMechPurposeId: "PostalTax", address1: "1 Payer Way", city: "Orem",
                 stateProvinceGeoId: "USA_UT", postalCode: "84057", countryGeoId: "USA", telecomContactMechPurposeId: "PhoneTax", countryCode: "1", areaCode: "801", contactNumber: "555-0400" })
         yearId = call("mantle.ledger.LedgerServices.get#OrganizationFiscalTimePeriods", { organizationPartyId: orgId, filterDate: ec.user.nowTimestamp,
                 timePeriodTypeId: "FiscalYear" }).timePeriodList[0].timePeriodId
         const info = call("mantle.humanres.PayrollDocumentServices.get#EmploymentInfo", { timePeriodId: yearId, partyRelationshipId: relId })
         const wage = call("mantle.humanres.PayrollDocumentServices.get#EmploymentWageAndTaxInfo", { timePeriodId: yearId, partyRelationshipId: relId })
-        return { info, wage }
+        // a line of several units is withheld as the net pay counts it, its quantity times its amount; taken back for the forms below
+        const social = ec.entity.find("mantle.humanres.employment.EmploymentPayDetail").condition("taxAuthorityId", "UsaIrs").disableAuthz().list()
+            .find(row => n(row.amount) == -310)
+        const units = ec.entity.makeValue("mantle.humanres.employment.EmploymentPayDetail").setAll({ ...social.getMap(), quantity: 3, amount: -10 })
+                .set("employmentPayDetailId", "SPEC_PAY_UNITS").create()
+        const withUnits = call("mantle.humanres.PayrollDocumentServices.get#EmploymentWageAndTaxInfo", { timePeriodId: yearId, partyRelationshipId: relId })
+        const slip = call("mantle.humanres.PayrollResultServices.get#Payslip", { legacyKey: social.employmentPayHistoryId })
+        units.delete()
+        return { info, wage, withUnits, slip }
     },
-    then({ info, wage }) {
+    then({ info, wage, withUnits, slip }) {
         info.employeeFirstName == "Tess"
         info.employeeSsn == "123-45-6789"
         info.employerName == "Payroll Tax Org"
@@ -193,6 +223,9 @@ feature("employment and wage-and-tax info for the tax year", {
         n(wage.socialTaxablePayAmount) == 5000
         // the test adjustments name the federal authority; the social tax withheld is the employee share
         n(wage.wageAndTaxInfoByTaxAuthorityId["UsaIrs"].socialTaxWithheldAmount) == 310
+        n(withUnits.wageAndTaxInfoByTaxAuthorityId["UsaIrs"].socialTaxWithheldAmount) == 340
+        // and the recorded pay slip shows the line whole, with the amount of one
+        slip.items.filter(row => row.explanation.includes(" at ")).map(row => row.amountText + ", " + row.explanation) == ["-$30.00, Quantity 3 at -$10.00"]
         wage.federalTaxAuthorityIdList.includes("UsaIrs")
     },
 })
@@ -218,13 +251,19 @@ feature("W-2 form data, wage and tax records for the year, and the EFW2 file", {
 
 // generate#Efw2File is unfinished upstream: it builds the RA, RE, RW and RS records but never the RT, RU, RV and RF totals,
 // and never sets its fileText output, so this checks it runs through the employee and employer lookups for the closed year.
-feature("generate an EFW2 file for the closed year runs", {
+feature("generate an EFW2 file for the closed year runs, for the year's employer", {
     when() {
-        const out = call("mantle.humanres.PayrollDocumentServices.generate#Efw2File", { timePeriodId: yearId, submitterPartyId: orgId })
-        return { out }
+        const file = (companyPartyId) => call("mantle.humanres.PayrollDocumentServices.generate#Efw2File", { timePeriodId: yearId, submitterPartyId: orgId, companyPartyId })
+        const out = file()
+        const same = file(orgId)
+        let other = ""
+        try { file(employeeId) } catch (e) { other = String(e.message) }
+        ec.message.clearErrors()
+        return { out, same, other }
     },
-    then({ out }) {
-        out != null
+    then({ out, same, other }) {
+        out != null && same != null
+        other.includes("The company is not the employer of the time period")
     },
 })
 
@@ -243,5 +282,27 @@ feature("1099-MISC form data for the same employment and a payroll invoice made 
         // the employee is the invoice's from party, the organization is internal: payroll invoices are from the employer to the employee
         invoice.statusId == "InvoiceInProcess" || invoice.statusId == "InvoiceIncoming"
         invoice.currencyUomId == "USD"
+    },
+})
+
+// Big-Reviews1 3.6: at an exact half the smaller amount, by the currency's digits
+feature("a garnishment of pay in dinars is limited to three decimals, and never rounds a half up over its percentage", {
+    when() {
+        const paid = call("mantle.party.PartyServices.create#Person", { firstName: "Dina", lastName: "Dinar", roleTypeId: "Employee" }).partyId
+        call("create#mantle.humanres.employment.Employee", { partyId: paid })
+        call("mantle.party.ContactServices.store#PartyContactInfo", { partyId: paid, postalContactMechPurposeId: "PostalHome", address1: "6 Home St", city: "Orem",
+                stateProvinceGeoId: "USA_UT", postalCode: "84057", countryGeoId: "USA" })
+        const position = call("create#mantle.humanres.position.EmplPosition", { organizationPartyId: orgId, emplPositionClassId: "Programmer", salaryFlag: "Y", fromDate: day(year - 1, 1, 1) }).emplPositionId
+        const partyRelationshipId = call("mantle.humanres.EmploymentServices.create#Employment", { fromPartyId: paid, toPartyId: orgId, fromDate: day(year - 1, 1, 1),
+                emplPositionId: position, timePeriodTypeId: "PayrollMonth" }).partyRelationshipId
+        call("mantle.humanres.EmploymentServices.create#EmploymentSalary", { partyRelationshipId, amount: "1000.023", currencyUomId: "KWD", fromDate: day(year - 1, 1, 1) })
+        const detail = call("mantle.humanres.PayrollServices.get#EmploymentPayDetail", { partyRelationshipId, timePeriodId: monthId })
+        return { disposable: n(detail.disposablePayAmount), garnished: n(detail.adjustmentList.find(a => a.description == "Test Garnishment").amount), net: n(detail.netPayAmount) }
+    },
+    then({ disposable, garnished, net }) {
+        // 1000.023 less 62.001 and 100; a quarter is 209.5055
+        disposable == 838.022
+        garnished == -209.505
+        net == 628.517
     },
 })

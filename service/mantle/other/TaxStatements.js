@@ -271,8 +271,19 @@ function run1099(p) {
             }
             // a vendor done by an earlier run is skipped; the lock keeps two runs from both making it
             lockParty(partyId)
-            const existing = find(STATEMENT, {partyId, timePeriodId: dates.timePeriod.timePeriodId, formId: vendorForm}).count()
-            if (existing) {
+            const existing = rows(STATEMENT, {partyId, timePeriodId: dates.timePeriod.timePeriodId, formId: vendorForm})
+            if (existing.length) {
+                // Two merged vendors may have one each. A statement rounds each kind of payment, so a small difference is none.
+                const reported = existing.reduce((sum, row) => sum.add(row.reportedAmount ?? 0), toDecimal(0))
+                if (existing.every(row => row.reportedAmount != null) && total.subtract(reported).compare(1) > 0)
+                    denied(
+                        "STATEMENT_INCOMPLETE",
+                        "Its statement reports " + [reported, total].map(value => ec.l10n.formatCurrency(value, currency)).join(" of ") +
+                            " paid. " +
+                            (existing.some(row => row.exportedDate)
+                                ? "It was exported, so it is kept: create a new statement to correct it"
+                                : "Delete the statement and run again")
+                    )
                 skipped.push({partyId, name, total, reason: "Already has a statement for the period"})
                 continue
             }
@@ -354,8 +365,15 @@ function exportStatement(p) {
     }
 }
 
+// Whether a statement is an employee's wage statement (a form other than sales tax and 1099) that the user, who has no
+// PAYROLL_VIEW, is not shown.
+const keptWage = statement =>
+    ![salesTaxForm, vendorForm].includes(statement.formId) && !!ec.user.userId && !ec.artifactExecution.authzDisabled() &&
+    !ec.user.hasPermission("PAYROLL_VIEW")
+
 const operations = {salesTaxLines, createSalesTax, run1099, exportStatement}
 ;({
+    keptWage,
     execute: (op, parameters) => {
         if (!operations[op]) throw new Error("Unknown tax statement operation " + op)
         return operations[op](parameters)

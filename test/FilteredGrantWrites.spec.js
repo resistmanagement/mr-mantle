@@ -1,7 +1,8 @@
 // What a user under a filtered grant (MANTLE_USER_ORG; write-filters at refuse) does with records that rightly name no
 // organization of theirs, or a sister company's, once the service has answered for the record: a support request filed by one
 // outside the support team becomes a case of the team's queue; a file goes on a request of no organization, on a shared
-// contact and on a message, where the one who added it and the one who wrote the message change it, is taken off with its comment,
+// contact and on a message, where the one who added it and the one who wrote the message change it, a customer their own of a
+// request's and staff any, is taken off with its comment,
 // and goes on a sister company's asset at our facility; our order takes stock a sister company owns there, issued and taken back
 // in the sister's books, a kit's components too, and an asset named for it; a sister company's order is packed at our facility,
 // and part of its stock is moved within it; two companies ship one order line in turn, the second what the first left; our
@@ -31,7 +32,12 @@ const CASES = "mantle.request.SupportCaseServices.",
     ASSETS = "mantle.product.AssetServices.",
     MOVE = "mantle.shipment.WarehouseTaskServices.move#Stock",
     RECEIVE_ITEM = "mantle.order.ReturnServices.receive#ReturnItem",
-    STORE_REQUIREMENT = "mantle.request.WorkRequirementServices.store#WorkRequirement"
+    STORE_REQUIREMENT = "mantle.request.WorkRequirementServices.store#WorkRequirement",
+    REPLACE = [
+        "mantle.product.AssetRecordServices.save#AssetContentFile",
+        "mantle.product.EquipmentServices.update#AssetMaintenanceContent",
+        "mantle.product.EquipmentServices.save#AssetMaintenanceContentFile"
+    ]
 const grants = ec.resource.script("component://mr-mantle/test/ServiceGrants.js")
 const rows = (entity, conditions) => Array.from(ec.entity.find(entity).condition(conditions).disableAuthz().list())
 const one = (entity, conditions) => rows(entity, conditions)[0] || null
@@ -75,9 +81,13 @@ function user(id, permissions, services, organizations) {
     call("create#moqui.security.UserGroupMember", {userId: id, userGroupId: id, fromDate: since})
     if (services.length) grants.services(id, services)
 }
+// a user switch without the password check and login history of the testkit's login, which took much of this spec's time
+function signIn(username) {
+    if (!ec.user.internalLoginUser(username)) throw new Error("sign-in of " + username + " failed")
+}
 // what the fixture itself does, as john.doe or a user given; a service by `as` leaves its user signed in
 function fixture(username = "john.doe") {
-    login(username)
+    signIn(username)
     ec.artifactExecution.disableAuthz()
 }
 // a service as a user whose own permissions decide, for the fixture
@@ -211,12 +221,19 @@ spec({
                 COMMS + "save#CommunicationEventContentFile",
                 "mantle.product.AssetRecordServices.create#AssetContent",
                 "mantle.product.EquipmentServices.create#AssetMaintenanceContent",
+                ...REPLACE,
                 MOVE,
                 PROJECTS + "request#MilestoneApproval",
                 STORE_REQUIREMENT
             ],
             [org]
         )
+        user("FGW_KEEPER", ["STOCK_ADJUST"], REPLACE, [org])
+        // the maintenance edit counts for who has its view
+        user("FGW_MECHANIC", ["MAINTENANCE_RESOURCE_VIEW", "MAINTENANCE_RESOURCE_EDIT"], REPLACE, [org])
+        // a customer's: My Account's grant has no organization filter
+        user("FGW_CLIENT", ["EXTERNAL_USER"], [], [])
+        grants.services("FGW_CLIENT", [REQUESTS + "create#RequestContent", REQUESTS + "update#RequestContent"], [])
         user("FGW_LEAD", ["PROJECT_MANAGE"], [PROJECTS + "approve#MilestoneApproval"], [org])
         user(
             "FGW_PACKER",
@@ -279,7 +296,7 @@ spec({
     },
     cleanup() {
         ec.message.clearErrors()
-        login("john.doe")
+        signIn("john.doe")
         ec.artifactExecution.enableAuthz()
     }
 })
@@ -361,6 +378,49 @@ feature("a file goes on a request of no organization, on a shared contact and on
     }
 })
 
+feature("a customer changes the files they added to their request, and staff any of them", {
+    when() {
+        fixture()
+        const {requestId} = call(REQUESTS + "create#Request", {
+            requestName: "A chair with a loose leg",
+            statusId: "ReqSubmitted",
+            filedByPartyId: "FGW_CLIENT"
+        })
+        call("create#mantle.request.RequestParty", {requestId, partyId: "FGW_WORKER", roleTypeId: "Assignee", fromDate: since})
+        const add = (username, name) =>
+            as(username, REQUESTS + "create#RequestContent", {
+                requestId,
+                contentTypeEnumId: "RqCntUserDefined",
+                contentFile: uploadedFile(name, name)
+            }).requestContentId
+        const theirs = add("FGW_CLIENT", "leg.txt")
+        const ours = add("FGW_WORKER", "answer.txt")
+        const change = (username, requestContentId, description) => {
+            try {
+                as(username, REQUESTS + "update#RequestContent", {requestContentId, description})
+                return ""
+            } catch (error) {
+                ec.message.clearErrors()
+                return String(error.message || error)
+            }
+        }
+        const own = change("FGW_CLIENT", theirs, "The leg")
+        const another = change("FGW_CLIENT", ours, "The answer")
+        const described = () => Object.fromEntries(files("mantle.request.Request", requestId).map(row => [row.recordContentId, row.description]))
+        const after = described()
+        const byStaff = [theirs, ours].map(id => change("FGW_WORKER", id, "Seen"))
+        return {own, another, byStaff, after: [after[theirs], after[ours]], last: Object.values(described())}
+    },
+    then({own, another, byStaff, after, last}) {
+        own == ""
+        after[0] == "The leg"
+        another.includes("You may change only your own files")
+        after[1] != "The answer"
+        byStaff.join("") == ""
+        last.join() == "Seen,Seen"
+    }
+})
+
 feature("a comment is deleted with its file by the one who wrote it", {
     when() {
         const {requestId} = as("FGW_WORKER", REQUESTS + "create#Request", {
@@ -418,6 +478,83 @@ feature("a photograph goes on a sister company's asset at our facility and on it
     then({onAsset, onMaintenance}) {
         onAsset.length == 1 && onAsset[0].organizationPartyId == sister
         onMaintenance.length == 1
+    }
+})
+
+// SEC-BAP-246, SEC-BAP-247: who sees an asset or a maintenance record adds a file to it; one who may change it replaces the file,
+// stock with STOCK_ADJUST and equipment with MAINTENANCE_RESOURCE_EDIT
+feature("a file of stock, of equipment and of a maintenance record is added by who sees them and replaced by who may change them", {
+    when() {
+        // stock of no product, which no order here takes
+        const {assetId: stockId} = call("create#mantle.product.asset.Asset", {
+            assetTypeEnumId: "AstTpInventory",
+            assetName: "Our pallet",
+            facilityId: sharedFacilityId,
+            ownerPartyId: org
+        })
+        const {assetId} = call("create#mantle.product.asset.Asset", {
+            assetTypeEnumId: "AstTpEquipment",
+            assetName: "Our press",
+            facilityId: sharedFacilityId,
+            ownerPartyId: org,
+            statusId: "AstInUse"
+        })
+        const {assetMaintenanceId} = call("create#mantle.product.maintenance.AssetMaintenance", {
+            assetId,
+            statusId: "AsMntInProcess",
+            description: "Yearly service"
+        })
+        const add = (id, name) =>
+            as("FGW_WORKER", "mantle.product.AssetRecordServices.create#AssetContent", {
+                assetId: id,
+                contentFile: uploadedFile(name, "as delivered")
+            }).assetContentId
+        const pallet = {assetId: stockId, assetContentId: add(stockId, "pallet.txt")}
+        const press = {assetId, assetContentId: add(assetId, "press.txt")}
+        const {recordContentId} = as("FGW_WORKER", "mantle.product.EquipmentServices.create#AssetMaintenanceContent", {
+            assetMaintenanceId,
+            contentFile: uploadedFile("report.txt", "all in order")
+        })
+        const [saveAsset, change, saveReport] = REPLACE
+        const answer = (username, name, parameters) => {
+            try {
+                as(username, name, parameters)
+                return ""
+            } catch (error) {
+                ec.message.clearErrors()
+                const text = String(error.message || error)
+                return text.includes("PERMISSION_DENIED") ? "PERMISSION_DENIED" : text
+            }
+        }
+        const changes = username => [
+            answer(username, saveAsset, {...pallet, contentFile: uploadedFile("pallet2.txt", "the new pallet")}),
+            answer(username, saveAsset, {...press, contentFile: uploadedFile("press2.txt", "the new press")}),
+            answer(username, change, {assetMaintenanceId, recordContentId, description: "By " + username}),
+            answer(username, saveReport, {
+                assetMaintenanceId,
+                recordContentId,
+                contentFile: uploadedFile("report2.txt", "all in order again")
+            })
+        ]
+        const names = () =>
+            [
+                files("mantle.product.asset.Asset", stockId),
+                files("mantle.product.asset.Asset", assetId),
+                files("mantle.product.maintenance.AssetMaintenance", assetMaintenanceId)
+            ].map(([row]) => [String(row.contentLocation).split("/").pop(), row.description, row.userId])
+        const worker = changes("FGW_WORKER"),
+            kept = names()
+        return {worker, kept, keeper: changes("FGW_KEEPER"), stock: names(), mechanic: changes("FGW_MECHANIC"), all: names()}
+    },
+    then({worker, kept, keeper, stock, mechanic, all}) {
+        const no = "PERMISSION_DENIED"
+        const names = (...list) => list.map(([name, description = null]) => [name, description, "FGW_WORKER"])
+        worker == [no, no, no, no]
+        kept == names(["pallet.txt"], ["press.txt"], ["report.txt"])
+        keeper == ["", no, no, no]
+        stock == names(["pallet2.txt"], ["press.txt"], ["report.txt"])
+        mechanic == [no, "", "", ""]
+        all == names(["pallet2.txt"], ["press2.txt"], ["report2.txt", "By FGW_MECHANIC"])
     }
 })
 
@@ -735,6 +872,77 @@ feature("our warehouse receives a sister company's return and a part more, and t
         item.statusId == "ReturnCompleted"
         credits.length == 1
         number(credits[0].invoiceTotal) == 10
+    }
+})
+
+feature("a sister company's return comes back in two shipments, with a line of it still out: each part is recorded for it", {
+    when() {
+        const returnId = "FGW_RET_PARTS"
+        customerReturn(returnId, sister)
+        const shipmentIds = [1, 1].map(quantity => returnShipment(returnId, sister, quantity))
+        call("create#mantle.order.return.ReturnItem", {
+            returnId,
+            returnItemSeqId: "02",
+            itemTypeEnumId: "ItemProduct",
+            productId: componentId,
+            returnQuantity: 1,
+            returnPrice: 5,
+            returnResponseEnumId: "RrspCredit",
+            statusId: "ReturnApproved"
+        })
+        const parts = shipmentIds.map(shipmentId => {
+            as("FGW_FORWARDER", SHIPMENTS + "deliver#Shipment", {shipmentId})
+            const item = one("mantle.order.return.ReturnItem", {returnId, returnItemSeqId: "01"})
+            return [item.receivedQuantity, item.returnQuantity].map(number)
+        })
+        return {parts}
+    },
+    then({parts}) {
+        parts == [[1, 1], [2, 2]]
+    }
+})
+
+feature("one shipment brings returns of two companies: ours is credited as it is delivered, the sister's waits for its settlement", {
+    when() {
+        // the first by its id is of the company that settles
+        const [settled, ours] = ["FGW_RET_BOTH_1", "FGW_RET_BOTH_2"]
+        call("mantle.ledger.LedgerServices.store#OrganizationSwitches", {
+            organizationPartyId: sister,
+            settings: {returnSettlementRequired: "Y"},
+            changeReason: "Spec switch"
+        })
+        customerReturn(settled, sister)
+        customerReturn(ours, org)
+        const [shipmentId, other] = [returnShipment(settled, sister), returnShipment(ours, org)]
+        ec.artifactExecution.disableEntityEca()
+        for (const entity of ["mantle.shipment.ShipmentItemSource", "mantle.product.receipt.AssetReceipt"])
+            ec.entity.find(entity).condition({shipmentId: other}).updateAll({shipmentId})
+        ec.artifactExecution.enableEntityEca()
+        const items = () => [settled, ours].map(returnId => one("mantle.order.return.ReturnItem", {returnId}))
+        // Warehouse's receipt is for returns that all wait for their settlement
+        let refusal = ""
+        try {
+            fixture()
+            setUp("john.doe", "mantle.shipment.WarehouseTaskServices.receive#ReturnItems", {
+                shipmentId,
+                facilityId: "FGW_RETURNS",
+                itemList: [settled, ours].map(returnId => ({returnId, returnItemSeqId: "01", quantityAccepted: 1}))
+            })
+            refusal = ec.message.getErrorsString()
+        } catch (error) {
+            refusal = String(error.message)
+        }
+        ec.message.clearErrors()
+        fixture()
+        const before = items().map(item => number(item.receivedQuantity ?? 0))
+        as("FGW_FORWARDER", SHIPMENTS + "deliver#Shipment", {shipmentId})
+        return {refusal, before, items: items()}
+    },
+    then({refusal, before, items}) {
+        refusal.includes("RETURN_SETTLEMENT_OFF")
+        before == [0, 0]
+        items.map(item => number(item.receivedQuantity)) == [2, 2]
+        items.map(item => item.statusId) == ["ReturnReceived", "ReturnCompleted"]
     }
 })
 

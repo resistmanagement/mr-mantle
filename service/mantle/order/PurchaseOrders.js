@@ -84,11 +84,14 @@ function requireOrganization(organizationPartyId) {
         denied("RECORD_UNAVAILABLE", "Organization " + (organizationPartyId || "") + " is not available")
 }
 // The purchase order of a verb: one purchase part (F7), its buyer one of the user's organizations. A missing order and one
-// outside the user's organizations are refused alike (RECORD_UNAVAILABLE).
+// outside the user's organizations are refused alike (RECORD_UNAVAILABLE). lock: with its receipts, part and lines (OrderLocks.js), so
+// a receive in progress finishes first.
 function purchaseOrder(orderId, lock = false) {
     const unavailable = () => denied("RECORD_UNAVAILABLE", "Purchase order " + (orderId || "") + " is not available")
     if (blank(orderId)) unavailable()
-    const order = lock ? find(ORDER, {orderId}).forUpdate(true).one() : one(ORDER, {orderId})
+    const order = lock
+        ? ec.resource.script("component://mr-mantle/service/mantle/order/OrderLocks.js").order(orderId)
+        : one(ORDER, {orderId})
     if (!order) unavailable()
     const parts = rows(PART, {orderId})
     if (!parts.length || !parts.every(isPurchasePart)) denied("NOT_PURCHASE", "Order " + orderId + " is not a purchase order")
@@ -222,7 +225,7 @@ function update(p) {
     const po = purchaseOrder(p.orderId, true)
     requireDraft(po)
     lib.asRead(PART, {orderId: po.orderId, orderPartSeqId: po.orderPartSeqId}, p.lastUpdatedStamp, "Purchase order " + po.orderId)
-    if (Object.keys(p).includes("orderName") && p.orderName !== undefined)
+    if (lib.given(p, "orderName"))
         call("update#" + ORDER, {orderId: po.orderId, orderName: text(p.orderName)})
     if (!blank(p.facilityId)) {
         if (one("mantle.facility.Facility", {facilityId: p.facilityId})?.ownerPartyId !== po.organizationPartyId)
@@ -231,14 +234,14 @@ function update(p) {
     }
     // P9: the draft's delivery date and terms (a placed order's change through a revision)
     const terms = {}
-    if (p.estimatedDeliveryDate !== undefined)
+    if (lib.given(p, "estimatedDeliveryDate"))
         terms.estimatedDeliveryDate = blank(p.estimatedDeliveryDate) ? null : p.estimatedDeliveryDate
-    if (p.settlementTermId !== undefined) {
+    if (lib.given(p, "settlementTermId")) {
         if (!blank(p.settlementTermId) && !one("mantle.account.invoice.SettlementTerm", {settlementTermId: p.settlementTermId}))
             denied("TERM_INVALID", "Choose a payment term")
         terms.settlementTermId = text(p.settlementTermId)
     }
-    if (p.tradeTermEnumId !== undefined) {
+    if (lib.given(p, "tradeTermEnumId")) {
         if (!blank(p.tradeTermEnumId) && one("moqui.basic.Enumeration", {enumId: p.tradeTermEnumId})?.parentEnumId !== "TtInco")
             denied("TERM_INVALID", "Choose an incoterm")
         terms.tradeTermEnumId = text(p.tradeTermEnumId)
@@ -285,11 +288,14 @@ function storeItem(p) {
             changes.itemTypeEnumId = requireItemType(text(p.itemTypeEnumId), charge ? chargeTypes : productTypes)
         if (!blank(p.quantity)) changes.quantity = decimal(p.quantity, "quantity", false)
         if (unitAmount != null) Object.assign(changes, {unitAmount, isModifiedPrice: "Y"})
+        // the reason is of the price: another price takes its own or none
+        if (unitAmount != null && (!blank(p.priceOverrideReason) || unitAmount.compare(toDecimal(item.unitAmount || 0)) !== 0))
+            changes.priceOverrideReason = text(p.priceOverrideReason)
         if (!blank(p.quantityUomId)) changes.quantityUomId = String(p.quantityUomId)
-        if (p.itemDescription !== undefined && (!charge || !blank(p.itemDescription)))
+        if (lib.given(p, "itemDescription") && (!charge || !blank(p.itemDescription)))
             changes.itemDescription = text(p.itemDescription)
-        if (p.requiredByDate !== undefined) changes.requiredByDate = blank(p.requiredByDate) ? null : p.requiredByDate
-        if (p.costCenterId !== undefined) changes.costCenterId = costCenterId
+        if (lib.given(p, "requiredByDate")) changes.requiredByDate = blank(p.requiredByDate) ? null : p.requiredByDate
+        if (lib.given(p, "costCenterId")) changes.costCenterId = costCenterId
         // P13 review: a line released from an agreement takes no more than its releases (another release checks the caps)
         const overRelease = agreements().releasedLineRefusal(
             po.orderId,
@@ -325,7 +331,7 @@ function storeItem(p) {
         requiredByDate: blank(p.requiredByDate) ? null : p.requiredByDate,
         costCenterId
     }
-    if (unitAmount != null) Object.assign(line, {unitAmount, isModifiedPrice: "Y"})
+    if (unitAmount != null) Object.assign(line, {unitAmount, isModifiedPrice: "Y", priceOverrideReason: text(p.priceOverrideReason)})
     else {
         const price = call("mantle.product.PriceServices.get#ProductPrice", {
             productId,
@@ -656,7 +662,7 @@ function holdScopeRefusal(orderId, orderPartSeqId, holdTypeEnumId) {
 // approve#Order's organization check for a person's call (EntityLib.personCall, asked by the service): the order (or the part)
 // is one of the user's organizations' (holdScopeRefusal), else ORDER_UNAVAILABLE as for a missing order; Sales' own approval of
 // an accepted net-terms order as the system (SalesOrders.js systemApproval) is its own. Assist's order_approve tool calls the
-// service as the user (mr-moqui plans/Big-Reviews1.md B-4).
+// service as the user (mr-moqui plans/archive/Big-Reviews1.md B-4).
 function approveScopeRefusal(orderId, orderPartSeqId) {
     if (salesOrders().systemApproval(orderId)) return null
     return holdScopeRefusal(orderId, orderPartSeqId, null)
@@ -676,8 +682,20 @@ function placedBy(order, userId, partyId) {
         newValueText: "OrderPlaced"
     }).some(row => row.changedByUserId === userId)
 }
+// Run the rejection of a refused order: the revision its cancelled lines count is sent to no approver (PurchaseApprovals.js
+// revisionChanged)
+function rejecting(orderId, reject) {
+    const flag = "PurchaseRejection:" + orderId
+    ec.context.sharedMap[flag] = true
+    try {
+        return reject()
+    } finally {
+        delete ec.context.sharedMap[flag]
+    }
+}
 // decide#PurchaseApproval (design ApprovalPolicies, R-PUR-14; P3's no-policy rule, P4's steps): a holder of
-// PURCHASE_APPROVE decides the step waiting of a placed order at its current revision. The steps are the order's approval
+// PURCHASE_APPROVE decides the step waiting of a placed order at the revision they reviewed, which they name and which must be
+// the current one (SEC-BAP-132). The steps are the order's approval
 // policy's for its amount (PurchaseApprovals.js), else one step by any purchase approver; the step's approver, group,
 // self-approval (the user who entered or placed it, refused unless the step or the buying policy allows it), separation from
 // an earlier step and quorum are checked. A refusal (with its reason) rejects the order (OrderPlaced to OrderRejected). An
@@ -690,15 +708,24 @@ function decide(p) {
     const po = purchaseOrder(p.orderId, true)
     const decision = String(p.decision || "approve")
     if (!["approve", "refuse"].includes(decision)) denied("DECISION_INVALID", "Approve or refuse the purchase order")
-    const request = {orderId: po.orderId, orderRevision: p.orderRevision == null ? null : Number(p.orderRevision), decision}
+    const request = {orderId: po.orderId, orderRevision: blank(p.orderRevision) ? null : Number(p.orderRevision), decision}
     const operation = blank(p.operationKey) ? null : lib.operation(p, "PurchaseApproval", po.organizationPartyId, request)
     if (operation?.old) return lib.previous(operation)
     // P9: an order held for a change whose new revision was applied waits for the approval of that revision
     const revisionHold = revisions().awaitingApproval(po)
     if (po.order.statusId !== "OrderPlaced" && !revisionHold)
-        denied("ORDER_NOT_PLACED", "Purchase order " + po.orderId + " is not waiting for approval")
+        denied(
+            "ORDER_NOT_PLACED",
+            "Purchase order " +
+                po.orderId +
+                (po.order.statusId === "OrderHold"
+                    ? " is on hold: it is decided once its hold is released"
+                    : " is not waiting for approval")
+        )
     const revision = revisionOf(po.order)
-    if (p.orderRevision != null && !blank(p.orderRevision) && Number(p.orderRevision) !== revision)
+    if (blank(p.orderRevision))
+        denied("REVISION_REQUIRED", "Reload purchase order " + po.orderId + " and try again (revision " + revision + ")")
+    if (Number(p.orderRevision) !== revision)
         denied("STALE_REVISION", "Purchase order " + po.orderId + " is at revision " + revision + "; review it again")
     const reason = text(p.reason)
     if (decision === "refuse" && !reason) denied("REASON_REQUIRED", "Give the reason for refusing purchase order " + po.orderId)
@@ -729,8 +756,8 @@ function decide(p) {
     }
     if (decision === "refuse") {
         // a refused revision leaves the order held for the buyer to change again; a placed order is rejected
-        if (!revisionHold) call("mantle.order.OrderServices.reject#Order", {orderId: po.orderId})
-        // the rejection cancels the lines, a revision of a still placed order that asks again: withdrawn
+        if (!revisionHold) rejecting(po.orderId, () => call("mantle.order.OrderServices.reject#Order", {orderId: po.orderId}))
+        // whatever is still asked about it is withdrawn
         approvals().clearNotices(approvals().orderSource(po))
     } else {
         const after = approvals().progress(source)

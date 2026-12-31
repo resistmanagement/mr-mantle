@@ -45,9 +45,14 @@ const minuteMs = 60000
 // message types that answer no one: a note, an automatic message, a status update, an internal message
 const notResponses = ["Comment", "AutoEmail", "StatusUpdate", "Message"]
 
-const {blank, textOrNull: text, enumText, statusText} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {
+    blank,
+    textOrNull: text,
+    enumText,
+    statusText,
+    nowMillis: nowMs
+} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const yn = (value, fallback = "N") => (value === true || value === "Y" || value === "true" ? "Y" : blank(value) ? fallback : "N")
-const nowMs = () => Number(ms(ec.user.nowTimestamp))
 const stamp = millis => (millis == null ? null : new Date(Number(millis)))
 const msOf = value => (value == null || value === "" ? null : Number(ms(value)))
 const factory = () => ec.entity.conditionFactory
@@ -109,17 +114,8 @@ function requireOrganization(organizationPartyId) {
         denied("RECORD_UNAVAILABLE", "Organization " + (organizationPartyId || "") + " is not available")
     return String(organizationPartyId)
 }
-// A case of one of the user's organizations; a missing request, one that is not a case and another organization's are
-// refused alike (RECORD_UNAVAILABLE).
-function caseOf(requestId) {
-    const unavailable = () => denied("RECORD_UNAVAILABLE", "Case " + (requestId || "") + " is not available")
-    const request = requestId ? one(REQUEST, {requestId}) : null
-    const profile = request ? one(PROFILE, {requestId}) : null
-    if (!profile) unavailable()
-    const organizationPartyId = request?.organizationPartyId
-    if (!organizationPartyId || !facilityScope.owns(facilityScope.requestScope(), organizationPartyId)) unavailable()
-    return {request, profile, requestId: String(requestId), organizationPartyId}
-}
+// A case the user may open, by its queue too (SupportCases.js caseOf; RECORD_UNAVAILABLE otherwise).
+const caseOf = requestId => ec.resource.script("component://mr-mantle/service/mantle/request/SupportCases.js").caseOf(requestId)
 
 // ===== policies =====
 const conditionFields = ["agreementId", "customerPartyId", "requestCategoryId", "requestTypeEnumId"]

@@ -35,11 +35,11 @@ function taxLines(orderId) {
 }
 const total = orderId => toDecimal(one("mantle.order.OrderHeader", {orderId}).grandTotal ?? 0)
 // a storeless order of the organization for the customer, at its address, with one line of two widgets (or of another product) at 100.00
-function storelessOrder(vendorPartyId, productId = product) {
+function storelessOrder(vendorPartyId, productId = product, currencyUomId = "USD", quantity = "2", unitAmount = "100") {
     const made = order("create#Order", {
         vendorPartyId,
         customerPartyId: customer,
-        currencyUomId: "USD",
+        currencyUomId,
         postalContactMechId: one("mantle.party.contact.PartyContactMech", {
             partyId: customer,
             contactMechPurposeId: "PostalShippingDest"
@@ -49,8 +49,8 @@ function storelessOrder(vendorPartyId, productId = product) {
         orderId: made.orderId,
         orderPartSeqId: made.orderPartSeqId,
         productId,
-        quantity: "2",
-        unitAmount: "100",
+        quantity,
+        unitAmount,
         requireInventory: false
     })
     return {orderId: made.orderId, orderPartSeqId: made.orderPartSeqId, lineId: line.orderItemSeqId}
@@ -150,13 +150,27 @@ feature("a storeless order is taxed through its seller's gateway, and retaxed wh
     }
 })
 
+// Big-Reviews1 3.6: the base is the line's total as the order counts it
+feature("a storeless order in dinars is taxed on its line's total to three decimals", {
+    when() {
+        const {orderId, lineId} = storelessOrder(seller, product, "KWD", "3", "1.335")
+        const line = one("mantle.order.OrderItem", {orderId, orderItemSeqId: lineId})
+        return {tax: taxLines(orderId), lineTotal: order("get#OrderItemTotal", {orderItem: line}).itemTotal}
+    },
+    then({tax, lineTotal}) {
+        lineTotal.eq(toDecimal("4.005"))
+        // 6% of 4.005 is 0.2403; of 4.01 it would be 0.2406
+        tax.length == 1 && tax[0].amount.eq(toDecimal("0.240"))
+    }
+})
+
 feature("an approved order cancelled whole, or its one part, says nothing of the tax that stays as it was", {
     when() {
         const cancelled = service => {
             // a service, so its approval reserves no stock
             const {orderId, orderPartSeqId} = storelessOrder(seller, prefix + "_VISIT")
             order("create#OrderItem", {orderId, orderPartSeqId, itemTypeEnumId: "ItemShipping", quantity: "1", unitAmount: "50"})
-            for (const statusId of ["OrderPlaced", "OrderApproved"]) order("update#OrderStatus", {orderId, statusId})
+            for (const service of ["place#Order", "approve#Order"]) order(service, {orderId})
             ec.message.clearAll()
             order(service, {orderId, orderPartSeqId})
             const messages = Array.from(ec.message.messages || []).join(" | ")

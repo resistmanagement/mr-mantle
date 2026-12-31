@@ -514,6 +514,36 @@ feature(
     }
 )
 
+feature("a send is released apart from everyone who wrote what its approval covers; what an earlier approval covered counts no more", {
+    when() {
+        const campaignSendId = approvedSend({sendName: "Two writers"})
+        const reply = (username, replyToAddress) =>
+            as(username, D + "store#Send", {campaignSendId, expectedRevision: revisionOf(campaignSendId), replyToAddress}).refusal
+        const approveAgain = () => {
+            as(users.author, D + "prepare#Send", {campaignSendId, expectedRevision: revisionOf(campaignSendId)})
+            const target = {
+                targetKind: "send",
+                targetId: campaignSendId,
+                targetRevision: Number(sendRow(campaignSendId).sendRevision)
+            }
+            as(users.author, C + "request#MarketingApproval", target)
+            return as(users.approver, C + "decide#MarketingApproval", {...target, decision: "approve"}).refusal
+        }
+        const actions = () => as(users.solo, D + "get#Send", {campaignSendId}).control
+        const refusals = [reply(users.solo, "a@mkd.example.test"), reply(users.author, "b@mkd.example.test"), approveAgain()]
+        const shown = actions()
+        const byWriter = release(users.solo, campaignSendId)
+        refusals.push(reply(users.author, "c@mkd.example.test"), approveAgain())
+        return {refusals, shown, byWriter, after: actions()}
+    },
+    then({refusals, shown, byWriter, after}) {
+        refusals == ["", "", "", "", ""]
+        shown.releaseSelf && !shown.canRelease
+        byWriter.refusal.includes("SELF_DISPATCH")
+        !after.releaseSelf && after.canRelease
+    }
+})
+
 feature("a single-use list is held by one send at a time; a cancellation before any hand-off frees it", {
     when() {
         const later = new Date(Date.now() + 7 * dayMs)
@@ -648,6 +678,18 @@ feature(
         when() {
             const recipient = byStatus(ids.first, "CrsHandedOff").find(r => r.partyId === ids.Eve)
             system(() => run("update#" + DELIVERY, {messageDeliveryId: recipient.messageDeliveryId, statusId: "MdsUncertain"}))
+            // as the send ends with a delivery that failed (written past the status flow: this one had none)
+            system(() => ec.entity.find(SEND).condition("campaignSendId", ids.first).updateAll({statusId: "CsCompletedFailures"}))
+            // the sends Home's card counts are found by the list's attention filter
+            const card = () =>
+                Array.from(
+                    as(users.dispatcher, "mantle.marketing.MarketingWorkspaceServices.get#Home", {organizationPartyId: orgA}).cards
+                ).find(row => row.cardKey === "failedDeliveries")
+            const troubled = () =>
+                Array.from(as(users.dispatcher, D + "find#Sends", {attention: "troubled", organizationPartyId: orgA}).sendList).map(
+                    row => row.campaignSendId
+                )
+            const waiting = {card: card(), sends: troubled()}
             const reconcile = (username, fields = {}) =>
                 as(
                     username,
@@ -668,7 +710,10 @@ feature(
             const noEvidence = reconcile(users.reviewer, {evidenceText: ""})
             const done = reconcile(users.reviewer)
             const detail = as(users.reviewer, D + "get#Recipient", {campaignRecipientId: recipient.campaignRecipientId})
+            const settled = {card: card(), sends: troubled()}
             return {
+                waiting,
+                settled,
                 noReview,
                 otherOrganization,
                 noEvidence,
@@ -677,7 +722,11 @@ feature(
                 delivery: row(DELIVERY, {messageDeliveryId: recipient.messageDeliveryId})
             }
         },
-        then({noReview, otherOrganization, noEvidence, done, detail, delivery}) {
+        then({waiting, settled, noReview, otherOrganization, noEvidence, done, detail, delivery}) {
+            waiting.card.value == 1 && waiting.card.parameters.attention == "troubled"
+            waiting.sends == [ids.first]
+            settled.card.value == 0
+            settled.sends == []
             noReview.refusal.includes("PERMISSION_DENIED")
             otherOrganization.refusal.includes("RECORD_UNAVAILABLE")
             noEvidence.refusal.includes("EVIDENCE_REQUIRED")

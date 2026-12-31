@@ -108,9 +108,8 @@ function scan(build, pg, keep) {
         from += SCAN_BATCH
     }
 }
-/* A typed search as a like pattern: its own '%' and '_' match one character there, and contains() decides. */
-const likeOf = query => "%" + text(query).replace(/[%_\\]/g, "_") + "%"
-const contains = (query, ...values) => values.some(value => text(value).toLowerCase().includes(text(query).toLowerCase()))
+/* The rows with the typed text anywhere in one of the fields. */
+const contains = (query, ...fields) => any(fields.map(field => cf().makeCondition(field, "contains", text(query)).ignoreCase()))
 
 // ===== projections =====
 const handleOf = (siteId, partyId) => (partyId ? one(S + "PublicSiteProfile", {siteId, partyId})?.handle || null : null)
@@ -234,10 +233,11 @@ function repositoryCapabilities(r) {
         canHide: confirmed && core.mayHide("repository", r, core.actor())
     }
 }
-/* A role row as a member: the account by its profile and never its party id. */
+/* A role row as a member: the account by its profile and never its party id; the handle alone when its profile is not
+   shown to the caller, an Owner too: a role is given by handle, and its holder is not asked. */
 const memberView = (profile, row, fromPath) => ({
     handle: profile?.handle || null,
-    displayName: profile?.displayName || "",
+    displayName: (core.profileShown(profile, core.actor()) && profile.displayName) || "",
     avatarUrl: null,
     role: ROLE_CODES[row.roleEnumId] || null,
     fromPath: fromPath || null,
@@ -450,14 +450,11 @@ methods.findGroups = p => {
         if (p.parentGroupId) query = query.condition("parentGroupId", p.parentGroupId)
         else if (!p.query && !mine) query = query.condition("parentGroupId", null)
         if (p.query)
-            query = query.condition(
-                any(["groupPath", "name"].map(field => cf().makeCondition(field, "like", likeOf(p.query)).ignoreCase()))
-            )
+            query = query.condition(contains(p.query, "groupPath", "name"))
         if (mine && !scope.all) query = query.condition("smithyGroupId", "in", scope.groupIds)
         return narrowed(query, scope, "group").orderBy("groupPath")
     }
     const found = scan(build, pg, row => {
-        if (p.query && !contains(p.query, row.groupPath, row.name)) return null
         const r = core.groupRights(row, a)
         return r.canView ? r : null
     })
@@ -558,9 +555,7 @@ methods.findRepositories = p => {
         else if (parent) query = query.condition("smithyGroupId", p.groupId)
         if (ownerPartyId) query = query.condition("ownerPartyId", ownerPartyId)
         if (p.query)
-            query = query.condition(
-                any(["repositoryPath", "name"].map(field => cf().makeCondition(field, "like", likeOf(p.query)).ignoreCase()))
-            )
+            query = query.condition(contains(p.query, "repositoryPath", "name"))
         if (flag(p.pinned)) query = query.condition("pinnedSequence", "not-equals", null)
         if (mine && !scope.all) {
             // the caller's namespace, the repositories it has a row on, and those of the groups it has a row on
@@ -573,7 +568,6 @@ methods.findRepositories = p => {
     }
     const found = scan(build, pg, row => {
         if (!text(row.repositoryPath).startsWith(under)) return null
-        if (p.query && !contains(p.query, row.repositoryPath, row.name)) return null
         const r = core.repositoryRights(row, a)
         return r.canView ? r : null
     })
@@ -1010,9 +1004,8 @@ const visibilityId = (code, fallback) =>
 function writer(siteId) {
     const partyId = requireUser()
     const access = core.siteAccess(siteId, core.actor())
-    if (!access.operator && !core.confirmedNow())
-        fail("Unauthorized", "addressUnconfirmed: Confirm your email address to continue")
-    if (access.suspended) fail("Unauthorized", "accessDenied: Your account is suspended on this site")
+    const refusal = core.writeRefusal(access)
+    if (refusal) fail("Unauthorized", refusal)
     return {partyId, access}
 }
 /* The site's PublicSite row locked, so a group path, a handle and a repository's path are not taken at the same time.
@@ -1259,7 +1252,6 @@ const kit = {
     scopeOf,
     narrowed,
     scan,
-    likeOf,
     contains,
     // DG5: when an outside pipeline run waits for a Maintainer's approval (SmithySite and SmithyGroup outsideRunApproval)
     OUTSIDE_APPROVALS: ["first", "always", "never"]
@@ -1280,6 +1272,9 @@ kit.forumScope = forumScope
 // pipelines (§15.6): the operations, the engine's run check and run URL, and the merge box's runs
 const pipelines = ec.resource.script("component://mr-mantle/service/mantle/smithy/SmithyPipelines.js")(kit)
 kit.pipelines = pipelines
+// surface lock review: grade test/surface/** changes on merge requests
+const surface = ec.resource.script("component://mr-mantle/service/mantle/smithy/SmithySurface.js")(kit)
+kit.surface = surface
 // the site (§15.8): landing, Docs, releases, the component directory, search and redirects
 const siteModule = ec.resource.script("component://mr-mantle/service/mantle/smithy/SmithySite.js")(kit)
 // GitHub (§15.9): the import, the claim of its placeholders, and push mirrors
@@ -1343,6 +1338,7 @@ const FLAGS = [
     "allowDelete",
     "requireMergeRequest",
     "dismissStaleApprovals",
+    "excludePusherApprovals",
     "active",
     "bot",
     "confidential",
@@ -1457,6 +1453,7 @@ function privileged(work) {
     ensureIssue: p => privileged(() => core.withMemo(() => issues.ensureIssue(p || {}))),
     noteTaskStatus: p => privileged(() => core.withMemo(() => issues.noteTaskStatus(p || {}))),
     taskIssue: (workEffortId, userId) => privileged(() => core.withMemo(() => issues.taskIssue(workEffortId, userId))),
+    issueProjects: userId => privileged(() => core.withMemo(() => issues.issueProjects(userId))),
     hiddenTaskIds: (userId, projectIds, workEffortIds) =>
         privileged(() => core.withMemo(() => issues.hiddenTaskIds(userId, projectIds, workEffortIds))),
     taskHidden: (workEffortId, userId) => privileged(() => core.withMemo(() => issues.taskHidden(workEffortId, userId))),
@@ -1468,7 +1465,9 @@ function privileged(work) {
     syncMergeRequestHidden: communicationEventId =>
         privileged(() => core.withMemo(() => reviews.syncHidden(communicationEventId))),
     reviewCommentPost: p => privileged(() => core.withMemo(() => reviews.reviewCommentPost(p || {}))),
+    reviewThreadSettled: p => privileged(() => core.withMemo(() => reviews.reviewThreadSettled(p || {}))),
     computeAgreement: mergeRequestId => privileged(() => core.withMemo(() => agreements.compute(mergeRequestId))),
+    checkSurface: mergeRequestId => privileged(() => core.withMemo(() => surface.check(mergeRequestId))),
     agreementTargetMoved: context => privileged(() => core.withMemo(() => agreements.targetMoved(context || {}))),
     authorSigned: p => privileged(() => core.withMemo(() => agreements.authorSigned(p || {}))),
     // the agreement's enforcement (Smithy.gitecas.xml): the problems that refuse, none to accept. It fails closed: its own
@@ -1489,6 +1488,7 @@ function privileged(work) {
     readComponent: p => privileged(() => core.withMemo(() => siteModule.readComponent(p || {}))),
     resolveRedirect: p => privileged(() => siteModule.resolveRedirect(p || {})),
     releaseCard: link => privileged(() => core.withMemo(() => siteModule.releaseCard(link))),
+    removeAssetFiles: fileList => privileged(() => siteModule.removeAssetFiles(fileList)),
     // DG8: a step of a GitHub import, the job that steps them, and the claim of an import's placeholders by a GitHub
     // sign-in (SmithyImportServices.xml)
     runImport: p => privileged(() => core.withMemo(() => importModule.runStep(p || {}))),

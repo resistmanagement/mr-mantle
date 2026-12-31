@@ -143,13 +143,7 @@ along with this software (see the LICENSE.md file). If not, see
         </out-parameters>
         <actions><script><![CDATA[
             const cf = ec.entity.conditionFactory
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const number = Number(value)
-                return Number.isNaN(number) ? new Date(String(value)).getTime() : number
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             // newest first: by consentDate, then by id (sequenced, so a later row has the larger id)
             const idOrder = (a, b) => (a.length - b.length) || (a < b ? -1 : a > b ? 1 : 0)
             const newestFirst = (a, b) => ((toMillis(b.consentDate) ?? 0) - (toMillis(a.consentDate) ?? 0)) ||
@@ -306,13 +300,7 @@ along with this software (see the LICENSE.md file). If not, see
         <actions><script><![CDATA[
             const cf = ec.entity.conditionFactory
             const CLP = 'mantle.marketing.contact.ContactListParty'
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const number = Number(value)
-                return Number.isNaN(number) ? new Date(String(value)).getTime() : number
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const idOrder = (a, b) => (a.length - b.length) || (a < b ? -1 : a > b ? 1 : 0)
             const newestFirst = (a, b) => ((toMillis(b.consentDate) ?? 0) - (toMillis(a.consentDate) ?? 0)) ||
                     idOrder(String(b.partyConsentId), String(a.partyConsentId))
@@ -476,13 +464,7 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="historyListPageRangeHigh" type="Integer"/>
         </out-parameters>
         <actions><script><![CDATA[
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const number = Number(value)
-                return Number.isNaN(number) ? new Date(String(value)).getTime() : number
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const idOrder = (a, b) => (a.length - b.length) || (a < b ? -1 : a > b ? 1 : 0)
             const newestFirst = (a, b) => ((toMillis(b.consentDate) ?? 0) - (toMillis(a.consentDate) ?? 0)) ||
                     idOrder(String(b.partyConsentId), String(a.partyConsentId))
@@ -609,13 +591,7 @@ along with this software (see the LICENSE.md file). If not, see
         <actions><script><![CDATA[
             const cf = ec.entity.conditionFactory
             const CLP = 'mantle.marketing.contact.ContactListParty'
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const number = Number(value)
-                return Number.isNaN(number) ? new Date(String(value)).getTime() : number
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const idOrder = (a, b) => (a.length - b.length) || (a < b ? -1 : a > b ? 1 : 0)
             const newestFirst = (a, b) => ((toMillis(b.consentDate) ?? 0) - (toMillis(a.consentDate) ?? 0)) ||
                     idOrder(String(b.partyConsentId), String(a.partyConsentId))
@@ -829,9 +805,11 @@ along with this software (see the LICENSE.md file). If not, see
             when the list requires confirmation (unsubscribeConfirmationRequired on the current policy) and the change is not
             confirmed (confirmed, or a verifyCode that matches a pending row's), a CLPT_UNSUBSCRIBED row for a party not on
             the list (a suppression), and records a withdrawal for the list unless its last list consent is one. A change
-            to CLPT_UNSUBS_PENDING sends the verification email (send#UnsubscribeVerifyEmail, in a transaction of its own:
-            one that is not sent is logged and the unsubscribe stays pending). comments (a reason the visitor gave) go on
+            to CLPT_UNSUBS_PENDING sends the verification email (send#UnsubscribeVerifyEmail: one that is not sent is
+            logged and the unsubscribe stays pending). comments (a reason the visitor gave) go on
             the consent rows. Nothing changes when the party is already in the state asked for.
+            Who joins, or leaves after being a member, is told by the notice the list's policy names, if any, once the change has
+            committed (SubscriptionMessages.js tellLater); with notify false the caller tells them, of the row in contactListPartyId.
         </description>
         <in-parameters>
             <parameter name="contactListId" required="true"/>
@@ -844,10 +822,12 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="confirmed" type="Boolean" default="false"/>
             <parameter name="verifyCode"/>
             <parameter name="baseUrl"><description>The site's root for the verification email's link</description></parameter>
+            <parameter name="notify" type="Boolean" default="true"/>
         </in-parameters>
         <out-parameters>
             <parameter name="statusId"/>
             <parameter name="previousStatusId"/>
+            <parameter name="contactListPartyId"/>
             <parameter name="changed" type="Boolean"/>
             <parameter name="consentRecorded" type="Boolean"/>
             <parameter name="verifyEmailSent" type="Boolean"/>
@@ -855,13 +835,7 @@ along with this software (see the LICENSE.md file). If not, see
         <actions><script><![CDATA[
             const cf = ec.entity.conditionFactory
             const CLP = 'mantle.marketing.contact.ContactListParty'
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const number = Number(value)
-                return Number.isNaN(number) ? new Date(String(value)).getTime() : number
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const idOrder = (a, b) => (a.length - b.length) || (a < b ? -1 : a > b ? 1 : 0)
             const newestFirst = (a, b) => ((toMillis(b.consentDate) ?? 0) - (toMillis(a.consentDate) ?? 0)) ||
                     idOrder(String(b.partyConsentId), String(a.partyConsentId))
@@ -881,6 +855,13 @@ along with this software (see the LICENSE.md file). If not, see
             if (rows.length > 1) { ec.message.addError('Resolve overlapping memberships before changing status'); return }
             const latest = rows[0] || null
             previousStatusId = latest?.statusId ?? null
+            contactListPartyId = latest?.contactListPartyId ?? null
+            const policy = ec.entity.find('mantle.marketing.contact.ContactListPolicy').disableAuthz().condition('contactListId', contactListId)
+                    .condition(currentDate).one()
+            const tell = (kind, emailTemplateId) => {
+                if (notify !== false && emailTemplateId) ec.resource.script('component://mr-mantle/service/mantle/marketing/SubscriptionMessages.js')
+                        .tellLater(kind, [{contactListPartyId, contactListId, partyId, contactMechId}])
+            }
             if (!contactMechId) contactMechId = latest?.preferredContactMechId || null
             // an address that is not the party's is left off the consent row
             if (contactMechId && ec.entity.find('mantle.party.contact.PartyContactMech').condition({partyId: partyId, contactMechId: contactMechId}).count() === 0) {
@@ -910,8 +891,8 @@ along with this software (see the LICENSE.md file). If not, see
                     statusId = 'CLPT_ACCEPTED'
                     changed = true
                 } else {
-                    ec.service.sync().name('create#mantle.marketing.contact.ContactListParty').parameters({contactListId: contactListId,
-                        partyId: partyId, fromDate: now, statusId: 'CLPT_ACCEPTED', preferredContactMechId: contactMechId}).disableAuthz().call()
+                    contactListPartyId = ec.service.sync().name('create#mantle.marketing.contact.ContactListParty').parameters({contactListId: contactListId,
+                        partyId: partyId, fromDate: now, statusId: 'CLPT_ACCEPTED', preferredContactMechId: contactMechId}).disableAuthz().call()?.contactListPartyId
                     if (ec.message.hasError()) return
                     statusId = 'CLPT_ACCEPTED'
                     changed = true
@@ -929,6 +910,7 @@ along with this software (see the LICENSE.md file). If not, see
                         if (ec.message.hasError()) return
                     }
                 }
+                if (changed) tell('joined', policy?.noticeEmailTemplateId)
                 return
             }
 
@@ -938,8 +920,7 @@ along with this software (see the LICENSE.md file). If not, see
                 if (pendingRow == null) { ec.message.addError('The confirmation code does not match'); return }
                 isConfirmed = true
             }
-            const needsConfirm = !isConfirmed && ec.entity.find('mantle.marketing.contact.ContactListPolicy').disableAuthz().condition('contactListId', contactListId)
-                    .condition(currentDate).one()?.unsubscribeConfirmationRequired === 'Y'
+            const needsConfirm = !isConfirmed && policy?.unsubscribeConfirmationRequired === 'Y'
             const target = needsConfirm ? 'CLPT_UNSUBS_PENDING' : 'CLPT_UNSUBSCRIBED'
             // one new code for the rows going to pending, the one the verification email carries
             let newVerifyCode = null
@@ -968,23 +949,15 @@ along with this software (see the LICENSE.md file). If not, see
                 if (ec.message.hasError()) return
                 consentRecorded = true
             }
+            // one who never confirmed was no member, and is not written to about it
+            if (changed && statusId === 'CLPT_UNSUBSCRIBED' && ['CLPT_ACCEPTED', 'CLPT_IN_USE', 'CLPT_UNSUBS_PENDING'].includes(previousStatusId))
+                tell('left', policy?.unsubscribeNoticeEmailTemplateId)
 
-            // the verification email of an unsubscribe that waits for its confirmation, a probe: one not sent is logged
-            if (newVerifyCode) {
-                ec.message.pushErrors()
-                try {
-                    const out = ec.service.sync().name('mantle.party.ConsentServices.send#UnsubscribeVerifyEmail').parameters({contactListId: contactListId,
-                        partyId: partyId, contactMechId: contactMechId || latest?.preferredContactMechId || null, verifyCode: newVerifyCode,
-                        baseUrl: baseUrl || null}).requireNewTransaction(true).call()
-                    if (ec.message.hasError()) ec.logger.error(`Unsubscribe verification email to party ${partyId} for list ${contactListId} not sent: ${ec.message.getErrorsString()}`)
-                    else verifyEmailSent = !!out?.sent
-                } catch (err) {
-                    ec.logger.error(`Unsubscribe verification email to party ${partyId} for list ${contactListId} not sent: ${String(err && err.message ? err.message : err).trim()}`)
-                } finally {
-                    ec.message.clearErrors()
-                    ec.message.popErrors()
-                }
-            }
+            // the verification email of an unsubscribe that waits for its confirmation: one not sent is logged. In this
+            // transaction, as its link's token names the list locked above: in another one it waits on MySQL for this one's end
+            if (newVerifyCode) verifyEmailSent = !!ec.service.sync().name('mantle.party.ConsentServices.send#UnsubscribeVerifyEmail').parameters({
+                contactListId: contactListId, partyId: partyId, contactMechId: contactMechId || latest?.preferredContactMechId || null,
+                verifyCode: newVerifyCode, baseUrl: baseUrl || null}).call()?.sent
         ]]></script></actions>
     </service>
 
@@ -997,8 +970,9 @@ along with this software (see the LICENSE.md file). If not, see
             "Confirm your unsubscribe from" the list). Its bodyParameters are verifyUrl (the unsubscribe page with a new
             token for the party on the list, valid 14 days, and the code: baseUrl/u/token?verifyCode=code), verifyCode,
             contactListId, contactListName, organizationName, partyId, fromAddress, fromName and subject; a template with
-            no body screen gets a short body with the link. With no template or no address nothing is sent (sent false,
-            logged); a template that cannot send is an error.
+            no body screen gets a short body with the link. With no template or no address nothing is sent, and a
+            template may fail to send: sent is false and the log says why, as the unsubscribe stands. The link's token is
+            made in the caller's transaction, which holds the list, and the mail goes in a transaction of its own.
         </description>
         <in-parameters>
             <parameter name="contactListId" required="true"/>
@@ -1023,7 +997,7 @@ along with this software (see the LICENSE.md file). If not, see
             const templateId = policy?.unsubscribeVerifyEmailTemplateId || (list.verifyEmailFrom ? 'MANTLE_UNSUBSCRIBE_VERIFY' : null)
             if (!templateId) { ec.logger.warn(`List ${contactListId} requires unsubscribe confirmation but has no Unsubscribe Verify template or verifyEmailFrom; none sent to party ${partyId}`); return }
             const template = ec.entity.find('moqui.basic.email.EmailTemplate').condition('emailTemplateId', templateId).one()
-            if (template == null) { ec.message.addError(`Email template ${templateId} not found`); return }
+            if (template == null) { ec.logger.error(`Unsubscribe verification for party ${partyId} on list ${contactListId}: email template ${templateId} not found, none sent`); return }
             // the address: the given one when it is an email address of the party, else its primary email
             const emailOf = (id) => {
                 if (!id) return null
@@ -1058,13 +1032,24 @@ along with this software (see the LICENSE.md file). If not, see
                 subject: list.verifyEmailSubject || `Confirm your unsubscribe from ${listName}`}
             // a template without a body screen: a short body with the link
             const own = !template.bodyScreenLocation
-            const out = ec.service.sync().name('org.moqui.mail.EmailServices.send#EmailTemplate').parameters({emailTemplateId: template.emailTemplateId,
-                toAddresses: address.infoString, createEmailMessage: true, bodyParameters: params,
-                body: own ? `<p>Please confirm that you want to stop getting ${encode(listName)}${organizationName ? ' from ' + encode(organizationName) : ''}.</p>`
-                    + `<p><a href="${encode(verifyUrl)}">Confirm unsubscribe</a></p><p>If you did not ask for this, ignore this email and you stay subscribed.</p>` : null,
-                bodyText: own ? `Please confirm that you want to stop getting ${listName}${organizationName ? ' from ' + organizationName : ''}.\n\n`
-                    + `Confirm unsubscribe: ${verifyUrl}\n\nIf you did not ask for this, ignore this email and you stay subscribed.\n` : null}).call()
-            if (ec.message.hasError()) return
+            const failed = (text) => ec.logger.error(`Unsubscribe verification email to party ${partyId} for list ${contactListId} not sent: ${text}`)
+            let out = null
+            ec.message.pushErrors()
+            try {
+                out = ec.service.sync().name('org.moqui.mail.EmailServices.send#EmailTemplate').parameters({emailTemplateId: template.emailTemplateId,
+                    toAddresses: address.infoString, createEmailMessage: true, bodyParameters: params,
+                    body: own ? `<p>Please confirm that you want to stop getting ${encode(listName)}${organizationName ? ' from ' + encode(organizationName) : ''}.</p>`
+                        + `<p><a href="${encode(verifyUrl)}">Confirm unsubscribe</a></p><p>If you did not ask for this, ignore this email and you stay subscribed.</p>` : null,
+                    bodyText: own ? `Please confirm that you want to stop getting ${listName}${organizationName ? ' from ' + organizationName : ''}.\n\n`
+                        + `Confirm unsubscribe: ${verifyUrl}\n\nIf you did not ask for this, ignore this email and you stay subscribed.\n` : null}).requireNewTransaction(true).call()
+                if (ec.message.hasError()) { failed(ec.message.getErrorsString()); return }
+            } catch (err) {
+                failed(String(err?.message || err).trim())
+                return
+            } finally {
+                ec.message.clearErrors()
+                ec.message.popErrors()
+            }
             emailMessageId = out?.emailMessageId ?? null
             // a server with no SMTP host keeps the message unsent, with no Message-ID
             sent = !!out?.messageId
@@ -1080,7 +1065,8 @@ along with this software (see the LICENSE.md file). If not, see
             (allowSolicitation back to Y). The source defaults to PcsStaff for another party, PcsForm for the user's own.
             Another party is subscribed by a contact administrator, or by a holder of MARKETING_CONSENT_EDIT for a list of their
             Marketing scope (impl-marketing P3; PERMISSION_DENIED); Marketing's own path is AudienceServices request#Subscriptions,
-            which never clears a withdrawal.
+            which never clears a withdrawal. A list whose policy has each person confirm takes another party by that path only, never
+            accepted here (CONFIRMATION_REQUIRED).
             Already subscribed changes nothing. A mailbox is joined with ContactListServices.join#ContactList instead.
         </description>
         <in-parameters>
@@ -1107,6 +1093,7 @@ along with this software (see the LICENSE.md file). If not, see
             const subscribeList = ec.entity.find('mantle.marketing.contact.ContactList').disableAuthz().condition('contactListId', contactListId).one()
             try {
                 ec.resource.script('component://mr-mantle/service/mantle/marketing/MarketingAccess.js').requireConsentChange(partyId, subscribeList?.ownerPartyId || null)
+                ec.resource.script('component://mr-mantle/service/mantle/marketing/MarketingAudiences.js').audience.requireOwnAccept(subscribeList, partyId)
             } catch (error) { ec.message.addError(String(error.message)); return }
             if (!sourceEnumId) sourceEnumId = partyId === userPartyId ? 'PcsForm' : 'PcsStaff'
             const out = ec.service.sync().name('mantle.party.ConsentServices.set#ContactListPartySubscription').parameters({contactListId: contactListId,
@@ -1173,13 +1160,7 @@ along with this software (see the LICENSE.md file). If not, see
         <actions><script><![CDATA[
             const cf = ec.entity.conditionFactory
             const CLP = 'mantle.marketing.contact.ContactListParty'
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const number = Number(value)
-                return Number.isNaN(number) ? new Date(String(value)).getTime() : number
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const idOrder = (a, b) => (a.length - b.length) || (a < b ? -1 : a > b ? 1 : 0)
             const newestFirst = (a, b) => ((toMillis(b.consentDate) ?? 0) - (toMillis(a.consentDate) ?? 0)) ||
                     idOrder(String(b.partyConsentId), String(a.partyConsentId))
@@ -1236,7 +1217,7 @@ along with this software (see the LICENSE.md file). If not, see
                 try {
                     ec.resource.script('component://mr-mantle/service/mantle/marketing/MarketingAccess.js').requireConsentChange(partyId, ownerList?.ownerPartyId || null)
                 } catch (error) { ec.message.addError(String(error.message)); return }
-                if (!sourceEnumId) sourceEnumId = 'PcsStaff'
+                if (!sourceEnumId) sourceEnumId = partyId === (ec.user.userAccount?.partyId || null) ? 'PcsForm' : 'PcsStaff'
             }
             const sameOwner = (list) => tokenList == null || (list.ownerPartyId ?? null) === (tokenList.ownerPartyId ?? null)
 
@@ -1266,7 +1247,7 @@ along with this software (see the LICENSE.md file). If not, see
             const change = (id, separately) => {
                 let call = ec.service.sync().name('mantle.party.ConsentServices.set#ContactListPartySubscription').parameters({contactListId: id,
                     partyId: partyId, subscribe: false, contactMechId: contactMechId, sourceEnumId: sourceEnumId, evidenceText: evidenceText,
-                    comments: reason, confirmed: confirmed, verifyCode: allMarketing ? null : verifyCode, baseUrl: baseUrl || null})
+                    comments: reason, confirmed: confirmed, verifyCode: allMarketing ? null : verifyCode, baseUrl: baseUrl || null, notify: !separately})
                 if (separately) call = call.requireNewTransaction(true)
                 return call.call()
             }
@@ -1279,13 +1260,16 @@ along with this software (see the LICENSE.md file). If not, see
                 if (out.changed) changedList.push({contactListId: listIds[0], statusId: out.statusId, previousStatusId: out.previousStatusId})
                 else unchangedContactListIds.push(listIds[0])
             } else {
-                // each list on its own, so one that fails does not keep the others subscribed
+                // each list on its own, so one that fails does not keep the others subscribed; they are told of together
+                const left = []
                 for (const id of listIds) {
                     try {
                         const out = change(id, true)
                         if (ec.message.hasError()) throw new Error(ec.message.getErrorsString())
                         if (out.changed) changedList.push({contactListId: id, statusId: out.statusId, previousStatusId: out.previousStatusId})
                         else unchangedContactListIds.push(id)
+                        if (out.changed && out.statusId === 'CLPT_UNSUBSCRIBED' && ['CLPT_ACCEPTED', 'CLPT_IN_USE', 'CLPT_UNSUBS_PENDING'].includes(out.previousStatusId))
+                            left.push({contactListPartyId: out.contactListPartyId, contactListId: id, partyId, contactMechId})
                         if (out.statusId === 'CLPT_UNSUBS_PENDING') unsubscribePending = true
                         if (out.verifyEmailSent) verifyEmailSent = true
                     } catch (err) {
@@ -1294,6 +1278,7 @@ along with this software (see the LICENSE.md file). If not, see
                         failedContactListIds.push(id)
                     }
                 }
+                ec.resource.script('component://mr-mantle/service/mantle/marketing/SubscriptionMessages.js').tellLater('left', left)
                 // and the address, or each email address of the party, withdrawn from marketing email
                 let mechIds = contactMechId ? [contactMechId] : Array.from(new Set(Array.from(ec.entity.find('mantle.party.contact.PartyContactMechInfo')
                         .condition('partyId', partyId).condition('contactMechTypeEnumId', 'CmtEmailAddress')
@@ -1439,13 +1424,7 @@ along with this software (see the LICENSE.md file). If not, see
         </out-parameters>
         <actions><script><![CDATA[
             const cf = ec.entity.conditionFactory
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const number = Number(value)
-                return Number.isNaN(number) ? new Date(String(value)).getTime() : number
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             token = null
             if (messageId) {
                 // the delivery of the outbound ledger that went out with the Message-ID (plans/archive/Data-Model-Review.md 12 #47): its list,
@@ -1538,13 +1517,7 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="routeContext" type="Map"/>
         </out-parameters>
         <actions><script><![CDATA[
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const number = Number(value)
-                return Number.isNaN(number) ? new Date(String(value)).getTime() : number
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             valid = false
             routeContext = null
             const tokenText = token == null ? '' : String(token).trim()
@@ -1592,13 +1565,7 @@ along with this software (see the LICENSE.md file). If not, see
             </parameter></parameter>
         </out-parameters>
         <actions><script><![CDATA[
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const number = Number(value)
-                return Number.isNaN(number) ? new Date(String(value)).getTime() : number
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             listList = []
             // every lookup counts against the requester first, as a link's (ExternalAccess.js tokenCapability) does, so a
             // requester over its limit is refused whether its token is good or not (SEC-PSS-44)
@@ -1682,13 +1649,7 @@ along with this software (see the LICENSE.md file). If not, see
                 skipped: it needs the preference page's sign-in (SEC-PSS-44)</description></parameter>
         </out-parameters>
         <actions><script><![CDATA[
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const number = Number(value)
-                return Number.isNaN(number) ? new Date(String(value)).getTime() : number
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             changedList = []; failedContactListIds = []; marketingWithdrawn = false; unsubscribePending = false; verifyEmailSent = false
             signInRequired = false
             const links = ec.resource.script('component://mr-mantle/service/mantle/party/ListLinks.js')

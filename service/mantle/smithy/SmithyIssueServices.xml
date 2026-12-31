@@ -126,6 +126,16 @@
         </out-parameters>
         <actions><script>ec.context.putAll(ec.resource.script("component://mr-mantle/service/mantle/smithy/Smithy.js").taskIssue(workEffortId, ec.user.userId))</script></actions>
     </service>
+    <service verb="get" noun="IssueProjects" authenticate="anonymous-all" allow-remote="false">
+        <description>The projects for the confidential issues of repositories (design-smithy §8.3, SmithyRepository.confidentialWorkEffortId), for an entity filter, which hides those issues' tasks by them and reads no issue: such a task is in its repository's and nowhere else.</description>
+        <in-parameters><parameter name="userId"/></in-parameters>
+        <out-parameters>
+            <parameter name="hidden" type="List"><description>Those of repositories the user is no Owner of by its Smithy rows; all of them for no user</description></parameter>
+            <parameter name="owned" type="List"><description>The others</description></parameter>
+            <parameter name="isUsed" type="Boolean"><description>There is a repository, with such a project or none</description></parameter>
+        </out-parameters>
+        <actions><script>Object.assign(context, ec.resource.script("component://mr-mantle/service/mantle/smithy/Smithy.js").issueProjects(userId))</script></actions>
+    </service>
     <service verb="get" noun="HiddenTaskIds" authenticate="anonymous-all" allow-remote="false">
         <description>The tasks a user does not see in Projects whatever its project roles (design-smithy §8.3): each confidential issue's task, of the projects in projectIdList and among the tasks in workEffortIdList, whose repository the user is no Owner of by its Smithy rows. Every such task is answered (read a page at a time, no cap). All of them for no user.</description>
         <in-parameters>
@@ -163,7 +173,7 @@
         ]]></script></actions>
     </service>
     <service verb="find" noun="IssueReferences" authenticate="anonymous-all" allow-remote="false">
-        <description>What a text pushed to a repository may name (design-smithy §8.4), for a repository with a Smithy row (known; false for any other, whose references are the project's own rule). keyReferenceList (the keys and Task trailers find#TaskReferences read) is kept only where the repository may name the task: an issue's task only when the issue is this repository's; any other task only of a project in projectIdList and when the pusher (userId) holds a role on that project that is not a client's. Then the issues named by number: #n, the issue n of this repository, marked to complete right after Fix, Close or Resolve; path#n, another repository's public issue the pusher may view, as a link only. At most 50 numbers are read.</description>
+        <description>What a text pushed to a repository may name (design-smithy §8.4), for a repository with a Smithy row (known; false for any other, whose references are the project's own rule). keyReferenceList (the keys and Task trailers find#TaskReferences read) is kept only where the repository may name the task: an issue's task only when the issue is this repository's, and a confidential one only when the pusher may read it; any other task only of a project in projectIdList and when the pusher (userId) holds a role on that project that is not a client's. Then the issues named by number: #n, the issue n of this repository (a confidential one only when the pusher may read it), marked to complete right after Fix, Close or Resolve; path#n, another repository's public issue the pusher may view, as a link only. At most 50 numbers are read.</description>
         <in-parameters>
             <parameter name="repositoryId" required="true"/>
             <parameter name="text" allow-html="any"/>

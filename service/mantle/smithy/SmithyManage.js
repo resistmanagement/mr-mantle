@@ -180,7 +180,8 @@ kit => {
             lfsGroup: nearest("maxLfsBytes") || chain[chain.length - 1]
         }
     }
-    /* What bounds a repository: its namespace's limits, and lfsRepositoryIds(), the repositories its LFS limit counts.
+    /* What bounds a repository: its namespace's limits, and lfsRepositoryIds(), the repositories its LFS limit counts,
+       which the limit on release files, the same number of bytes, counts too.
        A repository whose group chain is broken has no room, so bad data fails closed. */
     function repositoryQuota(repo) {
         const s = core.settings(repo.siteId)
@@ -222,7 +223,20 @@ kit => {
         }
         return used
     }
-    kit.quota = {accountLimits, groupLimits, repositoryQuota, usageOf}
+    /* The bytes of the release files of repositories, summed by the database for at most 1,000 at a time. */
+    function releaseBytesOf(repositoryIds) {
+        let bytes = 0
+        for (let from = 0; from < repositoryIds.length; from += USAGE_CHUNK) {
+            const total = find(M + "SmithyReleaseAssetTotal", {})
+                .condition("repositoryId", "in", repositoryIds.slice(from, from + USAGE_CHUNK))
+                .selectField("sizeBytes")
+                .list()
+            // a sum is a decimal
+            bytes += Number(String(Array.from(total)[0]?.sizeBytes ?? 0))
+        }
+        return bytes
+    }
+    kit.quota = {accountLimits, groupLimits, repositoryQuota, usageOf, releaseBytesOf}
     kit.hosted = hosted
     kit.fresh = fresh
     kit.revisionOf = revisionOf
@@ -559,16 +573,18 @@ kit => {
        may not be made, given the row and what it becomes. */
     function setMember(entity, key, fromPath, p, actorPartyId, keep) {
         const profile = one(S + "PublicSiteProfile", {siteId: p.siteId, handle: text(p.handle).toLowerCase()})
-        if (!profile) invalid("handle names no account of this site")
         const roleEnumId = p.role
             ? core.idOfCode(ROLE_CODES, p.role) || invalid("role must be guest, reporter, developer, maintainer or owner")
             : null
+        if (!profile && roleEnumId) invalid("handle names no account of this site")
         const thruDate = given(p.thruDate) ? timestamp(p.thruDate, "thruDate") : undefined
-        const row = one(entity, {...key, partyId: profile.partyId}, true)
+        const row = profile ? one(entity, {...key, partyId: profile.partyId}, true) : null
+        // nothing to remove: the same answer for a handle that is no member and for one that is no account
+        if (!row && !roleEnumId)
+            invalid("handle names nobody with a role of its own here: a role given above is changed on the group that gives it")
         const before = row ? revisionOf(row) : null
         if (row) fresh(before, p.expectedRevision)
         const gone = {partyId: profile.partyId, roleEnumId: null, fromDate: null, thruDate: null, revision: null}
-        if (!row && !roleEnumId) return {member: memberView(profile, gone, fromPath)}
         if (row) keep(row, roleEnumId, thruDate)
         const targetType = key.smithyGroupId ? "group" : "repository"
         audit(
@@ -994,8 +1010,7 @@ kit => {
         const before = revisionOf(repo)
         fresh(before, p.expectedRevision)
         if (text(p.confirmPath).toLowerCase() !== repo.repositoryPath) invalid("confirmPath must be the repository's path")
-        // a repository others were forked from stays (§9.2: its forks read its objects): delete them first, or archive it;
-        // release assets (DG7) will refuse here too
+        // a repository others were forked from stays (§9.2: its forks read its objects): delete them first, or archive it
         if (find("moqui.resource.GitRepository", {forkOfRepositoryId: repo.repositoryId}).count() > 0)
             fail("Conflict", "This repository has forks; delete them first, or archive it")
         audit(p.siteId, null, "repository", repo.repositoryId, "deleteRepository", repo.repositoryPath, before, null)
@@ -1003,6 +1018,8 @@ kit => {
         for (const group of find(M + "SmithyGroup", {siteId: p.siteId, issueRepositoryId: repo.repositoryId}).list())
             update(group, {issueRepositoryId: null, revision: revisionOf(group) + 1})
         const repositoryId = repo.repositoryId
+        // the files of its releases go with it, once this is committed (DG7)
+        kit.dropAssets(Array.from(find(M + "SmithyReleaseAsset", {repositoryId}).list()))
         repo.delete()
         // Mantle's links of its commits, refs and merge requests to tasks go with it; the tasks stay in their project
         const W = "mantle.work.effort."
@@ -1035,10 +1052,10 @@ kit => {
         }
         const partyId = requireUser()
         const profile = p.handle ? one(S + "PublicSiteProfile", {siteId: p.siteId, handle: text(p.handle).toLowerCase()}) : null
+        if (p.handle && profile?.partyId !== partyId && !access.owner)
+            denied("Only the site's owners read another account's quota")
         if (p.handle && !profile) invalid("handle names no account of this site")
         if (forWrite && !profile) invalid("groupId or handle is required")
-        if ((profile ? profile.partyId !== partyId : false) && !access.owner)
-            denied("Only the site's owners read another account's quota")
         return {
             partyId: profile ? profile.partyId : partyId,
             handle: profile ? profile.handle : handleOf(p.siteId, partyId),
@@ -1080,6 +1097,7 @@ kit => {
                 repositories: limits.repositories,
                 repositoryBytes: limits.repositoryBytes,
                 lfsBytes: limits.lfsBytes,
+                releaseBytes: limits.lfsBytes,
                 runnerMinutes: minutes.limit
             },
             // what the row itself sets, empty where it leaves the default (setQuota with an empty value clears one)
@@ -1094,6 +1112,8 @@ kit => {
                 // a repository's limit is for one repository: the largest is what is near it
                 repositoryBytes: used ? Math.max(0, ...repositories.map(row => bytes(row, "storedBytes"))) : null,
                 lfsBytes: used ? repositories.reduce((sum, row) => sum + bytes(row, "lfsBytes"), 0) : null,
+                // the release files' own total, held to the same number of bytes as Git LFS
+                releaseBytes: releaseBytesOf(repositories.map(row => row.repositoryId)),
                 // this month's, as the engine counted them; null when they cannot be read
                 runnerMinutes: minutes.used ? minutes.used.minutesUsed : null,
                 runnerPeriod: minutes.used ? minutes.used.periodKey : null

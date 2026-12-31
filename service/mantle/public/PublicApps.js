@@ -3,13 +3,14 @@
  * bound to a record of its own type (PublicSiteApp.targetId), which only an operator sets, since the app's pages read
  * that record's business data; its readiness service adds the app's checks to the site's. A new app registers here, in
  * PASS's Apps.js and the PASS runtime's <public-site> mounts (mr-pass docs/Deployment.md). root: the app may mount at
- * '/', a site's one root app; onePerSite: a site has at most one mount of it.
+ * '/', a site's one root app; onePerSite: a site has at most one mount of it; core: the site's own four, which a save of
+ * its mounts replaces as a set (Forum.js storeMounts), any other app's mount being changed only by a save that names it.
  */
 const apps = {
-    forum: { root: true },
-    account: {},
-    members: {},
-    sites: {},
+    forum: { root: true, core: true },
+    account: { core: true },
+    members: { core: true },
+    sites: { core: true },
     billing: {
         target: 'organization',
         readiness: 'mantle.account.PortalServices.check#AppReadiness',
@@ -159,11 +160,13 @@ function pageUrl(siteId, app, path) {
 }
 /* The site of a customer's account, for the links of what the server tells its user (user-facade/account-notices@site-service):
  * the published one they signed in at last, else joined last, whose account pages have an address. Null for an account in a
- * user group, whose user signs in to this server's own applications, and for one of no site. */
+ * user group, whose user signs in to this server's own applications, and for one of no site. A group with the permission
+ * SITE_CUSTOMER is for customers and counts for nothing here; one other group beside it is enough for null. */
 function accountSite(userId) {
     const lib = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
     const groups = lib.rows('moqui.security.UserGroupMember', { userId })
-    if (groups.some((row) => row.userGroupId !== 'ALL_USERS' && lib.active(row))) return null
+    const { isForCustomers } = ec.resource.script('component://mr-mantle/service/mantle/party/CustomerAccounts.js')
+    if (groups.some((row) => row.userGroupId !== 'ALL_USERS' && lib.active(row) && !isForCustomers(row.userGroupId))) return null
     const partyId = lib.one('moqui.security.UserAccount', { userId })?.partyId
     const signIns = lib
         .find('moqui.security.public.DelegatedSession', { userId })

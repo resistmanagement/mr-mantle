@@ -43,6 +43,7 @@ function run(username, service, parameters) {
 }
 const services = {
     getSupplierHome: "get#SupplierHome",
+    getPortalCounts: "get#PortalCounts",
     getQuoteInvitation: "get#QuoteInvitation",
     saveQuoteResponse: "save#QuoteResponse",
     submitQuoteResponse: "submit#QuoteResponse",
@@ -54,6 +55,9 @@ const services = {
 function page(name, input, username = null) {
     if (username) login(username)
     else logout()
+    // a requester of its own: the other specs of a run look tokens up too, and all together pass the limit of one
+    const requester = ec.user.context.passRequester
+    ec.user.context.passRequester = "spec-supplier-portal"
     try {
         return ec.service
             .sync()
@@ -66,6 +70,7 @@ function page(name, input, username = null) {
         ec.message.clearErrors()
         return {errorKind: error.moquiErrorKind || "Error", errorMessage: String(error.message)}
     } finally {
+        ec.user.context.passRequester = requester
         login("john.doe")
         ec.artifactExecution.disableAuthz()
     }
@@ -153,7 +158,7 @@ function publicSite(id, target, hostname) {
     })
 }
 // a sent purchase order from a supplier, revision 1, with one line of 10 at 5.00 needed by Dec 1
-function purchaseOrder(orderId, supplierPartyId) {
+function purchaseOrder(orderId, supplierPartyId, customerPartyId = org) {
     call("create#mantle.order.OrderHeader", {
         orderId,
         orderName: "Portal spec order",
@@ -167,7 +172,7 @@ function purchaseOrder(orderId, supplierPartyId) {
         orderId,
         orderPartSeqId: "01",
         vendorPartyId: supplierPartyId,
-        customerPartyId: org,
+        customerPartyId,
         statusId: "OrderSent",
         partTotal: 50
     })
@@ -283,11 +288,36 @@ feature("A buyer issues a quote's and an order's link and invites a supplier con
             partyId: supplierA,
             emailAddress: "contact@supplier-a.portal-spec.example.test"
         })
+        // a contact invited, with no account yet, whose relationship to the supplier ends: the invitation ends with it
+        const leaving = call("mantle.party.PartyServices.create#Person", {firstName: "Leaving", lastName: "Contact"}).partyId
+        const emailAddress = "leaving@supplier-a.portal-spec.example.test"
+        call("mantle.party.ContactServices.create#EmailAddress", {partyId: leaving, emailAddress, contactMechPurposeId: "EmailPrimary"})
+        const {partyRelationshipId} = call("create#mantle.party.PartyRelationship", {
+            relationshipTypeEnumId: "PrtContact",
+            fromPartyId: leaving,
+            toPartyId: supplierA,
+            fromDate: new Date(Date.now() - 86400000)
+        })
+        run(state.buyer, "mantle.party.ExternalAccessServices.invite#Contact", {
+            organizationPartyId: org,
+            app: "supplier",
+            partyId: supplierA,
+            emailAddress
+        })
+        const open = () =>
+            ["contact", "leaving"].map(name => {
+                const emailHash = ec.user.singleUseCodeHash(name + "@supplier-a.portal-spec.example.test")
+                return rows("mantle.public.PublicSiteInvitation", {emailHash}).filter(row => row.revokedDate == null).length
+            }).join()
+        const before = open()
+        call("update#mantle.party.PartyRelationship", {partyRelationshipId, thruDate: ec.user.nowTimestamp})
+        const invitations = [before, open()]
         const latest = rows("mantle.party.ExternalAccessCapability", {recordType: "Order", recordId: prefix + "_PO_B"})
         const otherSite = page("getQuoteInvitation", {siteId: otherSiteId, token: token("QUOTE_A")})
-        return {quoteUrl, orderUrl, reader, invited, latest, otherSite}
+        return {quoteUrl, orderUrl, reader, invited, latest, otherSite, invitations}
     },
-    then({quoteUrl, orderUrl, reader, invited, latest, otherSite}) {
+    then({quoteUrl, orderUrl, reader, invited, latest, otherSite, invitations}) {
+        invitations.join(" ") === "1,1 1,0"
         quoteUrl.startsWith("https://suppliers.portal-spec.example.test/supplier/QuoteResponse?token=")
         orderUrl.startsWith("https://suppliers.portal-spec.example.test/supplier/OrderAcknowledgement?token=")
         latest.length === 1
@@ -560,6 +590,27 @@ feature("A signed-in contact sees only its supplier's documents; a cancel revoke
         login("john.doe")
         ec.artifactExecution.disableAuthz()
         const competitorQuote = page("getQuoteInvitation", {orderId: state.quoteB}, state.contact)
+        // get#PortalCounts beside the home's documents that wait: the draft quote is not counted until it is sent, nor another
+        // buyer's order; an order acknowledged drops out
+        const counted = () => {
+            const {documentList} = page("getSupplierHome", {}, state.contact),
+                waiting = documentList.filter(doc => doc.actionText !== "View")
+            const {counts} = page("getPortalCounts", {}, state.contact)
+            const of = kind => waiting.filter(doc => doc.kind === kind).length
+            return {counts, listed: {quotes: of("quote"), orders: of("order")}, ids: documentList.map(doc => doc.orderId)}
+        }
+        purchaseOrder(prefix + "_PO_C", supplierA)
+        purchaseOrder(prefix + "_PO_OTHER", supplierA, otherOrg)
+        const counts = [counted()]
+        capability("Quote", unsentId, "QuoteResponse", token("QUOTE_SENT"), supplierA)
+        const acknowledged = page(
+            "acknowledgePurchaseOrder",
+            {orderId: prefix + "_PO_C", operationId: key(), orderRevision: 1, outcome: "accept"},
+            state.contact
+        )
+        counts.push(counted())
+        const noContact = page("getPortalCounts", {}, state.reader)
+        const countsOfNobody = page("getPortalCounts", {})
         // F118 (P17 review): a revision the buyer applied waits for its approval: Acknowledge is not offered, and an
         // acknowledgement is refused as a conflict in the supplier's terms
         // the hold as apply#PurchaseRevision leaves it (a direct write: the status flow has no Sent to Held)
@@ -615,7 +666,11 @@ feature("A signed-in contact sees only its supplier's documents; a cancel revoke
             heldAcknowledged,
             heldBill,
             partly,
-            reported
+            reported,
+            counts,
+            acknowledged,
+            noContact,
+            countsOfNobody
         }
     },
     then({
@@ -631,8 +686,18 @@ feature("A signed-in contact sees only its supplier's documents; a cancel revoke
         heldAcknowledged,
         heldBill,
         partly,
-        reported
+        reported,
+        counts,
+        acknowledged,
+        noContact,
+        countsOfNobody
     }) {
+        counts.every(({counts: found, listed}) => JSON.stringify(found) === JSON.stringify(listed))
+        counts.every(({ids}) => ids.includes(prefix + "_PO_C") && !ids.includes(prefix + "_PO_OTHER"))
+        acknowledged.errorKind == null
+        counts[1].counts.quotes === counts[0].counts.quotes + 1
+        counts[1].counts.orders === counts[0].counts.orders - 1
+        noContact.counts === null && countsOfNobody.errorKind === "AuthenticationRequired"
         reported.errorKind == null
         reported.alreadyApplied == false
         partly.lines[0].quantityText === "6"

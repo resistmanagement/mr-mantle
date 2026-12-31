@@ -37,7 +37,9 @@ const ids = {
     loose: prefix + "_K3",
     // in a restricted queue, whose team the operator joins
     teamCase: prefix + "_K4",
+    endedCase: prefix + "_K5",
     queue: prefix + "_Q",
+    endedQueue: prefix + "_QE",
     team: prefix + "_T",
     change: prefix + "_X1"
 }
@@ -138,7 +140,7 @@ function order(orderId, productStoreId, vendorPartyId, customerPartyId, statusId
         unitAmount
     })
 }
-function storeCase(requestId, extra = {}) {
+function storeCase(requestId, extra = {}, assigneePartyId = null) {
     make(
         "mantle.request.Request",
         Object.assign(
@@ -146,6 +148,8 @@ function storeCase(requestId, extra = {}) {
             extra
         )
     )
+    if (assigneePartyId)
+        make("mantle.request.RequestParty", {requestId, partyId: assigneePartyId, roleTypeId: "Assignee", fromDate: 0})
     make("mantle.request.support.CaseProfile", {requestId, intakeDate: ec.user.nowTimestamp})
     make("mantle.request.RequestParty", {requestId, partyId: ids.customer, roleTypeId: "Customer", fromDate: 0})
 }
@@ -314,6 +318,19 @@ spec({
                 fromDate: 0
             })
             storeCase(ids.teamCase, {productStoreId: ids.storeA, organizationPartyId: orgA, requestCategoryId: ids.queue})
+            // a restricted queue that has ended, with a case the operator, who is not on its team, is assigned
+            make("mantle.request.RequestCategory", {requestCategoryId: ids.endedQueue, description: "Ended", ownerPartyId: orgA})
+            make("mantle.request.support.ServiceQueue", {
+                requestCategoryId: ids.endedQueue,
+                fromDate: 0,
+                thruDate: 1,
+                visibilityEnumId: "SqvRestricted"
+            })
+            storeCase(
+                ids.endedCase,
+                {productStoreId: ids.storeA, organizationPartyId: orgA, requestCategoryId: ids.endedQueue},
+                users.operator
+            )
             for (const requestId of [ids.case1, ids.teamCase])
                 make("mantle.request.RequestRecord", {
                     requestId,
@@ -348,6 +365,8 @@ feature(
                 staffPlaced: record(users.staff, ids.placed),
                 staffStore: run(users.staff, O + "find#StoreOrders", {productStoreId: ids.storeA2}),
                 summary: run(users.reader, O + "get#StoreWorkSummary", {productStoreId: ids.storeA}),
+                // who asks for some of the counts has these, and nothing that takes longer
+                asked: run(users.operator, O + "get#StoreWorkSummary", {productStoreId: ids.storeA, only: ["paymentHolds", "openCarts"]}),
                 // Home's Unpaid count is the Unpaid list's: the same orders
                 unpaidList: run(users.operator, O + "find#StoreOrders", {payment: "unpaid", productStoreId: ids.storeA}),
                 notDue: (() => {
@@ -385,6 +404,7 @@ feature(
             r.summary.counts.openCarts == 2
             r.summary.counts.stuckPlacements == 1
             r.summary.recentOrders == []
+            assert.deepEqual([{...r.asked.counts}, r.asked.recentOrders.length], [{paymentHolds: 1, openCarts: 2}, 0])
             r.summary.counts.unpaid == r.unpaidList.ordersCount && !r.summary.counts.unpaidCapped
             idsOf(r.notDue.orders, "orderId") == [ids.cancelled] && r.notDue.orders[0].paymentKey == "notDue"
         }
@@ -425,8 +445,9 @@ feature("carts, returns, cases and customers are the stores' own: abandoned and 
         r.otherReturns.returns == []
         code(r.otherReturn) == "RECORD_UNAVAILABLE"
         code(r.wrongReturn) == "RECORD_UNAVAILABLE"
-        // a restricted queue's case is for its team: the operator is on it, the other store worker not
-        idsOf(r.requests.requests, "requestId").sort() == [ids.case1, ids.case2, ids.teamCase].sort()
+        // a restricted queue's case is for its team: the operator is on it, the other store worker not; once the queue has ended,
+        // for its assignee, the operator
+        idsOf(r.requests.requests, "requestId").sort() == [ids.case1, ids.case2, ids.teamCase, ids.endedCase].sort()
         r.teamCase.request.requestId == ids.teamCase
         idsOf(r.staffRequests.requests, "requestId") == [ids.case1]
         code(r.staffCase) == "RECORD_UNAVAILABLE"

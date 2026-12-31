@@ -154,7 +154,8 @@ along with this software (see the LICENSE.md file). If not, see
             its revision (expectedRevision, get#Account's account.revision), through update#PartyUserAccount. Each is
             account-wide, so an identity shared with an organization the caller does not administer needs ADMIN_IDENTITY_GLOBAL;
             ipAllowed is refused as update#UserAccount refuses it (IP_INVALID; OWN_ADDRESS, the caller's own account without
-            the address they work from; ADMINISTRATION_PATH). The audit log keeps before and after with the reason.
+            the address they work from; OWN_ACCOUNT, the caller's own account let in from more addresses, by anyone but a member of
+            ADMIN; ADMINISTRATION_PATH). The audit log keeps before and after with the reason.
             Enabling, disabling and the end date are the lifecycle's. Needs ADMIN_IDENTITY_MANAGE.</description>
         <in-parameters>
             <parameter name="userId" required="true"/>
@@ -577,10 +578,11 @@ along with this software (see the LICENSE.md file). If not, see
             each); a restore enables it and clears its end date, bringing back no credential, membership or schedule. A disable,
             or a removal leaving no organization, also records participantSteps (from the app's registered participants: each
             {providerKey, ownerApp, title, action pause or transfer, actionService, resourceParameter, resourceKind, resourceId,
-            resourceName}): a pause runs now, a transfer waits for a new owner; a service that does not carry the owned-resource
-            contract (org.moqui.admin.IdentityServices define#OwnedResourcePause or define#OwnedResourceTransfer) is a failed
-            step. expectedRevision, when given, is the account's revision (get#Account); a retry with the same operationKey answers
-            the first operation (retried). Refused as preview#Lifecycle says, or REVISION_CHANGED. Needs
+            resourceName}): a pause runs now, or for a later date on it (People's daily job, as the operator who asked); a
+            transfer waits for a new owner; a service that does not carry the owned-resource contract
+            (org.moqui.admin.IdentityServices define#OwnedResourcePause or define#OwnedResourceTransfer) is a failed step.
+            expectedRevision, when given, is the account's revision (get#Account); a retry with the same operationKey answers the
+            first operation (retried). Refused as preview#Lifecycle says, or REVISION_CHANGED. Needs
             ADMIN_IDENTITY_MANAGE.</description>
         <in-parameters>
             <parameter name="userId" required="true"/>
@@ -677,7 +679,8 @@ along with this software (see the LICENSE.md file). If not, see
             employer, its steps the organization membership (the employment is it: no second relationship, F49), the account (an
             existing one, or an invitation of the person's work address, invite#User), the grant proposal (bundleGroupIdList,
             registered bundles the app supplies: given at the invitation's acceptance or to an existing account, of a person who
-            works for an organization out of the operator's scope only with ADMIN_IDENTITY_GLOBAL) and the person
+            works, or starts later, for an organization out of the operator's scope only with ADMIN_IDENTITY_GLOBAL: the step
+            of another operator says IDENTITY_GLOBAL, and those who may give the groups are told) and the person
             told (the invitation's mail). An account closed by an earlier separation waits for an operator to restore it. The steps run now for an identity operator of the organization; for anyone else they
             wait for one (OPERATOR_REQUIRED), who runs them from LifecycleDetail (retry#LifecycleStep) under Admin's delegation
             rules. The change records the operation and its IT checklist tasks are linked to it. Refuses a change that is not an
@@ -718,7 +721,8 @@ along with this software (see the LICENSE.md file). If not, see
             (waitsForUserIds), and People shows the HR editor. A person with no account has nothing to end (NO_ACCOUNT, nothing
             recorded). Refuses a change that
             is not an applied separation the caller may request for (its requester, the one whose decision applied it, an HR
-            editor of the employer, an identity operator of it; RECORD_UNAVAILABLE).</description>
+            editor of the employer, an identity operator of it; RECORD_UNAVAILABLE). What the person owns is looked up by the
+            system once this is committed (read#LeaverResources).</description>
         <in-parameters>
             <parameter name="employmentChangeId" required="true"/>
             <parameter name="operationKey"/>
@@ -733,6 +737,56 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="retried" type="Boolean"/>
         </out-parameters>
         <actions><script>ec.context.putAll(ec.resource.script('component://mr-mantle/service/mantle/party/Lifecycle.js').execute('requestAccessEnd', context))</script></actions>
+    </service>
+    <!-- hemp: mr-mantle:process/GiveAccess -->
+    <service verb="read" noun="LeaverResources" authenticate="anonymous-all" allow-remote="false">
+        <description>What the person of a separation, or of a fixed term whose date has come, owns that others rely on, looked up
+            by the system (refused for a user: SYSTEM_ONLY) through the app's service (mantle@leaver-resources-service, define#LeaverResources; none set
+            looks up nothing) and kept as steps of the operation: a waiting step for each thing, which an identity operator hands on
+            with retry#LifecycleStep before or after the date, also once the account is closed, and a pause for each owner of
+            what runs for the person, once their access is ended. Called as the separation is recorded or another one of the
+            person's is recorded or withdrawn, and by People's daily job on the date and while something waits
+            (PeopleServices.apply#DueAssignments); a repeat adds nothing twice, nor what waits in another operation of the person's, and skips what is no longer
+            theirs. A person who works on for another internal organization keeps all but the employer's own things; one the
+            employer has back keeps everything. An owner that could not be asked is a failed step, tried again, and told when it
+            fails once the date has come. The identity operators are told of what waits; People shows the HR editor its kinds
+            alone. For a disable an operator asked for in Admin it finds, once its date has come, what is not theirs any more and,
+            for one asked for ahead, what they got since; what is the person's stays with one who has another open account. With
+            partyRelationshipId in place of operationId, the hand-over of a fixed term that ended while the person works
+            on for another internal organization: an operation of the employer's own things alone (UlkHandOver), made when some
+            wait, which changes nothing of the account, its access or the other organization. With operationId and
+            organizationPartyId, the hand-over of that third organization's own things of the operation's leaver, which this
+            service asks for itself once they have left every internal organization: its operators are told once, and read nothing
+            of the employer.</description>
+        <in-parameters>
+            <parameter name="operationId"/>
+            <parameter name="partyRelationshipId"/>
+            <parameter name="organizationPartyId"/>
+            <parameter name="atRecording" type="Boolean" default="false"><description>The operation has just been made: who was
+                told then that the access waits for them is not told of the things too</description></parameter>
+        </in-parameters>
+        <out-parameters><parameter name="addedCount" type="Integer"/></out-parameters>
+        <actions><script>ec.context.putAll(ec.resource.script('component://mr-mantle/service/mantle/party/Lifecycle.js').execute('readLeaverResources', context))</script></actions>
+    </service>
+    <service verb="define" noun="LeaverResources" type="interface">
+        <description>The app's service that asks the owners it has registered what userId owns, for read#LeaverResources, which
+            calls it as the system: each owner in the login of the first of askUserIds who holds the owner's permission and gets
+            an answer. participantSteps as start#Lifecycle takes them, a pause only for an owner with something of the person's,
+            each with requiredPermission (who lacks it reads no name), ofPerson as the lookup says it and, where the owner names
+            it, organizationPartyId, the organization the thing belongs to. One that only the owner's staff may move (movedByStaff of the lookup) is a step too.
+            answeredList, each {participantKey, resourceIdList}: every thing an owner named, with a step or without; a waiting thing
+            that its owner names no more is no longer the person's. unansweredList, each {participantKey, title} that could not be
+            asked. otherOrganizationIdList: the organizations of the things that were found and that the one asked may not hand on.</description>
+        <in-parameters>
+            <parameter name="userId" required="true"/>
+            <parameter name="askUserIds" type="List"/>
+        </in-parameters>
+        <out-parameters>
+            <parameter name="participantSteps" type="List"/>
+            <parameter name="answeredList" type="List"/>
+            <parameter name="unansweredList" type="List"/>
+            <parameter name="otherOrganizationIdList" type="List"/>
+        </out-parameters>
     </service>
 
     <!-- Internal organizations (impl-admin P7; design-admin §7 Organizations and OrganizationDetail): the OrgInternal parties in the
@@ -931,8 +985,8 @@ along with this software (see the LICENSE.md file). If not, see
     </service>
     <service verb="find" noun="DisplayAccounts" allow-remote="false">
         <description>The display accounts in the caller's identity scope (the organization entity filters of the call): name,
-            username, the organizations in scope it shows, its groups, and whether a device may run as it now (usable,
-            unusableReason). Those out of scope are counted (otherCount), never named. Needs ADMIN_ACCESS_VIEW or
+            username, the organizations in scope it shows, its groups, whether a device may run as it now (usable,
+            unusableReason) and whether the caller may register one for it (canRegister). Those out of scope are counted (otherCount), never named. Needs ADMIN_ACCESS_VIEW or
             ADMIN_IDENTITY_VIEW.</description>
         <out-parameters>
             <parameter name="displayAccountList" type="List"/>
@@ -1000,7 +1054,8 @@ along with this software (see the LICENSE.md file). If not, see
     <service verb="reveal" noun="SharedDeviceCode" allow-remote="false">
         <description>The framework's issue#DeviceCode for a device whose display account is in the caller's identity scope:
             the registration code of a device registered without one (issueCode false), made as it is shown, once, to its
-            registrar, within fifteen minutes. Needs ADMIN_ACCESS_MANAGE.</description>
+            registrar, within fifteen minutes. It takes what registering takes: ADMIN_IDENTITY_GLOBAL too for a display
+            account that also shows an organization the caller does not administer. Needs ADMIN_ACCESS_MANAGE.</description>
         <in-parameters>
             <parameter name="deviceId" required="true"/>
             <parameter name="codeMinutes" type="Integer"/>
@@ -1018,7 +1073,8 @@ along with this software (see the LICENSE.md file). If not, see
     </service>
     <service verb="revoke" noun="SharedDevice" allow-remote="false">
         <description>The framework's revoke#Device for a device whose display account is in the caller's identity scope;
-            another organization's device is refused as not available. Needs ADMIN_ACCESS_MANAGE.</description>
+            another organization's device is refused as not available, and one whose display account shows several organizations
+            is revoked by an administrator of any of them. Needs ADMIN_ACCESS_MANAGE.</description>
         <in-parameters>
             <parameter name="deviceId" required="true"/>
             <parameter name="reason"/>

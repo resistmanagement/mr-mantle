@@ -165,6 +165,8 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="decision" default-value="approve"><description>approve, refuse or return</description></parameter>
             <parameter name="reason"/>
             <parameter name="recordRevision"/>
+            <parameter name="changedText"><description>What to say of another revision than recordRevision (REVISION_CHANGED), with
+                the record's name; by default that the notice is of an earlier version</description></parameter>
             <parameter name="approvalStepIds"><description>The steps a notice named, as a list or comma separated</description></parameter>
             <parameter name="operationKey"/>
         </in-parameters>
@@ -193,8 +195,8 @@ along with this software (see the LICENSE.md file). If not, see
         <description>A waiting step of a People request that no one of its route, its alternate or the HR fallback may decide,
             given to a user of the employer with the reason (an ApprovalStepAssignment, which the candidates are derived from and
             which survives a rebuild); the user must still meet the step's authority, separation and self-approval rules. By the
-            offboarding operator (PEOPLE_APPROVAL_OWNER_CHANGE) or the employer's People administrator (PEOPLE_CONFIGURE in its
-            scope); PERMISSION_DENIED otherwise. Refuses a step that is not a People request's (RECORD_UNAVAILABLE) or not waiting
+            offboarding operator (PEOPLE_APPROVAL_OWNER_CHANGE, at an employer they work for) or the employer's People administrator
+            (PEOPLE_CONFIGURE in its scope); PERMISSION_DENIED otherwise. Refuses a step that is not a People request's (RECORD_UNAVAILABLE) or not waiting
             (NOT_PENDING), no reason (REASON_REQUIRED), the caller as assignee or a route candidate of the step assigning it
             (ASSIGNER_INVALID: an outgoing approver never selects their own replacement) and a user who may not decide it
             (NOT_APPROVER). The step's candidates are notified.</description>
@@ -219,6 +221,20 @@ along with this software (see the LICENSE.md file). If not, see
         </actions>
     </service>
 
+    <!-- hemp: mr-mantle:process/MergeParties -->
+    <service verb="reroute" noun="MergedParty" authenticate="anonymous-all" allow-remote="false" transaction="ignore">
+        <description>Routes the waiting requests of approval again where a person that another was merged into works, or is named by a
+            rule: who decides them may be another now (PeopleMerge.js routeAgain, which merge#Parties runs once it is committed). Each
+            organization's have a transaction of their own, and a failure is logged.</description>
+        <in-parameters><parameter name="partyId" required="true"/></in-parameters>
+        <actions><script><![CDATA[
+            const wasDisabled = ec.artifactExecution.disableAuthz()
+            try {
+                ec.resource.script('component://mr-mantle/service/mantle/humanres/PeopleMerge.js').routeAgain(partyId)
+            } finally { if (!wasDisabled) ec.artifactExecution.enableAuthz() }
+        ]]></script></actions>
+    </service>
+
     <!-- People's lifecycle participant (design-admin §14; impl-people P5, §4): the waiting decisions and the rules that name a
         user, on the framework's owned-resource contract -->
     <service verb="find" noun="OwnedApprovals" allow-remote="false">
@@ -229,7 +245,8 @@ along with this software (see the LICENSE.md file). If not, see
             the recruiting owner of (resourceId opening:id, transferable; impl-people P16), and the open confidential cases they
             handle (resourceId case:id, named "Confidential case" alone, not transferable: when they leave, each goes back to the
             employer's case intake handlers; impl-people P21, the user's call of Nov 12, 2026), each {resourceId, resourceName,
-            resourceKind, transferable, note}; names only. The caller's own, or another user's with PEOPLE_APPROVAL_OWNER_CHANGE.</description>
+            resourceKind, transferable, note}; names only. The caller's own, or another user's with PEOPLE_APPROVAL_OWNER_CHANGE;
+            a rule or an opening of an employer such an operator does not work for is listed, not transferable.</description>
         <implements service="org.moqui.admin.IdentityServices.define#OwnedResourceLookup"/>
         <actions>
             <set field="resourceList" from="ec.resource.script('component://mr-mantle/service/mantle/humanres/Approvals.js').execute('findOwnedApprovals', context).resourceList"/>
@@ -238,12 +255,13 @@ along with this software (see the LICENSE.md file). If not, see
     <service verb="transfer" noun="ApprovalOwner" allow-remote="false">
         <description>An approval rule row naming fromUserId's person (as approver or alternate) handed to toUserId's: the row in
             effect ends now and its copy names the new person (a row not yet in effect changes in place), with the reason in
-            the audit log; the waiting requests of its employer and kind are routed again. With PEOPLE_APPROVAL_OWNER_CHANGE, or
-            by fromUserId holding PEOPLE_CONFIGURE in the rule's employer (PERMISSION_DENIED otherwise: an approver alone does
+            the audit log; the waiting requests of its employer and kind are routed again. With PEOPLE_APPROVAL_OWNER_CHANGE at
+            an employer the user works for (any, for an administrator limited to no organization), or by fromUserId holding PEOPLE_CONFIGURE in the rule's employer (PERMISSION_DENIED otherwise: an approver alone does
             not choose who decides in their place). Refuses a resource that is not such a row (RECORD_UNAVAILABLE), a waiting request or a confidential case (NOT_TRANSFERABLE), a new owner with no enabled account and person
             (OWNER_INVALID), one who does not work for the employer (NOT_EMPLOYED) and the rule's own employee
             (SELF_APPROVAL). An opening (opening:id, impl-people P16) gets the new recruiting owner, audit-logged with the reason:
-            with PEOPLE_APPROVAL_OWNER_CHANGE or as a recruiter who changes the employer's openings; the new owner works for the
+            with PEOPLE_APPROVAL_OWNER_CHANGE at an employer the user works for (any, for an administrator limited to no
+            organization) or as a recruiter who changes the employer's openings; the new owner works for the
             employer (NOT_EMPLOYED) with an enabled account (OWNER_INVALID).</description>
         <implements service="org.moqui.admin.IdentityServices.define#OwnedResourceTransfer"/>
         <in-parameters><parameter name="approvalResourceId" required="true"/></in-parameters>

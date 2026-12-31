@@ -2,21 +2,15 @@
 // hemp: mr-mantle:process/ProductPriceChoice
 const P = "mantle.product.",
     E = P + "ProductPrice"
-const {find, one, rows} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
-const ms = v => (v == null || v === "" ? null : Number.isFinite(Number(String(v))) ? Number(String(v)) : Date.parse(String(v)))
+const {
+    find,
+    one,
+    rows,
+    toMillis: ms,
+    uncheckedCall: call
+} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const {active, rowInEffect} = ec.resource.script("component://mr-mantle/service/mantle/ledger/EntityLib.js")
 const policy = () => ec.resource.script("component://mr-mantle/service/mantle/product/PriceLists.js")
-const call = (name, p) => {
-    const out =
-        ec.service
-            .sync()
-            .name(name)
-            .parameters(p || {})
-            .disableAuthz()
-            .call() || {}
-    if (ec.message.hasError()) throw new Error(ec.message.getErrorsString())
-    return out
-}
 const internal = id => !!id && !!one("mantle.party.PartyRole", {partyId: id, roleTypeId: "OrgInternal"})
 // ===== agreements (impl-sales P15, F20; design-sales §7, Products' owner contract) =====
 // An agreement's price row or list applies only while its agreement does: the agreement active (or outside the status flow, with no
@@ -543,7 +537,8 @@ function evaluate(list, c, path = []) {
                 Object.assign({}, c, {priceUomId: list.priceUomId}),
                 fallback(Object.assign({}, c, {priceUomId: list.priceUomId}), rule.basePriceTypeEnumId)
             )
-            if (!source) throw new Error("Missing " + rule.basePriceTypeEnumId + " base for rule " + rule.productPriceRuleId)
+            if (!source)
+                throw Object.assign(new Error("Missing " + rule.basePriceTypeEnumId + " base for rule " + rule.productPriceRuleId), {isNoBase: true})
             base = source.price
         } else if (rule.baseType === "list") {
             const nested = listOf(c, rule.basePriceListId)
@@ -660,7 +655,15 @@ function applyList(p) {
             }
     }
     if (!selected) return {listModifierApplied: true}
-    const result = evaluate(selected, c)
+    let result
+    try {
+        result = evaluate(selected, c)
+    } catch (error) {
+        // a person gives the price, and this one is only compared with it: the list says nothing of the product
+        if (!c.priceEntered || !error.isNoBase) throw error
+        ec.logger.warn("Price list " + selected.productPriceListId + " is not compared with an entered price: " + error.message)
+        return {listModifierApplied: true}
+    }
     if (!result) throw new Error("No eligible rule in price list " + selected.productPriceListId)
     step(c, {
         kind: "list-selected",

@@ -18,7 +18,8 @@
 //   MarketingPolicy has the one-person-team flag on and, for a send, it has fewer than 500 recipients (the hook's self-approval
 //   answer); such a decision is the engine's self-approval (isSelfApproved Y).
 // - supersede: a material change of a target (a campaign's organization, parent, dates, currency, budget or manager; a send's or an
-//   automation's revision) closes its waiting request (ApvSuperseded) and voids its approval (ApvVoided), notices read.
+//   automation's revision) closes its waiting request (ApvSuperseded) and voids its approval (ApvVoided), notices read. A landing
+//   page's text saved again (textSaved) closes the request that waits on an earlier version, and leaves an approval, its version's.
 // - currentApproval: whether the target's approval still holds at the action that consumes it (a campaign's start, a send's
 //   release and resume, an automation's activation): approved at its revision now, with every requirement in force met (R14).
 // - decisions: a target's requests and decisions, newest first, for a reader of its organization.
@@ -33,6 +34,8 @@ const engine = () => ec.resource.script("component://mr-mantle/service/mantle/ap
 const APPROVAL = "mantle.approval.Approval"
 const DECISION = "mantle.approval.ApprovalDecision"
 const CONTRIBUTOR = "mantle.approval.ApprovalContributor"
+const STEP = "mantle.approval.ApprovalStep"
+const STEP_CONTRIBUTOR = "mantle.approval.ApprovalStepContributor"
 const CAMPAIGN = "mantle.marketing.campaign.MarketingCampaign"
 const POLICY = "mantle.marketing.campaign.MarketingPolicy"
 // the user's call (§4 Nov 11): under the one-person-team flag an author approves their own send to fewer than this many recipients
@@ -267,7 +270,7 @@ function pendingRequest(kind, targetId, revision) {
     )
 }
 // The approval of a target that still holds at the action (R14: approved at its revision now, every requirement in force met by
-// unexpired decisions), with its requester and deciders, or null: what a campaign's start, a send's release and resume and an
+// unexpired decisions), with its requester, its authors (who wrote what was asked) and its deciders, or null: what a campaign's start, a send's release and resume and an
 // automation's activation need. revision: the target's revision the caller read, which it must be at.
 function currentApproval(kindKey, targetId, revision = null) {
     const kind = kindOf(kindKey)
@@ -286,10 +289,25 @@ function currentApproval(kindKey, targetId, revision = null) {
         approvalDecisionId: last?.approvalDecisionId || null,
         recordRevision: Number(approval.recordRevision),
         requestedByUserId: approval.requestedByUserId || null,
+        authorUserIds: Array.from(
+            new Set(
+                rows(STEP, {approvalId: approval.approvalId}).flatMap(step =>
+                    rows(STEP_CONTRIBUTOR, {approvalStepId: step.approvalStepId}).map(row => row.userId)
+                )
+            )
+        ),
         decidedByUserId: last?.decidedByUserId || null,
         decidedByUserIds: Array.from(new Set(approvedRows.map(row => row.decidedByUserId).filter(Boolean))),
         isSelfApproved: approvedRows.some(row => row.isSelfApproved === "Y")
     }
+}
+
+// Who a target's release or activation is apart from: everyone who wrote what its approval covers (its creator and every one who
+// changed it since the approval before), who asked for the approval and who gave it.
+function releaseParties(kindKey, row, approval) {
+    const ids = new Set(kindOf(kindKey).authors(row).concat(approval?.authorUserIds || [], approval?.decidedByUserIds || []))
+    if (approval?.requestedByUserId) ids.add(approval.requestedByUserId)
+    return ids
 }
 
 // ===== the kinds' hook (CampaignServices answer#ApprovalKind, mantle.approval.ApprovalServices define#Kind) =====
@@ -526,6 +544,11 @@ function supersede(kindKey, targetId, newRevision) {
         reason: "Revision " + newRevision
     })
 }
+// A landing page's text saved (SitePages.js): a request that waits on an earlier version superseded and its notices read, so that no
+// list offers a review which can no longer be given. An approval stays: it is of its own version only.
+function textSaved(sitePageId) {
+    return engine().recordChanged(targetKinds.page.approvalKindEnumId, sitePageId, {reason: "The text was saved again"})
+}
 
 // ===== get#Decisions =====
 const decisionText = {AdrApproved: "Approved", AdrRefused: "Refused", AdrReturned: "Returned"}
@@ -636,6 +659,7 @@ const operations = {request, decide, approveNotice, refuseNotice, decisions, ans
     },
     answerKind,
     contribute,
+    releaseParties,
     authorsOf,
     selfApprovalLimit,
     selfApprovalAdmits,
@@ -646,6 +670,7 @@ const operations = {request, decide, approveNotice, refuseNotice, decisions, ans
     pendingRequest,
     pendingRows,
     supersede,
+    textSaved,
     decisionRows,
     campaignProblems,
     approvers

@@ -24,10 +24,9 @@ const accountRoleTypes = ["Customer", "Prospect"]
 const managerRelationship = "PrtAccountManager"
 const memberRelationships = ["PrtEmployee", "PrtAgent", "PrtMember"]
 const L = text => ec.l10n.localize(text)
-const dayText = value => (value == null || value === "" ? "" : ec.l10n.format(new Date(ms(value)), "d MMM yyyy"))
 const money = (value, currencyUomId) =>
     value == null ? "" : ec.l10n.formatCurrency(ec.l10n.roundCurrency(toDecimal(value), currencyUomId), currencyUomId)
-const {statusText, enumText} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
+const {statusText, enumText, dayText} = ec.resource.script("component://framework/service/org/moqui/ScriptLib.js")
 const factory = () => ec.entity.conditionFactory
 const now = () => ec.user.nowTimestamp
 // the revision a write names (§2 "Revisions and operations"; P4, F99): a row's lastUpdatedStamp in milliseconds, "0" for none
@@ -85,13 +84,6 @@ function notPrivate(field = "privateOwnerUserId") {
     const cf = factory()
     return cf.makeCondition(
         [cf.makeCondition(field, "is-null", null), cf.makeCondition(field, "equals", ec.user.userId || "_NA_")],
-        "or"
-    )
-}
-function textCondition(text, fields) {
-    const cf = factory()
-    return cf.makeCondition(
-        fields.map(field => cf.makeCondition(field, "contains", text).ignoreCase()),
         "or"
     )
 }
@@ -163,7 +155,7 @@ function findAccounts(p) {
     const internal = internalIds()
     if (internal.length) query = query.condition("partyId", "not-in", internal)
     const text = String(p.text || "").trim()
-    if (text) query = query.condition(textCondition(text, ["partyId", "pseudoId", "organizationName", "firstName", "lastName"]))
+    if (text) query = query.condition(lib.nameCondition(["partyId", "pseudoId", "organizationName", "firstName", "lastName"], text))
     if (p.partyTypeEnumId) query = query.condition("partyTypeEnumId", p.partyTypeEnumId)
     const managerPartyId = p.mine === "Y" || p.mine === true ? userScope.partyId || "_NA_" : p.managerPartyId
     if (managerPartyId) {
@@ -297,7 +289,7 @@ function findContacts(p) {
     const text = String(p.text || "").trim()
     if (text)
         query = query.condition(
-            textCondition(text, ["contactPartyId", "contactPseudoId", "firstName", "lastName", "accountOrganizationName"])
+            lib.nameCondition(["contactPartyId", "contactPseudoId", "firstName", "lastName", "accountOrganizationName"], text)
         )
     query = query
         .selectField("partyRelationshipId")

@@ -78,7 +78,10 @@ along with this software (see the LICENSE.md file). If not, see
             needs no more). Notes and restricted items the user may not see are not copied, nor to another project or its tasks a
             party the user may not put on it (copiedParties). Mantle's services beneath check their own. A task or an event of a
             project takes the project's next number (KEY-n), as a new one does, when neither a workEffortId nor an idPrefix is
-            given, and so do the items copied with a project. An id that is taken is refused.</description>
+            given, and so do the items copied with a project. An id that is taken is refused. Equipment assigned to an event
+            is a booking of its time (book#Resource): a copy has none of it, and a message names it (copyAssetAssign). A production
+            run's is copied, as other work's is, but for what another open run (the original, while it is open) holds over the same
+            dates, which a message names.</description>
         <in-parameters>
             <parameter name="workEffortId"><description>The new workEffortId unless no baseWorkEffortId is specified then this is
                 the base and a sequenced ID will be generated for the new ID</description></parameter>
@@ -92,7 +95,8 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="idPrefix"/>
             <parameter name="baseIdPrefix"/>
             <parameter name="clearDates" type="Boolean" default="false"/>
-            <parameter name="copyAssetAssign" type="Boolean" default="false"/>
+            <parameter name="copyAssetAssign" type="Boolean" default="false"><description>The equipment assigned to the work, but not
+                that of an event other than a production run, which is booked for the copy with book#Resource</description></parameter>
             <parameter name="copyAssetNeeded" type="Boolean" default="true"/>
             <parameter name="copyAssoc" type="Boolean" default="false"/>
             <parameter name="copyCommEvent" type="Boolean" default="false"/>
@@ -114,13 +118,15 @@ along with this software (see the LICENSE.md file). If not, see
             <entity-find-one entity-name="mantle.work.effort.WorkEffort" value-field="workEffort" disable-authz="true">
                 <field-map field-name="workEffortId" from="baseWorkEffortId"/></entity-find-one>
             <!-- a goal is People's, never copied as work (impl-people follow-up 2) -->
-            <if condition="workEffort?.workEffortTypeEnumId == 'WetGoal' || workEffortTypeEnumId == 'WetGoal'">
+            <if condition="workEffort?.workEffortTypeEnumId === 'WetGoal' || workEffortTypeEnumId === 'WetGoal'">
                 <return error="true" message="GOAL_NOT_WORK: A goal is changed in Goals, not as work"/></if>
             <set field="workAccess" value="component://mr-mantle/service/mantle/work/WorkAccess.js"/>
             <if condition="!ec.resource.script(workAccess).requireCopy(baseWorkEffortId, context)"><return/></if>
 
+            <!-- the original's kind: a meeting or other event books its equipment; a production run, an event too, is assigned it -->
+            <set field="bookedEvent" from="workEffort.workEffortTypeEnumId === 'WetEvent' &amp;&amp; workEffort.purposeEnumId !== 'WepProductionRun'"/>
             <entity-set value-field="workEffort" include="nonpk" set-if-empty="false"/>
-            <if condition="!statusId"><set field="workEffort.statusId" from="workEffort.workEffortTypeEnumId == 'WetTask'
+            <if condition="!statusId"><set field="workEffort.statusId" from="workEffort.workEffortTypeEnumId === 'WetTask'
                     ? ec.resource.script('component://mr-mantle/service/mantle/work/WorkRules.js').firstStatus(workEffort) : 'WeInPlanning'"/></if>
             <set field="workEffort.createdDate" from="ec.user.nowTimestamp"/>
             <if condition="clearDates">
@@ -131,18 +137,18 @@ along with this software (see the LICENSE.md file). If not, see
                 <set field="workEffort.actualCompletionDate" from="actualCompletionDate"/>
             </if>
             <!-- a person's copy of an item is a new item, with what its flow requires there -->
-            <if condition="workEffort.workEffortTypeEnumId == 'WetTask' &amp;&amp; !ec.resource.script(workAccess).systemCall()">
+            <if condition="workEffort.workEffortTypeEnumId === 'WetTask' &amp;&amp; !ec.resource.script(workAccess).systemCall()">
                 <set field="fieldRules" from="ec.resource.script('component://mr-mantle/service/mantle/work/WorkFieldRules.js')"/>
                 <set field="refusal" from="fieldRules.newRefusal(workEffort, copyParty ? {assignees:fieldRules.assigneesOf(baseWorkEffortId)} : {})"/>
                 <if condition="refusal"><script>ec.message.addError(refusal)</script><return/></if>
             </if>
-            <if condition="workEffortId &amp;&amp; workEffortId != baseWorkEffortId"><then>
+            <if condition="workEffortId &amp;&amp; workEffortId !== baseWorkEffortId"><then>
                 <set field="workEffort.workEffortId" from="workEffortId"/>
             </then><else>
                 <if condition="!idPrefix &amp;&amp; workEffort.rootWorkEffortId &amp;&amp; ['WetTask', 'WetEvent'].includes(workEffort.workEffortTypeEnumId)">
                     <entity-find-one entity-name="mantle.work.effort.WorkEffort" value-field="project" disable-authz="true">
                         <field-map field-name="workEffortId" from="workEffort.rootWorkEffortId"/></entity-find-one>
-                    <if condition="project?.workEffortTypeEnumId == 'WetProject'"><set field="idPrefix" from="workEffort.rootWorkEffortId"/></if>
+                    <if condition="project?.workEffortTypeEnumId === 'WetProject'"><set field="idPrefix" from="workEffort.rootWorkEffortId"/></if>
                 </if>
                 <if condition="idPrefix"><then>
                     <if condition="baseIdPrefix &amp;&amp; baseWorkEffortId.startsWith(baseIdPrefix)"><then>
@@ -165,18 +171,28 @@ along with this software (see the LICENSE.md file). If not, see
             <script>ec.resource.script(workAccess).createCopy(workEffort)</script>
             <set field="workEffortId" from="workEffort.workEffortId"/>
             <!-- the numbers of a project's copies and of its new tasks start at 1, unless clone#Project started them after the highest -->
-            <if condition="workEffort.workEffortTypeEnumId == 'WetProject'">
+            <if condition="workEffort.workEffortTypeEnumId === 'WetProject'">
                 <service-call name="mantle.work.ProjectServices.init#ProjectSequence" in-map="{workEffortId:workEffortId}"/></if>
 
             <if condition="copyAssetAssign">
                 <entity-find entity-name="mantle.work.effort.WorkEffortAssetAssign" list="valueList">
                     <date-filter/><econdition field-name="workEffortId" from="baseWorkEffortId"/></entity-find>
-                <iterate list="valueList" entry="value">
+                <if condition="bookedEvent"><then>
+                    <!-- a booking, checked against the others of its equipment: made for the copy by book#Resource, never here -->
+                    <if condition="valueList.length"><script><![CDATA[
+                        const names = Array.from(valueList).map((row) => row.assetId).join(', ')
+                        ec.message.addMessage(ec.resource.expand('The copy ${workEffortId} has no booking of the equipment of its original (${names}): book it for the copy',
+                            '', {workEffortId, names}), 'warning')
+                    ]]></script></if>
+                </then><else><iterate list="valueList" entry="value">
                     <set field="value.workEffortAssetAssignId" from="null"/>
                     <entity-sequenced-id-primary value-field="value"/>
                     <set field="value.workEffortId" from="workEffortId"/>
-                    <entity-create value-field="value"/>
-                </iterate>
+                    <if condition="ec.resource.script('component://mr-mantle/service/mantle/work/WorkAssetPeriods.js').heldElsewhere(value)"><then>
+                        <script>ec.message.addMessage(ec.resource.expand('The copy ${workEffortId} has not the equipment ${assetId}, which is in use over its dates: assign it when it is free',
+                            '', {workEffortId, assetId: value.assetId}), 'warning')</script>
+                    </then><else><entity-create value-field="value"/></else></if>
+                </iterate></else></if>
             </if>
             <if condition="copyAssetNeeded">
                 <entity-find entity-name="mantle.work.effort.WorkEffortAssetNeeded" list="valueList">
@@ -232,7 +248,7 @@ along with this software (see the LICENSE.md file). If not, see
                     <set field="value.workEffortPartyId" from="null"/>
                     <entity-sequenced-id-primary value-field="value"/>
                     <set field="value.workEffortId" from="workEffortId"/>
-                    <entity-create value-field="value"/>
+                    <script>ec.resource.script(workAccess).createCopiedParty(value)</script>
                 </iterate>
             </if>
             <if condition="copyProduct">
@@ -290,7 +306,10 @@ along with this software (see the LICENSE.md file). If not, see
             (GOAL_NOT_WORK); a work effort that does not exist is refused (WORK_EFFORT_NOT_FOUND). Called by a person (not
             through another Mantle service), one they may change, by the rule of its kind (WorkAccess.js requireChange), which
             keeps its kind, goes only into a project or under a parent they may change too, and gets another owner only as
-            WorkAccess.js takesOwner says.</description>
+            WorkAccess.js takesOwner says and other costs or another client budget only by one who manages money
+            (takesMoney). Another time given for an event, or a cancelled event set back, is checked against its rooms and equipment as
+            mantle.work.EventServices.update#EventOccurrence checks it (check#ResourceBookings): a clash refuses the change, a
+            booking with approvers is asked again, and warningList names the equipment they could no longer book.</description>
         <in-parameters>
             <parameter name="workEffortId" required="true"/>
             <auto-parameters entity-name="mantle.work.effort.WorkEffort" include="nonpk"/>
@@ -298,25 +317,36 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="workEffortName" allow-html="any"/>
             <parameter name="description" allow-html="any"/>
         </in-parameters>
+        <out-parameters><parameter name="warningList" type="List"><description>For an event that was checked: the texts of
+            check#ResourceBookings' warningList, when there are any</description></parameter></out-parameters>
         <actions>
             <entity-find-one entity-name="mantle.work.effort.WorkEffort" value-field="workEffort"/>
             <if condition="workEffort == null">
                 <return error="true" message="WORK_EFFORT_NOT_FOUND: Work effort ${workEffortId} not found"/></if>
-            <if condition="workEffort.workEffortTypeEnumId == 'WetGoal' || workEffortTypeEnumId == 'WetGoal'">
+            <if condition="workEffort.workEffortTypeEnumId === 'WetGoal' || workEffortTypeEnumId === 'WetGoal'">
                 <return error="true" message="GOAL_NOT_WORK: A goal is changed in Goals, not as work"/></if>
             <!-- who may change it, and where it may go (WorkAccess.js; Mantle's own callers pass) -->
             <if condition="!ec.resource.script('component://mr-mantle/service/mantle/work/WorkAccess.js').requireWorkUpdate(workEffort, context)"><return/></if>
+            <!-- as update#Task: the issue of a task that moves is locked before the task -->
+            <if condition="context.containsKey('rootWorkEffortId')">
+                <script>ec.resource.script('component://mr-mantle/service/mantle/smithy/ConfidentialTask.js').beforeMove(workEffortId, rootWorkEffortId)</script></if>
             <set field="refusal" from="ec.resource.script('component://mr-mantle/service/mantle/work/WorkFieldRules.js').updateRefusal(workEffortId, name =&gt; context.containsKey(name) ? context[name] : undefined)"/>
             <if condition="refusal"><script>ec.message.addError(refusal)</script><return/></if>
             <script>ec.resource.script('component://mr-mantle/service/mantle/work/WorkAccess.js').writeStatus(workEffortId, statusId)</script>
+            <set field="bookings" from="ec.resource.script('component://mr-mantle/service/mantle/work/ResourceBookingDecisions.js')"/>
+            <set field="eventBefore" from="bookings.eventBefore(workEffort)"/>
             <service-call name="update#mantle.work.effort.WorkEffort" in-map="context"/>
+            <if condition="ec.message.hasError()"><return/></if>
+            <set field="warnings" from="bookings.changedEventWarnings(eventBefore, name =&gt; context.containsKey(name))"/>
+            <if condition="ec.message.hasError()"><return/></if>
+            <if condition="warnings.length"><set field="warningList" from="warnings"/></if>
         </actions>
     </service>
 
     <service verb="delete" noun="WorkEffort">
         <description>Delete a work effort if it has nothing related to it; one with time on it stays (delete#TimeEntry asks for each
             entry's). Called by a person (not through another Mantle service), one they may change, by the rule of its kind
-            (WorkAccess.js requireChange).</description>
+            (WorkAccess.js requireChange), a household's task by who made it or an organizer (requireDelete).</description>
         <in-parameters>
             <parameter name="workEffortId" required="true"/>
             <parameter name="parentWorkEffortId"/>
@@ -332,7 +362,7 @@ along with this software (see the LICENSE.md file). If not, see
                 <field-map field-name="workEffortId"/></entity-find-one>
             <if condition="!workEffort"><return/></if>
             <!-- who may delete it (WorkAccess.js; Mantle's own callers pass) -->
-            <if condition="!ec.resource.script('component://mr-mantle/service/mantle/work/WorkAccess.js').requireChange(workEffortId)"><return/></if>
+            <if condition="!ec.resource.script('component://mr-mantle/service/mantle/work/WorkAccess.js').requireDelete(workEffortId)"><return/></if>
 
             <!-- what keeps it, past the user's filters: whether or not they find it -->
             <entity-find entity-name="mantle.work.effort.WorkEffort" list="childWorkEfforts" disable-authz="true">
@@ -378,13 +408,15 @@ along with this software (see the LICENSE.md file). If not, see
             Called by a person (not through another Mantle service), a task's party by either rule (WorkAccess.js
             requirePartyAdd: the projects rule or BOSS Commons', the owner or an assignee), a project's by one who manages it
             (requireParty: a party they reach, who works for no organization or in the group of organizations they work for),
-            a project's milestone or event by one who works in the project, an event of no project by its owner or a party on
-            it. A watcher follows a task through CommunicationServices.follow#Record instead.</description>
+            a project's milestone or event by one who works in the project, an event of no project by one who may change it (its
+            owner or an editor of its calendar: check#EventAccess). On a household's task only somebody of the household is put (HouseholdTasks.js), and a child puts nobody on work whom
+            what they give by name does not reach. A watcher follows a task through
+            CommunicationServices.follow#Record instead.</description>
         <in-parameters>
             <parameter name="workEffortId" required="true"/>
             <parameter name="partyId" required="true"/>
             <parameter name="roleTypeId" required="true"/>
-            <auto-parameters entity-name="mantle.work.effort.WorkEffortParty" include="nonpk">
+            <auto-parameters entity-name="mantle.work.effort.WorkEffortParty" include="nonpk"><exclude field-name="addedByUserId"/>
                 <exclude field-name="workEffortId"/><exclude field-name="partyId"/><exclude field-name="roleTypeId"/>
             </auto-parameters>
         </in-parameters>
@@ -415,7 +447,10 @@ along with this software (see the LICENSE.md file). If not, see
             <if condition="(wepList?.length > 0)"><then>
                 <set field="workEffortPartyId" from="wepList[0].workEffortPartyId"/>
                 <set field="fromDate" from="wepList[0].fromDate"/>
+                <script>ec.resource.script('component://mr-mantle/service/mantle/work/WorkGiven.js').takeOver(workEffortId, partyId)</script>
             </then><else>
+                <!-- a child gives work by name to those whom it reaches (HouseholdShares.js) -->
+                <if condition="!ec.resource.script('component://mr-mantle/service/mantle/party/HouseholdShares.js').givesTo(partyId, workEffortId)"><return/></if>
                 <set field="refusal" from="ec.resource.script('component://mr-mantle/service/mantle/work/WorkFieldRules.js')
                         .assigneeRefusal(workEffortId, roleTypeId, ids =&gt; ids.concat(partyId))"/>
                 <if condition="refusal"><script>ec.message.addError(refusal)</script><return/></if>
@@ -441,14 +476,15 @@ along with this software (see the LICENSE.md file). If not, see
     </service>
     <service verb="update" noun="WorkEffortParty">
         <description>Change the selected assignment on the authorized work effort. Its effective start is displayed by the
-            editor and is not resubmitted as identity. The caller is checked as add#WorkEffortParty's is. A party or role
+            editor and is not resubmitted as identity. The caller is checked as add#WorkEffortParty's is, and a party on an
+            event of no project answers for themselves, again after they declined. A party or role
             given must be the assignment's.</description>
         <in-parameters>
             <parameter name="workEffortPartyId" required="true"/>
             <parameter name="workEffortId" required="true"/>
             <parameter name="partyId"/>
             <parameter name="roleTypeId"/>
-            <auto-parameters entity-name="mantle.work.effort.WorkEffortParty" include="nonpk">
+            <auto-parameters entity-name="mantle.work.effort.WorkEffortParty" include="nonpk"><exclude field-name="addedByUserId"/>
                 <exclude field-name="workEffortId"/><exclude field-name="partyId"/><exclude field-name="roleTypeId"/>
                 <exclude field-name="fromDate"/><exclude field-name="invitationSentDate"/><exclude field-name="invitationHash"/>
             </auto-parameters>
@@ -458,12 +494,13 @@ along with this software (see the LICENSE.md file). If not, see
             <if condition="ec.message.hasError()"><return/></if>
             <service-call name="mantle.work.ProcessServices.check#ManagedWork" in-map="{workEffortId:workEffortId}"/>
             <if condition="ec.message.hasError()"><return/></if>
-            <if condition="!ec.resource.script('component://mr-mantle/service/mantle/work/WorkAccess.js').requirePartyAdd(context)"><return/></if>
+            <if condition="!ec.resource.script('component://mr-mantle/service/mantle/work/WorkAccess.js').requirePartyAdd(context, true)"><return/></if>
             <set field="assignments" from="ec.resource.script('component://mr-mantle/service/mantle/work/WorkPartyPeriods.js')"/>
             <set field="assignment" from="assignments.selected(context)"/>
-            <!-- an assignment that ended, or that was declined, is given again as a new one is -->
+            <!-- an assignment that ended, or that was declined, is given again as a new one is; who declined an event may take it after all -->
             <if condition="(assignments.lengthens(assignment, context) || (statusId &amp;&amp; ['WeptDeclined', 'WeptUnassigned'].includes(assignment.statusId)))
-                    &amp;&amp; !ec.resource.script('component://mr-mantle/service/mantle/work/WorkAccess.js').requireParty({workEffortId, partyId:assignment.partyId, roleTypeId:assignment.roleTypeId})"><return/></if>
+                    &amp;&amp; !ec.resource.script('component://mr-mantle/service/mantle/work/WorkAccess.js').requireParty({workEffortId, partyId:assignment.partyId, roleTypeId:assignment.roleTypeId,
+                    workEffortPartyId:assignment.workEffortPartyId}, assignment.statusId === 'WeptDeclined' &amp;&amp; !assignments.lengthens(assignment, context))"><return/></if>
             <if condition="assignments.lengthens(assignment, context)">
                 <service-call name="mantle.smithy.SmithyIssueServices.check#TaskParty" disable-authz="true"
                         in-map="{workEffortId:workEffortId, partyId:assignment.partyId}"/>
@@ -478,7 +515,7 @@ along with this software (see the LICENSE.md file). If not, see
     <service verb="remove" noun="WorkEffortParty">
         <description>End a party's current assignments on a work effort now, in one role when given, or the one named by
             workEffortPartyId, which is cancelled at its start when it has not begun. The caller is checked as
-            add#WorkEffortParty's is.</description>
+            add#WorkEffortParty's is, and a party on an event of no project may leave it.</description>
         <in-parameters>
             <parameter name="workEffortId" required="true"/>
             <parameter name="partyId"><description>Required without workEffortPartyId</description></parameter>
@@ -491,7 +528,7 @@ along with this software (see the LICENSE.md file). If not, see
             <service-call name="mantle.work.ProcessServices.check#ManagedWork" in-map="{workEffortId:workEffortId}"/>
             <if condition="ec.message.hasError()"><return/></if>
             <if condition="!workEffortPartyId &amp;&amp; !partyId"><return error="true" message="Choose an assignment or a party"/></if>
-            <if condition="!ec.resource.script('component://mr-mantle/service/mantle/work/WorkAccess.js').requirePartyAdd(context)"><return/></if>
+            <if condition="!ec.resource.script('component://mr-mantle/service/mantle/work/WorkAccess.js').requirePartyAdd(context, true)"><return/></if>
             <script>ec.resource.script('component://mr-mantle/service/mantle/work/WorkPartyPeriods.js').end(context)</script>
         </actions>
     </service>
@@ -525,7 +562,7 @@ along with this software (see the LICENSE.md file). If not, see
             <if condition="refusal"><script>ec.message.addError(refusal)</script><return/></if>
             <set field="foundExisting" from="false"/>
             <iterate list="wepList" entry="wepValue">
-                <if condition="wepValue.partyId != newPartyId">
+                <if condition="wepValue.partyId !== newPartyId">
                     <set field="wepValue.thruDate" from="ec.user.nowTimestamp"/>
                     <script>ec.resource.script('component://mr-mantle/service/mantle/work/WorkRows.js').save(wepValue)</script>
 
@@ -633,7 +670,8 @@ along with this software (see the LICENSE.md file). If not, see
             meeting) on which the user's party has a WorkEffortParty row in effect now that is not declined or unassigned,
             less those the user snoozed past now on that row (snoozedThruDate, snooze#UserTodayItem). A production run
             (WepProductionRun) and the operations under it are left out: they are worked through an app's today-source; so is
-            managed work (a maintenance work order and its steps, ProcessServices.check#ManagedWork's rule).
+            managed work (a maintenance work order and its steps, ProcessServices.check#ManagedWork's rule). A household's work
+            is on its Today and not on a business's; what is of no organization is on both (party/Households.js here).
 
             Days are those of the session's time zone: the user's UserAccount.timeZone once logged in, the server's for
             internal work with no user. The groups:
@@ -662,16 +700,49 @@ along with this software (see the LICENSE.md file). If not, see
             [{service, label, message}]; the rest are returned. The built-in items, records and assignees stand alone the
             same way.
 
+            In a request of a household, and in HOME with none, the day is a home's (HouseholdToday.js; mr-home
+            plan/design-core-apps.md §5): work of the household in use and the person's own of no organization, never a
+            business's or another household's. An event of no organization is whose calendar it is in (WorkScope.js
+            eventsElsewhere), so one of a household's calendar is not on a business's Today either, also for who is on it, unless
+            it is in a calendar of the business or of the person too. Then
+            - the events come from mantle.work.EventServices.get#FullCalendarData: recurring ones are expanded, and those of
+              the household's calendars that the person has on are there whether or not they are on them, each once. One that the
+              calendar shows as Busy is Busy, with no workEffortId;
+            - a task is there by its due date or by the day it is planned for (estimatedStartDate), and dueDate is its due date
+              alone. Only a past due date makes it isLate; overdue has all that is from earlier. One of no organization is there when its
+              owner is the person or lives in the household in use, and not when a colleague made it. The person's own of no organization and
+              no project that nobody is on is there too: its owner has it to do;
+            - record is there only for a record that the person sees in this request, a wiki page only of the household's space or their
+              own notes, and recordName is its name alone;
+            - each item, a source's too, also has itemKey (entity:id, the one identity of the thing; the occurrences of an event
+              share it and differ in instanceStart), appKey (the app whose service alone completes it, Commons here), state
+              (toDo, working, waiting, done or skipped; null for an event) and stateText, group (earlier, today, later or anyone),
+              forPartyIds (whose it is, empty for anybody's), actions (at most three {key, label, needsText} that the person
+              may do now), note (a short caption: its project, the task it is under, or the place), othersSee (whether anybody else
+              sees it) and inHousehold (whether it is the household's and not the person's own). Here the actions are done and start (mantle.work.TaskServices.set#TaskStatus to WeComplete and
+              WeInProgress) and take (add#WorkEffortParty of oneself as the Assignee); undo#TaskStatus takes the first two back;
+            - groupList has every item in its group, the household's tasks of no project that nobody has, for its members and
+              children, in anyone. sourceGroups is empty. A thing that two sources name is there by one of them: the app it is of,
+              by the appKey of the source, else a source before the one here. All of that one's occurrences of an event are there;
+            - each source gets householdPartyId too;
+            - with wholeHousehold a member or child also has the household's tasks that others have, never as late.
+            The tasks of a purpose that has a source and a service of its own (the enumeration group EngTaskOwnService, which the
+            app that brings the purpose adds it to) are left to that source on every Today.
+
             approvalCount: the approvals waiting on the user (mantle.party.PartyServices.count#UserNotifications).
-            countOnly: only the three groups, without records, assignees, sources and approvals (get#ShellCounts).
+            countOnly: only the three groups, without records, assignees, sources and approvals (get#ShellCounts), and of a home's
+            fields group and isLate.
             Another user's Today (a userId or partyId not the current user's) only with authorization disabled.
         </description>
         <in-parameters>
             <parameter name="userId"><description>Default the current user</description></parameter>
             <parameter name="partyId"><description>Default the user's party</description></parameter>
-            <parameter name="sourceServiceNames" type="List"><description>The today-source services: names, or maps with
-                service and label</description></parameter>
+            <parameter name="sourceServiceNames" type="List"><description>The today-source services of the page's suite: names, or
+                maps with the service and label of the shell data (todaySources). For a home the caller adds appKey, the name of the app
+                whose root declares the source, which the shell data has on the app and not on the source: without it no source is
+                known as the owner of what it names, and its items have no appKey but one they give themselves</description></parameter>
             <parameter name="countOnly" type="Boolean" default="false"/>
+            <parameter name="wholeHousehold" type="Boolean" default="false"/>
         </in-parameters>
         <out-parameters>
             <parameter name="overdue" type="List"><parameter name="item" type="Map"/></parameter>
@@ -679,6 +750,8 @@ along with this software (see the LICENSE.md file). If not, see
             <parameter name="laterToday" type="List"><parameter name="item" type="Map"/></parameter>
             <parameter name="sourceGroups" type="List"><parameter name="group" type="Map">
                 <parameter name="label"/><parameter name="service"/><parameter name="items" type="List"/></parameter></parameter>
+            <parameter name="groupList" type="List"><description>In a household's request, and in HOME with none, alone</description>
+                <parameter name="group" type="Map"><parameter name="key"/><parameter name="label"/><parameter name="items" type="List"/></parameter></parameter>
             <parameter name="failedSources" type="List"><parameter name="failure" type="Map">
                 <parameter name="service"/><parameter name="label"/><parameter name="message"/></parameter></parameter>
             <parameter name="approvalCount" type="Integer"/>
@@ -692,15 +765,7 @@ along with this software (see the LICENSE.md file). If not, see
             approvalCount = 0
             const cf = ec.entity.conditionFactory
             const builtInService = 'mantle.work.WorkEffortServices.get#UserTodayItems'
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const text = String(value)
-                if (/^-?\d+$/.test(text)) return Number(text)
-                const parsed = Date.parse(text)
-                return Number.isNaN(parsed) ? null : parsed
-            }
+            const {toMillis, dayKey: dayText} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
             const asDate = (millis) => millis == null ? null : new Date(millis)
             const messageOf = (err) => String(err && err.message ? err.message : err)
             // run a part on its own: its errors (thrown or in ec.message) come back as the message, the caller's stay
@@ -744,7 +809,6 @@ along with this software (see the LICENSE.md file). If not, see
             // today in the session's time zone
             const now = ec.user.nowTimestamp
             const nowMillis = toMillis(now)
-            const dayText = (millis) => ec.l10n.format(String(millis), 'yyyy-MM-dd')
             const dayStart = (text) => toMillis(ec.l10n.parseTimestamp(text + ' 00:00:00.000', 'yyyy-MM-dd HH:mm:ss.SSS'))
             // a day is 23 to 25 hours, so 30 hours after its start is in the next one
             const nextDayStart = (text) => dayStart(dayText(dayStart(text) + 30 * 3600000))
@@ -769,7 +833,25 @@ along with this software (see the LICENSE.md file). If not, see
             }
             const grouped = {overdue: [], dueToday: [], laterToday: []}
             const items = []
-            const builtIn = attempt(() => {
+            const workScope = ec.resource.script('component://mr-mantle/service/mantle/work/WorkScope.js')
+            // in a household's request, and in HOME with none, the person's day is a home's, by rules of its own (HouseholdToday.js)
+            const mode = partyId === currentPartyId ? ec.resource.script('component://mr-mantle/service/mantle/party/Households.js').mode() : null
+            const homeToday = mode ? ec.resource.script('component://mr-mantle/service/mantle/work/HouseholdToday.js') : null
+            const homeEntries = []
+            if (homeToday) for (const part of homeToday.dayOf({partyId: partyId, countOnly: countOnly, wholeHousehold: wholeHousehold, day: {now: nowMillis, todayText: todayText,
+                    todayStart: todayStartMillis, tomorrowStart: tomorrowStartMillis, dayStart: dayStart}})) {
+                const read = attempt(part.read)
+                if (read.ok) { homeEntries.push(...read.out); continue }
+                ec.logger.error(`Today of user ${userId} (party ${partyId}): the ${part.label} failed and are left out: ${read.message}`)
+                failedSources.push({service: builtInService, label: ec.l10n.localize(part.label), message: read.message})
+            }
+            for (const entry of homeEntries) {
+                const group = {earlier: 'overdue', today: 'dueToday', later: 'laterToday'}[entry.item.group]
+                if (group) grouped[group].push(entry)
+                // what is Busy has no record and nobody to show
+                if (entry.item.workEffortId) items.push(entry.item)
+            }
+            const builtIn = homeToday ? {ok: true} : attempt(() => {
                 const taskCondition = cf.makeCondition([
                     cf.makeCondition('workEffortTypeEnumId', 'equals', 'WetTask'),
                     cf.makeCondition('statusId', 'not-in', ['WeComplete', 'WeClosed', 'WeCancelled'], true),
@@ -796,12 +878,15 @@ along with this software (see the LICENSE.md file). If not, see
                                 cf.makeCondition('allDayEnd', 'greater-equals', todayDate),
                                 cf.makeCondition([cf.makeCondition('allDayEnd', 'is-null', null),
                                     cf.makeCondition('allDayStart', 'equals', todayDate)], 'and')], 'or')], 'and')], 'or')], 'and')
+                // whatever turns authorization off, as the badge does: a household's work is on Today in that household alone
+                const {conditionOf} = ec.resource.script('component://mr-mantle/service/mantle/party/Households.js')
                 let find = ec.entity.find('mantle.work.effort.WorkEffortAndParty').condition('partyId', partyId)
+                        .condition(conditionOf(workScope.onToday()))
                         .condition(cf.makeConditionDate('fromDate', 'thruDate', now))
                         .condition(cf.makeCondition('partyStatusId', 'not-in', ['WeptDeclined', 'WeptUnassigned'], true))
                         .condition(cf.makeCondition([taskCondition, eventCondition], 'or'))
                 for (const field of ['workEffortId', 'workEffortTypeEnumId', 'purposeEnumId', 'workEffortName', 'statusId', 'priority',
-                        'ownerPartyId', 'estimatedStartDate', 'estimatedCompletionDate', 'allDayStart', 'allDayEnd', 'roleTypeId',
+                        'ownerPartyId', 'organizationPartyId', 'estimatedStartDate', 'estimatedCompletionDate', 'allDayStart', 'allDayEnd', 'roleTypeId',
                         'fromDate', 'snoozedThruDate']) find = find.selectField(field)
                 // one entry per work effort: the user may have it in several roles; a snooze is on each of the user's rows
                 const byId = new Map()
@@ -815,6 +900,9 @@ along with this software (see the LICENSE.md file). If not, see
                     const snoozedThru = toMillis(row.snoozedThruDate)
                     if (snoozedThru != null && (entry.snoozedThru == null || snoozedThru > entry.snoozedThru)) entry.snoozedThru = snoozedThru
                 }
+                // an event of a household's calendar is the household's (WorkScope.js eventsElsewhere)
+                for (const id of workScope.eventsElsewhere(Array.from(byId.values()).map((entry) => entry.workEffort)
+                        .filter((workEffort) => workEffort.workEffortTypeEnumId === 'WetEvent'), partyId)) byId.delete(id)
                 // a production run and its operations are not tasks or events here: an app's today-source lists a user's
                 // operations, run through the shop floor (impl-manufacturing F38, F41); plain work has none
                 const runIds = new Set()
@@ -928,6 +1016,8 @@ along with this software (see the LICENSE.md file). If not, see
                             const keyField = Object.keys(made.getPrimaryKeys())[0]
                             return ec.entity.find(recordEntityName).condition(keyField, recordId).one()?.[nameField] || null
                         })
+                        // a home names what is of it or of the person, and nothing by an id (HouseholdToday.js)
+                        if (homeToday) return found.ok && found.out && attempt(() => homeToday.namesRecord(recordEntityName, recordId)).out ? found.out : null
                         if (recordEntityName === 'mantle.party.Party') return found.ok && found.out ? found.out : `${typeName} ${recordId}`
                         return found.ok && found.out ? `${typeName} ${recordId} · ${found.out}` : `${typeName} ${recordId}`
                     }
@@ -936,6 +1026,7 @@ along with this software (see the LICENSE.md file). If not, see
                         if (!link) continue
                         const key = `${link.recordEntityName}|${link.recordId}`
                         if (!(key in names)) names[key] = recordName(link.recordEntityName, link.recordId)
+                        if (names[key] == null) continue
                         item.record = {recordEntityName: link.recordEntityName, recordId: link.recordId, recordName: names[key]}
                     }
                 })
@@ -959,7 +1050,8 @@ along with this software (see the LICENSE.md file). If not, see
                     }
                     for (const item of items) {
                         const ids = byWorkEffort[item.workEffortId]
-                        if (ids) item.assignees = ids.map((id) => ({partyId: id, name: names[id] || id}))
+                        // a home names nobody by an id
+                        if (ids) item.assignees = ids.filter((id) => !homeToday || names[id]).map((id) => ({partyId: id, name: names[id] || id}))
                                 .sort((left, right) => String(left.name).localeCompare(String(right.name)))
                     }
                 })
@@ -969,6 +1061,7 @@ along with this software (see the LICENSE.md file). If not, see
             // the today-source providers, each in a transaction of its own
             const sourceEntries = sourceServiceNames == null ? [] : (typeof sourceServiceNames === 'string' ?
                     sourceServiceNames.split(',') : Array.from(sourceServiceNames))
+            const homeSources = []
             for (const entry of sourceEntries) {
                 const service = String((entry && typeof entry === 'object' ? entry.service : entry) || '').trim()
                 let label = entry && typeof entry === 'object' && entry.label ? String(entry.label) : null
@@ -979,8 +1072,9 @@ along with this software (see the LICENSE.md file). If not, see
                 }
                 const verb = service.substring(service.lastIndexOf('.') + 1).split('#')[0]
                 if (!['get', 'find'].includes(verb)) { fail('A today source must be a get or find service'); continue }
-                const called = attempt(() => ec.service.sync().name(service).parameters({userId: userId, partyId: partyId,
-                        fromDate: todayStart, thruDate: tomorrowStart}).requireNewTransaction(true).call())
+                const called = attempt(() => ec.service.sync().name(service).parameters(Object.assign({userId: userId, partyId: partyId,
+                        fromDate: todayStart, thruDate: tomorrowStart}, mode ? {householdPartyId: mode.householdPartyId} : {}))
+                        .requireNewTransaction(true).call())
                 if (!called.ok) { fail(called.message); continue }
                 const sourceItems = called.out?.items
                 if (sourceItems == null || typeof sourceItems !== 'object' || typeof sourceItems.length !== 'number') {
@@ -995,7 +1089,16 @@ along with this software (see the LICENSE.md file). If not, see
                         endDate: null, allDay: false, priority: null, statusId: null, assignees: [], record: null, canUpdate: false,
                         hasCallLink: false}, sourceItem, {source: label}))
                 }
-                sourceGroups.push({label: label, service: service, items: groupItems})
+                if (homeToday) homeSources.push({label: label, appKey: entry?.appKey || null, items: groupItems})
+                else sourceGroups.push({label: label, service: service, items: groupItems})
+            }
+            if (homeToday) {
+                groupList = homeToday.merged(homeEntries, homeSources)
+                const shown = new Set(groupList.flatMap((group) => group.items))
+                const own = (list) => list.filter((item) => shown.has(item))
+                overdue = own(overdue)
+                dueToday = own(dueToday)
+                laterToday = own(laterToday)
             }
 
             if (userId) {
@@ -1010,7 +1113,9 @@ along with this software (see the LICENSE.md file). If not, see
         <description>
             Hides a task, activity or event from the current user's Today until snoozedThruDate, tomorrow 09:00 in the
             user's time zone by default, on the user's own WorkEffortParty rows of the work effort in effect now: the work
-            effort's dates and every other party's Today stay as they are. unsnooze shows it again. (An empty
+            effort's dates and every other party's Today stay as they are. What is on a home's Today with no such row, as a
+            private task that nobody is on or an event of the household's calendar, is put off by a row of WorkEffortSnooze,
+            which gives the user no part in it and counts only until they have one. unsnooze shows it again. (An empty
             snoozedThruDate takes the default, as any blank parameter does, so unsnooze is its own flag.)
             Mark done and Reschedule are mantle.work.TaskServices.update#Task with statusId WeComplete or
             estimatedCompletionDate.
@@ -1029,16 +1134,22 @@ along with this software (see the LICENSE.md file). If not, see
             const cf = ec.entity.conditionFactory
             const partyId = ec.user.userAccount?.partyId
             if (!partyId) { ec.message.addError('Snoozing an item needs a user with a party'); return }
-            const toMillis = (value) => {
-                if (value == null || value === '') return null
-                if (typeof value === 'number') return value
-                if (value instanceof Date) return value.getTime()
-                const text = String(value)
-                return /^-?\d+$/.test(text) ? Number(text) : Date.parse(text)
-            }
+            const {toMillis} = ec.resource.script('component://framework/service/org/moqui/ScriptLib.js')
+            const isHome = !!ec.resource.script('component://mr-mantle/service/mantle/party/Households.js').mode()
+            // on a home's Today who declined work, or was taken off it, has no part in it
             const rows = Array.from(ec.entity.find('mantle.work.effort.WorkEffortParty').condition('workEffortId', workEffortId)
                     .condition('partyId', partyId).condition(cf.makeConditionDate('fromDate', 'thruDate', ec.user.nowTimestamp)).list())
-            if (rows.length === 0) { ec.message.addError(`You are not on ${workEffortId}, so it is not on your Today`); return }
+                    .filter((row) => !isHome || !['WeptDeclined', 'WeptUnassigned'].includes(row.statusId))
+            const SNOOZE = 'mantle.work.effort.WorkEffortSnooze'
+            const putOff = () => ec.entity.find(SNOOZE).condition({workEffortId, partyId})
+            if (unsnooze) updatedCount = Number(putOff().deleteAll())
+            else if (rows.length === 0) {
+                const day = isHome ? ec.service.sync().name('mantle.work.WorkEffortServices.get#UserTodayItems').call() : null
+                if (!Array.from(day?.groupList || []).some((group) => Array.from(group.items).some((item) => item.workEffortId === workEffortId))) {
+                    ec.message.addError(isHome ? ec.l10n.localize('This is not on your Today') : `You are not on ${workEffortId}, so it is not on your Today`)
+                    return
+                }
+            }
             let thruMillis = null
             if (!unsnooze) {
                 thruMillis = toMillis(snoozedThruDate)
@@ -1056,6 +1167,10 @@ along with this software (see the LICENSE.md file). If not, see
                 row.snoozedThruDate = snoozedThruDate
                 row.update()
                 updatedCount++
+            }
+            if (!unsnooze && rows.length === 0) {
+                ec.entity.makeValue(SNOOZE).setAll({workEffortId, partyId, snoozedThruDate}).createOrUpdate()
+                updatedCount = 1
             }
         ]]></script></actions>
     </service>
@@ -1143,7 +1258,7 @@ along with this software (see the LICENSE.md file). If not, see
             <if condition="workEffort == null">
                 <entity-find-one entity-name="mantle.work.effort.WorkEffort" value-field="workEffort"/>
                 <!-- a goal's period is People's (Mantle's REST /workEfforts/{id}/startEnd answers nothing for one) -->
-                <if condition="workEffort?.workEffortTypeEnumId == 'WetGoal'"><return/></if>
+                <if condition="workEffort?.workEffortTypeEnumId === 'WetGoal'"><return/></if>
             </if>
 
             <set field="allDay" from="false"/>
@@ -1242,7 +1357,7 @@ along with this software (see the LICENSE.md file). If not, see
             <if condition="ec.message.hasError()"><return/></if>
             <!-- past the user's filters: requireContentChange below answers for it -->
             <entity-find-one entity-name="mantle.work.effort.WorkEffortContent" value-field="workEffortContent" disable-authz="true"/>
-            <if condition="workEffortContent == null || (workEffortId &amp;&amp; workEffortId != workEffortContent.workEffortId)">
+            <if condition="workEffortContent == null || (workEffortId &amp;&amp; workEffortId !== workEffortContent.workEffortId)">
                 <return error="true" message="CONTENT_UNAVAILABLE: File is not on this record"/></if>
             <set field="workEffortId" from="workEffortContent.workEffortId"/>
             <!-- a file a check names as evidence is not changed (impl-maintenance P7, F69: EVIDENCE_PROTECTED) -->
@@ -1301,7 +1416,7 @@ along with this software (see the LICENSE.md file). If not, see
             <if condition="ec.message.hasError()"><return/></if>
             <!-- past the user's filters: requireContentChange below answers for it -->
             <entity-find-one entity-name="mantle.work.effort.WorkEffortContent" value-field="workEffortContent" disable-authz="true"/>
-            <if condition="workEffortContent == null || workEffortId != workEffortContent.workEffortId">
+            <if condition="workEffortContent == null || workEffortId !== workEffortContent.workEffortId">
                 <return error="true" message="CONTENT_UNAVAILABLE: File is not on this record"/></if>
             <!-- a check's evidence and a stored checklist get no new bytes (impl-maintenance P7 review, F69: EVIDENCE_PROTECTED) -->
             <service-call name="mantle.work.ProcessServices.check#EvidenceChange" in-map="{workEffortContentId:workEffortContentId}"/>
@@ -1317,6 +1432,7 @@ along with this software (see the LICENSE.md file). If not, see
 
             <set field="docRr" from="ec.resource.getLocationReference(contentLocation)"/>
             <script>
+                ec.resource.script('component://mr-mantle/service/mantle/record/FileKinds.js').check(filename, contentFile)
                 const fileStream = contentFile.getInputStream()
                 try { docRr.putStream(fileStream) } finally { fileStream.close() }
             </script>

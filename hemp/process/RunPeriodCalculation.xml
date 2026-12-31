@@ -15,14 +15,15 @@ along with this software (see the LICENSE.md file). If not, see
 <process-outline title="Depreciation of a period is calculated and posted" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
         xsi:noNamespaceSchemaLocation="http://moqui.org/xsd/mr-hemp.xsd">
     <description>The same steps post the cost of project time.</description>
-    <link type="designs" ref="story/AccountForAssets#aq10d"/>
-    <link type="designs" ref="story/BusinessByTheClock#aljr5"/>
+    <link type="designs" ref="story/AccountForAssets#aq10d" pin="ac8be232"/>
+    <link type="designs" ref="story/BusinessByTheClock#aljr5" pin="13129a9b"/>
     <link type="implements" artifact="service:mantle.ledger.PeriodRunServices.preview#Run"/>
     <link type="implements" artifact="service:mantle.ledger.PeriodRunServices.post#Run"/>
     <link type="implements" artifact="service:mantle.ledger.AssetBookServices.calculate#DepreciationRun"/>
     <link type="implements" artifact="service:mantle.ledger.AssetBookServices.post#DepreciationRun"/>
     <link type="code" file="service/mantle/ledger/PeriodRuns.js"/>
     <link type="code" file="service/mantle/ledger/FixedAssets.js"/>
+    <link type="code" file="service/mantle/ledger/DepreciationYears.js"/>
     <trigger>Accountant asks for the depreciation of an open period.</trigger>
     <step id="tw4xk"><text>Work out for each asset in use what it lost in the period, by its life, its residual
         value and its method.</text></step>

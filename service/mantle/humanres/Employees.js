@@ -29,7 +29,7 @@ const EMPLOYMENT = "mantle.humanres.employment.Employment"
 // the contact purposes of the public work identity, and of the private contacts
 // (the work email is EmailWork, the user's call of Nov 11, 2026: EmailPrimary may be a personal address)
 const workPurposes = {workEmail: "EmailWork", workPhone: "PhoneWork", workAddress: "PostalWork"}
-const {privatePurposes} = ec.resource.script("component://mr-mantle/service/mantle/party/PersonPrivacy.js")
+const {privatePurposes, contactPrivacy} = ec.resource.script("component://mr-mantle/service/mantle/party/PersonPrivacy.js")
 // identifications that are tax fields: payroll's reviewed setup, never shown or written here
 const taxIdTypes = ["PtidSsn", "PtidFein", "PtidFuid"]
 // what a person may correct themselves; an HR editor of their employer may change these and the rest
@@ -99,6 +99,17 @@ function contactsOf(partyIds, purposes, withValues = false) {
         } else contacts[key] = mech.infoString || ""
     }
     return found
+}
+// The work contacts of the people of a list of employments ({partyId, thruDate}): {partyId: {key: text}}. They are the person's
+// now, so of somebody whose listed employments have all ended they are for the reader who keeps the person's record alone
+// (party/PersonPrivacy.js): a former employer reads none of another's.
+function workContactsOf(employments, purposes = workPurposes) {
+    const now = lib.ms(ec.user.nowTimestamp)
+    const working = new Set(employments.filter(row => (lib.ms(row.thruDate) ?? Infinity) > now).map(row => row.partyId))
+    const partyIds = people.unique(employments.map(row => row.partyId))
+    const left = partyIds.filter(partyId => !working.has(partyId))
+    const privacy = left.length ? contactPrivacy(left) : null
+    return contactsOf(partyIds.filter(partyId => working.has(partyId) || !privacy.limits(partyId)), purposes)
 }
 // The managers of the people's employments are their reporting lines at each employer (People.js managersByEmployment, P3):
 // {"organizationPartyId/partyId": [managerPartyId]}, so a manager at another employer of a person employed by two is that
@@ -269,12 +280,14 @@ function findEmployees(p) {
     const factory = ec.entity.conditionFactory
     const all = list => factory.makeCondition(list.filter(Boolean), "and")
     const dated = factory.makeConditionDate("fromDate", "thruDate", people.stamp(asOf))
+    // of the last 30 days, as Home counts them: the employments that began, or that ended, whatever became of them since
+    const change = hr && ["joined", "left"].includes(p.change) ? people.changedCondition(p.change, asOf) : null
     const reach = []
     const employerIds = p.organizationPartyId ? [p.organizationPartyId] : Array.from(userScope.organizationPartyIds || [])
     if (caps.staff && employerIds.length)
-        reach.push(all([factory.makeCondition("toPartyId", "in", employerIds), includeEnded ? null : dated]))
+        reach.push(all([factory.makeCondition("toPartyId", "in", employerIds), change || (includeEnded ? null : dated)]))
     // the caller's own employments with self-service, and a report's at the employers of the caller's line to them (F86)
-    if (!p.organizationPartyId) {
+    if (!p.organizationPartyId && !change) {
         if (caps.self && userScope.partyId)
             reach.push(all([factory.makeCondition("fromPartyId", "equals", userScope.partyId), dated]))
         for (const [reportPartyId, lineEmployers] of Object.entries(userScope.reportLines || {}))
@@ -307,15 +320,7 @@ function findEmployees(p) {
         )
     }
     const term = String(p.term || "").trim()
-    if (term)
-        query = query.condition(
-            factory.makeCondition(
-                ["fromPartyId", "firstName", "lastName", "nickname"].map(field =>
-                    factory.makeCondition(field, "contains", term).ignoreCase()
-                ),
-                "or"
-            )
-        )
+    if (term) query = query.condition(lib.nameCondition(["fromPartyId", "firstName", "lastName", "nickname"], term))
     query = query
         .selectField([
             "partyRelationshipId",
@@ -339,7 +344,7 @@ function findEmployees(p) {
         preferredName: row.nickname || ""
     }))
     const partyIds = people.unique(found.map(row => row.partyId))
-    const contacts = contactsOf(partyIds, workPurposes)
+    const contacts = workContactsOf(found)
     const managers = people.managersByEmployment(partyIds, asOf)
     const managerNames = people.personNames(people.unique([].concat(...Object.values(managers))))
     const shown = employmentRows(found, asOf, hrRow)
@@ -456,7 +461,7 @@ function employee360(p) {
     }
     const selectedId = p.partyRelationshipId || employments[0]?.partyRelationshipId || null
     const person = one("mantle.party.Person", {partyId: p.partyId}) || {}
-    const contacts = contactsOf([p.partyId], workPurposes)[p.partyId] || {}
+    const contacts = workContactsOf(employments.map(row => ({...row, partyId: p.partyId})))[p.partyId] || {}
     // the managers of the employments shown (their reporting lines at those employers): none of another employer's line
     const managed = people.managersByEmployment([p.partyId], asOf)
     const managerIds = people.unique(
@@ -480,6 +485,11 @@ function employee360(p) {
         employments: rows.map((row, index) => {
             const out = Object.assign({}, row)
             if (!idShown(employments[index])) delete out.partyRelationshipId
+            // to its HR the kinds of what waits for a new owner after a fixed term's end, never a thing's name, as beside a separation
+            if (hrRow(row) && row.state === "ended")
+                out.resourcesWaitText = ec.resource
+                    .script("component://mr-mantle/service/mantle/party/Lifecycle.js")
+                    .termResourcesWaiting(row.partyRelationshipId)
             return out
         }),
         managers: managerIds.map(partyId => ({partyId, personName: managerNames[partyId] || partyId})),
@@ -913,7 +923,7 @@ function workLocationsOf(employments, asOf) {
               ])
           )
         : new Map()
-    const cities = contactsOf(people.unique(employments.map(row => row.partyId)), {workAddress: workPurposes.workAddress})
+    const cities = workContactsOf(employments, {workAddress: workPurposes.workAddress})
     for (const row of employments) {
         const assignment = assigned[row.organizationPartyId + "/" + row.partyId]
         const facilityId = assignment && assignment.partyRelationshipId === row.partyRelationshipId ? assignment.facilityId : null
@@ -995,7 +1005,6 @@ function run(op, p) {
 ;({
     execute: run,
     // for Organization.js's reporting tree: the public work identity of a list of people and employments
-    contactsOf,
-    titlesOf,
-    workPurposes
+    workContactsOf,
+    titlesOf
 })

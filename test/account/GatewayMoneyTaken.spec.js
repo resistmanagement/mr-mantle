@@ -29,24 +29,7 @@ spec({
     }
 })
 
-const statusOf = invoiceId => one("mantle.account.invoice.Invoice", {invoiceId}).statusId.slice(7)
-const stampOf = (entity, key) => one(entity, key).lastUpdatedStamp
-// an invoice of 60 its customer paid by card, or whose payment only is authorized
-function paidInvoice(answers = {}) {
-    const {invoiceId, token} = invoice()
-    answering(answers)
-    const {attemptId: paymentId} = pay(token)
-    answering()
-    return {invoiceId, paymentId}
-}
-const cancelInvoice = (invoiceId, user = finance) =>
-    run(user, I + "change#InvoiceState", {
-        invoiceId,
-        organizationPartyId: f.org,
-        action: "cancelWithPayments",
-        lastUpdatedStamp: stampOf("mantle.account.invoice.Invoice", {invoiceId}),
-        changeReason: "Billed in error"
-    })
+const {statusOf, stampOf, paidInvoice, cancelInvoice} = ec.resource.script("component://mr-mantle/test/account/GatewayCancelFixtures.js").of(lib, fx, () => finance)
 const detail = paymentId => run(finance, P + "get#PaymentFinanceDetail", {organizationPartyId: f.org, paymentId})
 const reviewVoid = paymentId =>
     run(finance, P + "preview#PaymentState", {
@@ -168,6 +151,115 @@ feature("an authorized payment is released at the gateway before it ends with it
         lost.first[0] === "GATEWAY_OUTCOME_UNKNOWN"
         lost.first.slice(2) == ["Finalized", "Authorized 60"]
         lost.after[1] == ["voided 60"]
+    }
+})
+
+// the cancel has the invoice and its organization locked (OrderLocks.js), and the release is in a transaction of its own
+feature("an authorized payment with a refused capture left unrecorded is released with its invoice, without waiting for the cancel", {
+    when() {
+        const guard = postingGuardEnabled => call("mantle.ledger.LedgerServices.store#OrganizationSwitches",
+            {organizationPartyId: f.org, settings: {postingGuardEnabled}, changeReason: "Spec"})
+        const cancelled = postingGuardEnabled => {
+            const {invoiceId, paymentId} = paidInvoice({capture: "error"})
+            answering({capture: "decline"})
+            lib.undone(() => call(P + "capture#SinglePayment", {paymentId}))
+            answering()
+            const left = rows(lib.SEND, {paymentId}).length
+            guard(postingGuardEnabled)
+            try {
+                const out = cancelInvoice(invoiceId)
+                return [left, code(out), statusOf(invoiceId), books(paymentId), atGateway(paymentId).join()]
+            } finally {
+                guard("N")
+            }
+        }
+        return {open: cancelled("N"), guarded: cancelled("Y")}
+    },
+    then({open, guarded}) {
+        // a declined payment stays so
+        open == [1, "", "Cancelled", "Declined 60", "voided 60"]
+        guarded == open
+    }
+})
+
+feature("a payment approved again once a cancel released it does not end with its invoice", {
+    when() {
+        const {invoiceId, paymentId} = paidInvoice({capture: "error"})
+        const sends = ec.resource.script("component://mr-mantle/service/mantle/account/GatewaySends.js")
+        const state = {}
+        const ends = () => {
+            try {
+                ec.transaction.runRequireNew(null, "Spec", () => sends.lockToEnd([paymentId]))
+                return ""
+            } catch (error) {
+                ec.message.clearErrors()
+                return String(error.message).split(":")[0]
+            }
+        }
+        state.approved = ends()
+        lib.release(paymentId)
+        state.released = ends()
+        authorize(paymentId)
+        state.again = ends()
+        capture(paymentId)
+        state.taken = ends()
+        return {...state, invoice: statusOf(invoiceId)}
+    },
+    then({approved, released, again, taken, invoice}) {
+        [approved, released, again, taken] == ["GATEWAY_APPROVAL_STANDS", "", "GATEWAY_APPROVAL_STANDS", TAKEN]
+        invoice == "Finalized"
+    }
+})
+
+feature("money taken by a capture that a wait for its invoice ended is found by the look-up", {
+    when() {
+        const {invoiceId, paymentId} = paidInvoice({capture: "error"})
+        const [captured] = parallel(2, (threadNum, args) => {
+            login("john.doe")
+            try {
+                ec.transaction.runRequireNew(threadNum ? 30 : 3, "Not done", () => {
+                    ec.artifactExecution.disableAuthz()
+                    if (!threadNum) {
+                        sleep(300)
+                        return call(args.capture, {paymentId: args.paymentId})
+                    }
+                    ec.entity.find("mantle.account.invoice.Invoice").condition("invoiceId", args.invoiceId).forUpdate(true).one()
+                    sleep(6000)
+                    return 1
+                })
+            } catch (e) { ec.message.clearErrors(); return String(e.message) }
+            return ""
+        }, {invoiceId, paymentId, capture: P + "capture#SinglePayment"}, {timeout: 40, transaction: false})
+        const state = () => [books(paymentId), atGateway(paymentId).join(), fx.unpaid(invoiceId)]
+        const undone = state()
+        const cancel = code(cancelInvoice(invoiceId))
+        lookup(paymentId)
+        return {failed: captured !== "", undone, cancel, found: state(), after: code(cancelInvoice(invoiceId))}
+    },
+    then({failed, undone, cancel, found, after}) {
+        failed == true
+        undone == ["Authorized 60", "captured 60", 60]
+        cancel == "GATEWAY_OUTCOME_UNKNOWN"
+        found == ["Delivered 60", "captured 60", 0]
+        after == TAKEN
+    }
+})
+
+feature("a payment made by hand is cancelled with its invoice, and the invoice's card is released with it", {
+    when() {
+        const {invoiceId, paymentId: card} = paidInvoice({capture: "error"})
+        const paymentId = settlement.payment(f, "5", "receivable", {forInvoiceId: invoiceId, statusId: "PmntPromised"})
+        const out = run(finance, P + "cancel#PaymentWithInvoices", {
+            organizationPartyId: f.org,
+            paymentId,
+            lastUpdatedStamp: stampOf(lib.PAYMENT, {paymentId}),
+            changeReason: "Billed in error"
+        })
+        return {refused: code(out), end: [statusOf(invoiceId), books(paymentId), books(card), atGateway(card).join()]}
+    },
+    then({refused, end}) {
+        refused == ""
+        end == ["Cancelled", "Cancelled 5", "Cancelled 60", "voided 60"]
     }
 })
 

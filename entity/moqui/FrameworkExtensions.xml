@@ -46,7 +46,13 @@ along with this software (see the LICENSE.md file). If not, see
     <!-- ========================================================= -->
     <extend-entity entity-name="NetworkPrinter" package="moqui.basic.print">
         <field name="assetId" type="id"/>
+        <field name="ownerPartyId" type="id" enable-audit-log="true"><description>The organization the printer is for: its
+            people print on it and its facilities bind it (facility/Printing.js), set by
+            mantle.account.GatewayConnectionServices.store#PrinterOrganization. Empty: shared by every
+            organization.</description></field>
         <relationship type="one" related="mantle.product.asset.Asset"/>
+        <relationship type="one" title="Owner" related="mantle.party.Party" short-alias="owner">
+            <key-map field-name="ownerPartyId" related="partyId"/></relationship>
     </extend-entity>
 
     <extend-entity entity-name="DataDocument" package="moqui.entity.document">
@@ -60,6 +66,7 @@ along with this software (see the LICENSE.md file). If not, see
         that show answers mark their fields and sections ai-opt-out too) -->
     <extend-entity entity-name="FormResponseAnswer" package="moqui.screen.form">
         <field name="valueText" type="text-long" ai-opt-out="true"/>
+        <field name="restrictedText" type="text-long" encrypt="true" ai-opt-out="true"/>
     </extend-entity>
 
     <!-- impl-marketing P12 (design-marketing §10, §13 SubmitForm): a choice option's score for a survey's summary, on the shared
@@ -111,7 +118,10 @@ along with this software (see the LICENSE.md file). If not, see
 
     <extend-entity entity-name="SystemMessage" package="moqui.service.message">
         <field name="paymentMethodFileId" type="id"/>
-        <relationship type="one" related="mantle.account.method.PaymentMethodFile"/>
+        <!-- no foreign key: the message is queued in a transaction of its own while the sender holds the file
+            (produce#PaymentMethodFileSystemMessage) -->
+        <relationship type="one-nofk" related="mantle.account.method.PaymentMethodFile"/>
+        <index name="SYSMSG_PMT_FILE"><index-field name="paymentMethodFileId"/></index>
     </extend-entity>
 
     <extend-entity entity-name="SystemMessage" package="moqui.service.message">
